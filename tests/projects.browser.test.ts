@@ -8,7 +8,7 @@ import { nativeBrowser } from "./helpers/native-browser.js";
 
 const git = promisify(execFile);
 
-test("projects desktop flow creates a project and opens its configuration", { timeout: 45_000 }, async () => {
+test("projects desktop flow creates a project, opens its configuration, and edits a move from the index", { timeout: 60_000 }, async () => {
   const github = createServer((request, response) => {
     const body = request.url === "/user" ? { login: "acme" }
       : request.url === "/user/orgs?per_page=100&page=1" ? []
@@ -56,6 +56,24 @@ test("projects desktop flow creates a project and opens its configuration", { ti
     await page.getByRole("link", { name: "Back to projects", exact: true }).click();
     await page.getByRole("heading", { name: "Projects", exact: true, level: 2 }).waitFor();
     await page.getByText("Suplex renamed", { exact: true }).waitFor();
+
+    // The row menu on the Moves index edits a move and stays on the index.
+    const created = await fixture.api("POST", `/api/companies/${fixture.company.id}/moves`, { projectId: fixture.project.id, name: "Summarize changes", prompt: "Summarize the changes", runner: "prompt", confirm: true });
+    expect(created.status).toBe(201);
+    await page.goto(`${fixture.base}/moves?company=${fixture.company.id}`);
+    await page.getByRole("button", { name: "Summarize changes actions", exact: true }).focus();
+    await page.keyboard.press("Enter");
+    await page.getByRole("menuitem", { name: "Edit", exact: true }).waitFor();
+    expect(await page.getByRole("menuitem").allInnerTexts()).toEqual(["Edit", "Delete"]);
+    await page.getByRole("menuitem", { name: "Edit", exact: true }).focus();
+    await page.keyboard.press("Enter");
+    const dialog = page.getByRole("dialog", { name: "Edit move", exact: true });
+    expect(await dialog.getByLabel("Move name", { exact: true }).inputValue()).toBe("Summarize changes");
+    await dialog.getByLabel("Move name", { exact: true }).fill("Summarize the release");
+    await dialog.getByRole("button", { name: "Save move", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    await page.locator("[data-move-row]").getByText("Summarize the release", { exact: true }).waitFor();
+    expect(new URL(page.url()).pathname).toBe("/moves");
     expect(fixture.errors).toEqual([]);
   } finally {
     await fixture.close();

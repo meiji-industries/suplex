@@ -70,9 +70,25 @@ pub fn antigravity_args<'a>(model: &'a str, effort: &'a str, rest: &[&'a str]) -
     args
 }
 
-/// The script as written, then a login shell after it exits.
-pub fn script(script: &str) -> String {
-    format!("{script}\nexec \"$SHELL\" -l")
+/// The environment variable that gives the script wrapper its exit token.
+pub const EXIT_TOKEN_VARIABLE: &str = "SUPLEX_MOVE_EXIT_TOKEN";
+
+/// The `/bin/sh` text that runs a script, given as `$1`, in a login shell,
+/// reports its exit status to the terminal owner, then opens a login shell.
+/// The token is removed from the environment before the script starts, so it
+/// is in no argument and not in the script's environment. The script runs in
+/// its own process, so `exit N` ends only the script.
+pub fn script_wrapper() -> String {
+    format!(
+        "token=${{{EXIT_TOKEN_VARIABLE}-}}\n\
+         unset {EXIT_TOKEN_VARIABLE}\n\
+         \"$SHELL\" -l -c \"$1\"\n\
+         suplex_status=$?\n\
+         printf '{}' \"$token\" \"$suplex_status\"\n\
+         unset token suplex_status\n\
+         exec \"$SHELL\" -l\n",
+        crate::terminals::plain::EXIT_REPORT_FORMAT
+    )
 }
 
 fn git(directory: &Path, args: &[&str]) -> Result<(), String> {

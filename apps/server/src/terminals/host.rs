@@ -33,7 +33,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{BridgeEvent, clamp, exit_reason};
+use super::{
+    BridgeEvent, clamp, exit_reason,
+    plain::{Page, PlainLog, PlainText},
+};
 
 // Fixed scrollback (about 5 MiB at 80 columns, 32 MiB at 500);
 // size it by width if wide terminals use too much memory.
@@ -65,9 +68,13 @@ pub struct Transcript {
     pub rows: u16,
     /// Bytes that reproduce the screen on a reset xterm.
     pub output: Vec<u8>,
+    /// The plain-text log, when the terminal keeps one.
+    pub plain: Option<PlainText>,
 }
 
 type SaveTranscript = Box<dyn FnOnce(Transcript) + Send>;
+/// Receives a wrapped command's exit code and the plain text at that moment.
+type ExitReport = Box<dyn FnOnce(i32, PlainText) + Send>;
 
 /// How to start a terminal.
 pub struct Spec {
@@ -80,6 +87,8 @@ pub struct Spec {
     on_exit: Option<SaveTranscript>,
     /// Variables beyond the user environment, never in an argument.
     environment: Vec<(String, String)>,
+    plain_log: bool,
+    exit_report: Option<(String, ExitReport)>,
 }
 
 /// `$SHELL`, else `/bin/zsh`, else `/bin/sh`.
@@ -107,6 +116,8 @@ impl Spec {
             persistent: false,
             on_exit: None,
             environment: Vec::new(),
+            plain_log: false,
+            exit_report: None,
         }
     }
 
@@ -121,6 +132,8 @@ impl Spec {
             persistent: false,
             on_exit: None,
             environment: Vec::new(),
+            plain_log: false,
+            exit_report: None,
         }
     }
 
@@ -136,6 +149,8 @@ impl Spec {
             persistent: false,
             on_exit: None,
             environment: Vec::new(),
+            plain_log: false,
+            exit_report: None,
         }
     }
 
@@ -152,6 +167,8 @@ impl Spec {
             persistent: true,
             on_exit: None,
             environment: Vec::new(),
+            plain_log: false,
+            exit_report: None,
         }
     }
 
@@ -164,10 +181,46 @@ impl Spec {
         }
     }
 
+    /// A move script: `/bin/sh` runs `wrapper` with the script as `$1`,
+    /// and the terminal stays open like [`Self::move_run`].
+    pub fn move_script(wrapper: &str, script: &str, cwd: PathBuf) -> Self {
+        Self {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                wrapper.to_owned(),
+                "suplex-move".into(),
+                script.to_owned(),
+            ],
+            persistent: true,
+            ..Self::sign_in("", cwd)
+        }
+    }
+
     /// Gives the terminal's transcript to `save` when its process ends, for
     /// any reason. It runs on a blocking thread before shutdown completes.
     pub fn with_transcript(mut self, save: impl FnOnce(Transcript) + Send + 'static) -> Self {
         self.on_exit = Some(Box::new(save));
+        self
+    }
+
+    /// Keeps a plain-text log of the output, readable while the terminal
+    /// runs and given to the transcript when it ends.
+    pub fn with_plain_log(mut self) -> Self {
+        self.plain_log = true;
+        self
+    }
+
+    /// Gives `report` the exit code from the first exit report with `token`
+    /// in the output, as soon as the terminal owner reads it. No viewer is
+    /// needed. Keeps a plain-text log.
+    pub fn with_exit_report(
+        mut self,
+        token: String,
+        report: impl FnOnce(i32, PlainText) + Send + 'static,
+    ) -> Self {
+        self.plain_log = true;
+        self.exit_report = Some((token, Box::new(report)));
         self
     }
 
@@ -222,6 +275,7 @@ enum Command {
 
 struct Screen {
     parser: vt100::Parser,
+    plain: Option<PlainLog>,
     exited: Option<String>,
 }
 
@@ -281,10 +335,29 @@ impl HostTerminals {
             .is_some_and(|terminal| !terminal.close.is_cancelled())
     }
 
+    /// Ends terminal `id`. It stays readable through [`Self::plain_page`]
+    /// until its process has ended and its transcript is saved.
     pub fn close(&self, id: &str) {
-        if let Some(terminal) = lock(&self.terminals).remove(id) {
+        if let Some(terminal) = lock(&self.terminals).get(id) {
             terminal.close.cancel();
         }
+    }
+
+    /// A page of terminal `id`'s plain-text log, while its process runs or
+    /// its transcript is being saved. `None` without a terminal or a log.
+    pub fn plain_page(
+        &self,
+        id: &str,
+        cursor: Option<u64>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Option<Page> {
+        let terminal = lock(&self.terminals).get(id).cloned()?;
+        let screen = lock(&terminal.screen);
+        screen
+            .plain
+            .as_ref()
+            .map(|log| log.page(cursor, limit, max_bytes))
     }
 
     /// Closes the task's terminals. `idle_only` keeps the ones a browser shows.
@@ -363,6 +436,9 @@ fn spawn(
         persistent: spec.persistent,
         screen: Mutex::new(Screen {
             parser: vt100::Parser::new(rows, cols, SCROLLBACK_LINES),
+            plain: spec
+                .plain_log
+                .then(|| PlainLog::new(spec.exit_report.as_ref().map(|(token, _)| token.clone()))),
             exited: None,
         }),
         events: broadcast::channel(BACKLOG).0,
@@ -379,6 +455,7 @@ fn spawn(
         reader,
         child,
         spec.on_exit,
+        spec.exit_report.map(|(_, report)| report),
     ));
     Ok(terminal)
 }
@@ -401,6 +478,7 @@ async fn run(
     mut reader: pty_process::OwnedReadPty,
     mut child: Child,
     on_exit: Option<SaveTranscript>,
+    mut exit_report: Option<ExitReport>,
 ) {
     let pid = child
         .id()
@@ -415,7 +493,16 @@ async fn run(
             // Output that is already buffered reaches viewers before the exit.
             biased;
             read = reader.read(&mut buffer), if reading => match read {
-                Ok(count) if count > 0 => terminal.publish(&buffer[..count]),
+                Ok(count) if count > 0 => {
+                    if let Some(code) = terminal.publish(&buffer[..count])
+                        && let Some(report) = exit_report.take()
+                    {
+                        let plain = terminal.plain().unwrap_or_default();
+                        // Recorded before more output is read, so the end is
+                        // stored before the terminal can end.
+                        let _ = tokio::task::spawn_blocking(move || report(code, plain)).await;
+                    }
+                }
                 _ => reading = false,
             },
             status = child.wait() => break status,
@@ -437,7 +524,13 @@ async fn run(
         let _ = terminal.events.send(Event::Exited(reason.into()));
         let output = replay(&mut screen.parser);
         let (rows, cols) = screen.parser.screen().size();
-        Transcript { cols, rows, output }
+        let plain = screen.plain.as_ref().map(|log| log.snapshot().finished());
+        Transcript {
+            cols,
+            rows,
+            output,
+            plain,
+        }
     };
     if let Some(save) = on_exit {
         let _ = tokio::task::spawn_blocking(move || save(transcript)).await;
@@ -488,11 +581,18 @@ async fn write(
 }
 
 impl Terminal {
-    fn publish(&self, bytes: &[u8]) {
+    /// Returns the exit code of an exit report in `bytes`.
+    fn publish(&self, bytes: &[u8]) -> Option<i32> {
         let mut screen = lock(&self.screen);
         screen.parser.process(bytes);
+        let exit = screen.plain.as_mut().and_then(|log| log.process(bytes));
         let (rows, cols) = screen.parser.screen().size();
         let _ = self.events.send(Event::Output(bytes.into(), cols, rows));
+        exit
+    }
+
+    fn plain(&self) -> Option<PlainText> {
+        lock(&self.screen).plain.as_ref().map(PlainLog::snapshot)
     }
 
     /// The replay and a subscription to the output after it.

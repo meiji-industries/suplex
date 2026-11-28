@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    Contract, ContractResult, Fields, MAX, choice, flag, int, list, nullable, record, text, trimmed,
+    Contract, ContractResult, Fields, MAX, choice, coerced, flag, int, list, nullable, record,
+    text, trimmed,
 };
 use crate::{
     coordination::workflows::Workflow,
@@ -88,5 +89,47 @@ pub struct CompanyMovesParams {
 impl Contract for CompanyMovesParams {
     fn schema(input: Option<&Value>) -> ContractResult<Value> {
         super::params(input, &["companyId"], (1, 256))
+    }
+}
+
+/// `GET /api/agent/move-runs/{id}/transcript` query: the first line to read
+/// and the most lines to return.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveRunOutputQuery {
+    #[serde(default)]
+    pub cursor: Option<u64>,
+    pub limit: u64,
+}
+
+fn output_fields(fields: Fields<'_>) -> Fields<'_> {
+    fields
+        .opt("cursor", coerced(0.0, 9_007_199_254_740_991.0))
+        .or(
+            "limit",
+            json!(crate::moves::OUTPUT_DEFAULT_LINES),
+            coerced(1.0, crate::moves::OUTPUT_MAX_LINES as f64),
+        )
+}
+
+impl Contract for MoveRunOutputQuery {
+    fn schema(input: Option<&Value>) -> ContractResult<Value> {
+        output_fields(Fields::new(input)?).strict()
+    }
+}
+
+/// The `suplex_get_move_run_transcript` arguments.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveRunOutputTool {
+    pub run_id: String,
+    #[serde(default)]
+    pub cursor: Option<u64>,
+    pub limit: u64,
+}
+
+impl Contract for MoveRunOutputTool {
+    fn schema(input: Option<&Value>) -> ContractResult<Value> {
+        output_fields(Fields::new(input)?.req("runId", text(1, 256))).strict()
     }
 }

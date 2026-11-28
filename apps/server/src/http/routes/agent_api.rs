@@ -251,7 +251,13 @@ async fn list_moves(
     };
     respond(
         state.with_database(|database| {
-            moves::agent_list(database, &principal, &query.project_id).map(|value| json!(value))
+            moves::agent_list(
+                database,
+                &state.host_terminals,
+                &principal,
+                &query.project_id,
+            )
+            .map(|value| json!(value))
         }),
         StatusCode::OK,
         true,
@@ -268,7 +274,8 @@ async fn get_move(
     };
     respond(
         state.with_database(|database| {
-            moves::agent_get(database, &principal, &move_id).map(|value| json!(value))
+            moves::agent_get(database, &state.host_terminals, &principal, &move_id)
+                .map(|value| json!(value))
         }),
         StatusCode::OK,
         true,
@@ -285,7 +292,8 @@ async fn list_move_runs(
     };
     respond(
         state.with_database(|database| {
-            moves::agent_runs(database, &principal, &move_id).map(|value| json!(value))
+            moves::agent_runs(database, &state.host_terminals, &principal, &move_id)
+                .map(|value| json!(value))
         }),
         StatusCode::OK,
         true,
@@ -302,7 +310,8 @@ async fn get_move_run(
     };
     respond(
         state.with_database(|database| {
-            moves::agent_run(database, &principal, &run_id).map(|value| json!(value))
+            moves::agent_run(database, &state.host_terminals, &principal, &run_id)
+                .map(|value| json!(value))
         }),
         StatusCode::OK,
         true,
@@ -312,14 +321,24 @@ async fn get_move_run_transcript(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(run_id): Path<String>,
+    RawQuery(query): RawQuery,
 ) -> Response {
-    let principal = match bearer(&state, &headers, true) {
-        Ok(value) => value,
-        Err(response) => return *response,
-    };
+    let principal = attempt!(bearer(&state, &headers, true));
+    let query = attempt!(validated(
+        typed::moves::MoveRunOutputQuery::parse(Some(&contracts::query_object(query.as_deref()))),
+        true
+    ));
     respond(
         state.with_database(|database| {
-            moves::agent_transcript(database, &principal, &run_id).map(|value| json!(value))
+            moves::agent_output(
+                database,
+                &state.host_terminals,
+                &principal,
+                &run_id,
+                query.cursor,
+                Some(query.limit as usize),
+            )
+            .map(|value| json!(value))
         }),
         StatusCode::OK,
         true,
@@ -368,8 +387,9 @@ async fn create_move(
     if key.is_empty() {
         return agent_api_runtime::validation(vec![], true);
     }
-    let result =
-        state.with_database(|database| moves::agent_create(database, &principal, move_body, &key));
+    let result = state.with_database(|database| {
+        moves::agent_create(database, &state.host_terminals, &principal, move_body, &key)
+    });
     match result {
         Ok((created, value)) => no_store(
             if created {
@@ -400,8 +420,15 @@ async fn update_move(
     };
     respond(
         state.with_database(|database| {
-            moves::agent_update(database, &principal, &move_id, move_body, &updated)
-                .map(|v| json!(v))
+            moves::agent_update(
+                database,
+                &state.host_terminals,
+                &principal,
+                &move_id,
+                move_body,
+                &updated,
+            )
+            .map(|v| json!(v))
         }),
         StatusCode::OK,
         true,
@@ -449,10 +476,8 @@ async fn start_move(
     )
     .await
     {
-        Ok((created, mut run)) => {
-            run.live = state
-                .host_terminals
-                .contains(&moves::shell::terminal_id(&run.id));
+        Ok((created, run)) => {
+            let run = moves::observed(&state.host_terminals, run);
             no_store(
                 if created {
                     StatusCode::CREATED

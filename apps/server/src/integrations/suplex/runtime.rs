@@ -183,6 +183,7 @@ impl SuplexMcpRuntime {
                     200,
                     json!(state.with_database(|db| moves::agent_list(
                         db,
+                        &state.host_terminals,
                         principal,
                         &project_id
                     ))?),
@@ -192,13 +193,19 @@ impl SuplexMcpRuntime {
                 let id = super::move_id_arguments(args)?;
                 Ok((
                     200,
-                    json!(state.with_database(|db| moves::agent_get(db, principal, &id))?),
+                    json!(state.with_database(|db| moves::agent_get(
+                        db,
+                        &state.host_terminals,
+                        principal,
+                        &id
+                    ))?),
                 ))
             }
             "suplex_create_move" => {
                 let (body, key) = super::move_create_arguments(args)?;
-                let (created, value) =
-                    state.with_database(|db| moves::agent_create(db, principal, body, &key))?;
+                let (created, value) = state.with_database(|db| {
+                    moves::agent_create(db, &state.host_terminals, principal, body, &key)
+                })?;
                 Ok((if created { 201 } else { 200 }, json!(value)))
             }
             "suplex_update_move" => {
@@ -206,7 +213,12 @@ impl SuplexMcpRuntime {
                 Ok((
                     200,
                     json!(state.with_database(|db| moves::agent_update(
-                        db, principal, &id, body, &updated
+                        db,
+                        &state.host_terminals,
+                        principal,
+                        &id,
+                        body,
+                        &updated
                     ))?),
                 ))
             }
@@ -217,32 +229,47 @@ impl SuplexMcpRuntime {
             }
             "suplex_start_move" => {
                 let (id, body) = super::move_run_arguments(args)?;
-                let (created, mut run) =
+                let (created, run) =
                     moves::start(state, moves::RunActor::Agent(principal), &id, body).await?;
-                run.live = state
-                    .host_terminals
-                    .contains(&moves::shell::terminal_id(&run.id));
+                let run = moves::observed(&state.host_terminals, run);
                 Ok((if created { 201 } else { 200 }, json!(run)))
             }
             "suplex_list_move_runs" => {
                 let id = super::move_id_arguments(args)?;
                 Ok((
                     200,
-                    json!(state.with_database(|db| moves::agent_runs(db, principal, &id))?),
+                    json!(state.with_database(|db| moves::agent_runs(
+                        db,
+                        &state.host_terminals,
+                        principal,
+                        &id
+                    ))?),
                 ))
             }
             "suplex_get_move_run" => {
                 let id = super::run_id_arguments(args)?;
                 Ok((
                     200,
-                    json!(state.with_database(|db| moves::agent_run(db, principal, &id))?),
+                    json!(state.with_database(|db| moves::agent_run(
+                        db,
+                        &state.host_terminals,
+                        principal,
+                        &id
+                    ))?),
                 ))
             }
             "suplex_get_move_run_transcript" => {
-                let id = super::run_id_arguments(args)?;
+                let query = super::move_run_output_arguments(args)?;
                 Ok((
                     200,
-                    json!(state.with_database(|db| moves::agent_transcript(db, principal, &id))?),
+                    json!(state.with_database(|db| moves::agent_output(
+                        db,
+                        &state.host_terminals,
+                        principal,
+                        &query.run_id,
+                        query.cursor,
+                        Some(query.limit as usize),
+                    ))?),
                 ))
             }
             "suplex_stop_move_run" => {
@@ -482,10 +509,11 @@ mod tests {
                 200,
             ),
             ("suplex_get_move_run", json!({"runId":oauth_run_id}), 200),
+            // Reading output needs the transcript grant, which this agent lacks.
             (
                 "suplex_get_move_run_transcript",
                 json!({"runId":oauth_run_id}),
-                404,
+                403,
             ),
             ("suplex_stop_move_run", json!({"runId":oauth_run_id}), 204),
             (

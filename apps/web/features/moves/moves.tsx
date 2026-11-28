@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type MouseEvent, type ReactElement } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Archive, ChevronDown, ChevronRight, Ellipsis, Pencil, Play, RotateCcw, Sparkles, Square, SquareTerminal, Trash2, Zap } from "lucide-react";
 
 import { EmptyState } from "../../components/app/empty-state.js";
@@ -27,11 +28,11 @@ import { relativeTime, type ApiProject } from "../../shell/view-shared.js";
 import { listProjects } from "../projects/lib/project-api.js";
 import { useTaskData } from "../tasks/task-data.js";
 import { TaskStatusIcon, TaskTitleLink } from "../tasks/task-status.js";
-import { archiveMoveRun, endMoveRun, listMoveRuns, listMoves, startMove } from "./lib/move-api.js";
+import { archiveMoveRun, endMoveRun, listMoveRuns, startMove } from "./lib/move-api.js";
 import { DeleteMoveDialog, MoveDialog, runnerLabels } from "./move-dialog.js";
 import { MovesIllustration } from "./moves-illustration.js";
 import { MoveRunView } from "./move-run.js";
-import { runsInTerminal } from "./lib/move-runs.js";
+import { runsInTerminal, useMoves } from "./lib/move-runs.js";
 import { RecommendMoves } from "./recommend-moves.js";
 import { RunBadge } from "./run-badge.js";
 import { asksForInputs, StartMoveDialog } from "./start-move-dialog.js";
@@ -50,7 +51,10 @@ export function MovesView(): ReactElement {
   const { currentCompany } = useCompanyContext();
   const companyId = currentCompany?.id;
   const [, moveId, runId] = /^\/moves\/([^/]+)(?:\/runs\/([^/]+))?$/.exec(window.location.pathname) ?? [];
-  const [moves, setMoves] = useState<MoveResponse[] | null>(null);
+  // The sync feed keeps this list current, so a change from another person or an agent shows without a reload.
+  const movesQuery = useMoves(companyId);
+  const moves = movesQuery.data ?? null;
+  const queries = useQueryClient();
   const [projects, setProjects] = useState<ApiProject[]>([]);
   const [runs, setRuns] = useState<MoveRunResponse[] | null>(null);
   const [error, setError] = useState("");
@@ -63,14 +67,16 @@ export function MovesView(): ReactElement {
   const [projectId, setProjectId] = useState("all");
   const [view, setView] = useState<(typeof moveViews)[number][0]>("all");
   const tasks = useTaskData().data ?? [];
-  const reload = useCallback(async () => {
+  const load = useCallback(async () => {
     if (!companyId) return;
     try {
-      const [nextMoves, nextProjects, nextRuns] = await Promise.all([listMoves(companyId), listProjects(companyId), moveId ? listMoveRuns(moveId) : Promise.resolve(null)]);
-      setMoves(nextMoves); setProjects(nextProjects); setRuns(nextRuns); setError("");
+      const [nextProjects, nextRuns] = await Promise.all([listProjects(companyId), moveId ? listMoveRuns(moveId) : Promise.resolve(null)]);
+      setProjects(nextProjects); setRuns(nextRuns); setError("");
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Moves are not available"); }
   }, [companyId, moveId]);
-  useEffect(() => { setRuns(null); void reload(); }, [reload, runId]);
+  useEffect(() => { setRuns(null); void load(); }, [load, runId]);
+  // After an action here, read the moves again too.
+  const reload = useCallback(async () => { await Promise.all([queries.invalidateQueries({ queryKey: ["moves"] }), load()]); }, [load, queries]);
   const visible = (moves ?? []).filter(move => (view === "all" || (view === "live") === Boolean(move.lastRun?.live) && Boolean(move.lastRun)) && (projectId === "all" || move.projectId === projectId) && move.name.toLowerCase().includes(query.trim().toLowerCase()));
   const selected = moveId ? moves?.find(move => move.id === moveId) : undefined;
   const project = (id: string): ApiProject | undefined => projects.find(item => item.id === id);
@@ -100,7 +106,7 @@ export function MovesView(): ReactElement {
   const recommendFor = projectId !== "all" ? projectId : projects[0]?.id ?? "";
   const imported = (): void => { setRecommending(false); void reload(); };
   return <ApplicationFrame title={selected?.name ?? "Moves"} headerPrimary={headerPrimary} viewportBound={Boolean(selected && runId)}>
-    {error ? <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert> : null}
+    {error || movesQuery.error ? <Alert variant="destructive"><AlertDescription>{error || movesQuery.error?.message}</AlertDescription></Alert> : null}
     {!moves ? <LoadingState /> : moveId ? selected ? runId ? <MoveRunView key={runId} move={selected} runId={runId} project={project(selected.projectId)} onClose={() => { navigate(withCompany(`/moves/${selected.id}`, selected.companyId)); }} onStartAgain={run => begin(selected, run)} /> : <RunHistory runs={runs} tasks={tasks} companyId={selected.companyId} onStart={() => begin(selected, null)} onStartAgain={run => begin(selected, run)} onStop={run => change(endMoveRun(run.id))} onArchive={run => change(archiveMoveRun(run.id))} /> : <EmptyState icon={Zap} title="Move not found" /> : moves.length ? <div className="flex min-w-0 flex-1 flex-col">
       <ListToolbar filters={<><FilterInput label="Filter moves" value={query} onChange={setQuery} /><ProjectSelect label="Filter by project" allLabel="All projects" projects={projects} value={projectId} onChange={setProjectId} /></>}>
         <ViewTabs value={view} options={moveViews} onChange={setView} />

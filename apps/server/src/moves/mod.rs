@@ -210,6 +210,59 @@ pub fn agent_create(
     Ok((replay.is_none(), agent_get(database, principal, &move_id)?))
 }
 
+/// How an agent update applies the fields it sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentUpdate {
+    /// `PUT`: the request is the whole Move. `projectId` defaults to the
+    /// Move's project; other omitted fields take their create defaults.
+    Replace,
+    /// `PATCH`: omitted fields keep their stored values.
+    Merge,
+}
+
+/// Response fields that an update accepts and ignores, so an agent can send
+/// back the Move as it read it. `updatedAt` is the revision, read separately.
+pub const AGENT_UPDATE_READ_ONLY: [&str; 5] = ["id", "companyId", "inputs", "lastRun", "createdAt"];
+
+/// The Move body an agent update requests, before the `MoveBody` contract
+/// checks it. `stored` is the Move as this agent can read it now. Keys outside
+/// the writable and read-only fields stay in the result, so the contract
+/// rejects them.
+pub fn agent_update_request(
+    stored: &MoveResponse,
+    request: &Map<String, Value>,
+    mode: AgentUpdate,
+) -> Map<String, Value> {
+    let mut body = match mode {
+        AgentUpdate::Replace => {
+            Map::from_iter([("projectId".to_owned(), json!(stored.project_id))])
+        }
+        AgentUpdate::Merge => Map::from_iter([
+            ("projectId".to_owned(), json!(stored.project_id)),
+            ("name".to_owned(), json!(stored.name)),
+            ("prompt".to_owned(), json!(stored.prompt)),
+            ("runner".to_owned(), json!(stored.runner)),
+            ("profileId".to_owned(), json!(stored.profile_id)),
+            ("confirm".to_owned(), json!(stored.confirm)),
+            ("workflow".to_owned(), json!(stored.workflow)),
+            ("deliveryTarget".to_owned(), json!(stored.delivery_target)),
+            (
+                "runProjectTests".to_owned(),
+                json!(stored.run_project_tests),
+            ),
+            ("visualEvidence".to_owned(), json!(stored.visual_evidence)),
+        ]),
+    };
+    for (key, value) in request {
+        // The caller reads the revision and the idempotency key separately.
+        let control = key == "updatedAt" || key == "idempotencyKey";
+        if !control && !AGENT_UPDATE_READ_ONLY.contains(&key.as_str()) {
+            body.insert(key.clone(), value.clone());
+        }
+    }
+    body
+}
+
 pub fn agent_update(
     database: &mut SuplexDatabase,
     principal: &Principal,

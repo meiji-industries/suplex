@@ -18,7 +18,28 @@ the agent currently has a grant to the Move's project. The runtime exposes list,
 read, create, update, delete, start, run inspection, transcript, stop, and
 archive routes under `/api/agent/moves` and `/api/agent/move-runs` (with the
 same `/api/hermes` aliases). Create and start use idempotency keys; update and
-delete require the current `updatedAt`. Deleting a Move deletes its run records.
+delete require the current `updatedAt`. A stale `updatedAt` returns `412`
+`revision_stale`: read the Move again and retry. Deleting a Move deletes its
+run records.
+
+To change a Move, send `PATCH /api/agent/moves/{moveId}` with `updatedAt` and
+only the fields to change. Omitted fields keep their stored values. For
+example, this request turns off the start confirmation:
+
+```json
+{"confirm": false, "updatedAt": "2026-01-01T00:00:00.000Z"}
+```
+
+`PUT /api/agent/moves/{moveId}` replaces the Move. It accepts the Move as
+`GET` returns it, with your changes. `projectId` is optional and keeps the
+Move in its project. Another omitted optional field takes its create default.
+`PUT` and `PATCH` ignore the read-only fields `id`, `companyId`, `inputs`,
+`lastRun`, and `createdAt`, and reject other unknown fields with `400`. The
+writable fields are `projectId`, `name`, `prompt`, `runner`, `profileId`,
+`confirm`, `workflow`, `deliveryTarget`, `runProjectTests`, and
+`visualEvidence`; `/api/agent/openapi.json` publishes their types. A `task`
+Move always starts without confirmation, so Suplex stores `confirm: false` for
+it.
 Prompt Moves can require a person at their interactive terminal. The Agent API
 does not expose remote terminal interaction.
 

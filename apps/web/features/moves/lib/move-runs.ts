@@ -1,4 +1,4 @@
-import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
+import { skipToken, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 
 import type { MoveResponse } from "../../../contracts/generated/MoveResponse.js";
 import type { MoveRunResponse } from "../../../contracts/generated/MoveRunResponse.js";
@@ -12,14 +12,19 @@ export const runsInTerminal = (runner: MoveRunner): boolean => runner === "promp
 
 export const movesKey = (userId: string | undefined, companyId: string | undefined) => ["moves", userId, companyId] as const;
 
-/** Each move's latest terminal run. Other runners show through the tasks they start. */
-export function useShellRuns(companyId: string | undefined): Array<{ move: MoveResponse; run: MoveRunResponse }> {
+/** The company's moves. The sync feed pushes each change into this query; it polls while the feed is down. */
+export function useMoves(companyId: string | undefined): UseQueryResult<MoveResponse[]> {
   const user = useOptionalCompanyContext()?.user;
-  const moves = useQuery({
+  return useQuery({
     queryKey: movesKey(user?.id, companyId),
     queryFn: companyId ? ({ signal }) => listMoves(companyId, signal) : skipToken,
     ...syncedPolling(useSyncLive()),
   });
+}
+
+/** Each move's latest terminal run. Other runners show through the tasks they start. */
+export function useShellRuns(companyId: string | undefined): Array<{ move: MoveResponse; run: MoveRunResponse }> {
+  const moves = useMoves(companyId);
   return (moves.data ?? []).flatMap(move => move.lastRun && runsInTerminal(move.lastRun.runner) ? [{ move, run: move.lastRun }] : []);
 }
 

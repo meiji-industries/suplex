@@ -111,6 +111,8 @@
     },
     {"path":"/api/agent/moves","method":"GET","authentication":"agent credential","description":"List Moves in a project currently granted to an agent with the Move grant."},
     {"path":"/api/agent/moves","method":"POST","authentication":"agent credential","description":"Create a Move idempotently."},
+    {"path":"/api/agent/moves/{moveId}","method":"PATCH","authentication":"agent credential","description":"Change only the fields sent, such as {\"confirm\": false}, with the Move's current updatedAt. Omitted fields keep their values."},
+    {"path":"/api/agent/moves/{moveId}","method":"PUT","authentication":"agent credential","description":"Replace a Move with its current updatedAt. It accepts the Move as GET returns it: projectId is optional, and read-only fields are ignored. A task Move always starts without confirmation."},
     {"path":"/api/agent/moves/{moveId}/runs","method":"POST","authentication":"agent credential","description":"Start a Move idempotently. Prompt terminals remain interactive locally; no remote terminal interaction is provided."},
     {
       "path": "/api/agent/tasks",

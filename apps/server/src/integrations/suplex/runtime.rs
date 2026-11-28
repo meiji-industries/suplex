@@ -202,7 +202,9 @@ impl SuplexMcpRuntime {
                 Ok((if created { 201 } else { 200 }, json!(value)))
             }
             "suplex_update_move" => {
-                let (id, body, updated) = super::move_update_arguments(args)?;
+                let (id, request, updated) = super::move_update_arguments(args)?;
+                let stored = state.with_database(|db| moves::agent_get(db, principal, &id))?;
+                let body = super::move_update_body(&stored, &request)?;
                 Ok((
                     200,
                     json!(state.with_database(|db| moves::agent_update(
@@ -500,12 +502,19 @@ mod tests {
                 "{result}"
             );
         }
+        // A partial update changes only the fields it names.
         let updated = rpc("tools/call", json!({"name":"suplex_update_move","arguments":{
             "moveId":oauth_move_id,"updatedAt":oauth_move["result"]["structuredContent"]["body"]["updatedAt"],
-            "projectId":"project_api","name":"OAuth move updated","prompt":"Build it","runner":"task","workflow":"standard","deliveryTarget":"local_worktree","confirm":false
+            "name":"OAuth move updated"
         }})).await;
         assert_eq!(
             updated["result"]["structuredContent"]["status"], 200,
+            "{updated}"
+        );
+        let body = &updated["result"]["structuredContent"]["body"];
+        assert_eq!(
+            (body["name"].as_str(), body["deliveryTarget"].as_str()),
+            (Some("OAuth move updated"), Some("local_worktree")),
             "{updated}"
         );
         let deleted = rpc("tools/call", json!({"name":"suplex_delete_move","arguments":{"moveId":oauth_move_id,"updatedAt":updated["result"]["structuredContent"]["body"]["updatedAt"]}})).await;

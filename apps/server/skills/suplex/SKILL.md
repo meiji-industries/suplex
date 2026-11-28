@@ -72,6 +72,7 @@ python3 suplex_client.py tasks answer "$TASK_ID" --revision "$REVISION" --questi
 | `tasks dependencies TASK` | replace the complete prerequisite set |
 | `tasks turns TASK`, `tasks history TASK SESSION` | turns and one transcript page |
 | `moves list/get/create/update/delete/start/runs` | Moves |
+| `moves update MOVE --updated-at [--confirm \| --no-confirm] [--fields JSON]` | change only the named fields of a Move |
 | `runs get/transcript/stop/archive RUN` | Move runs |
 
 - Long or private text, such as a description, note, answer, or Move prompt,
@@ -542,8 +543,12 @@ Routes (MCP tool, client method):
   `projectId`, `name`, `prompt`, `runner`, `confirm`, and an `idempotencyKey`.
   Optional: `profileId`, `workflow`, `deliveryTarget`, `runProjectTests`,
   `visualEvidence`. The same idempotency rule as task creation applies.
-- `PUT /api/agent/moves/{moveId}` (`suplex_update_move`, `client.update_move`)
-  sends the complete Move body plus the Move's current `updatedAt`.
+- `PATCH /api/agent/moves/{moveId}` (`suplex_update_move`, `client.update_move`,
+  `moves update`) changes only the fields you send, plus the Move's current
+  `updatedAt`. Omitted fields keep their values. `PUT` on the same path
+  replaces the Move: it accepts the Move as `GET` returns it, with `projectId`
+  optional. Both ignore the read-only fields `id`, `companyId`, `inputs`,
+  `lastRun`, and `createdAt`, and reject other unknown fields.
   `DELETE /api/agent/moves/{moveId}?updatedAt=…` (`suplex_delete_move`,
   `client.delete_move`) also needs `updatedAt`. A stale `updatedAt` is
   rejected: read the Move again and retry. **Deleting a Move deletes its run
@@ -556,12 +561,17 @@ Routes (MCP tool, client method):
   (`suplex_archive_move_run`).
 
 ```python
+move = client.get_move(move_id)
+client.update_move(move_id, move["updatedAt"], confirm=False)  # start without asking
 run = client.start_move(move_id, inputs={"branch": "main"})
 transcript = client.get_move_run_transcript(run["id"])
 ```
 
+From a shell: `python3 suplex_client.py moves update MOVE --updated-at UPDATED_AT --no-confirm`.
+
 Starting a Move executes work. `confirm: true` makes the Suplex UI ask a person
-before a start; the API does not enforce it, so you must. Start, stop, delete,
+before a start; the API does not enforce it, so you must. A `task` Move always
+starts without confirmation: Suplex stores `confirm: false` for it. Start, stop, delete,
 or archive only when the person you work for asked for that exact action. A `prompt` Move may need a person at its
 interactive terminal; neither transport offers remote terminal interaction, so
 report a run that waits on a terminal instead of trying to drive it.

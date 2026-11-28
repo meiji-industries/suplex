@@ -33,7 +33,7 @@ run. There is no scheduling: a person starts every run.
 | Runner | What a run does |
 | --- | --- |
 | `prompt` | Opens a Worker agent, interactive, in a host terminal. The agent receives the rendered prompt and keeps its normal permission prompts. A login shell stays open after the agent exits. |
-| `script` | Runs the rendered text as a script in a login shell, in a host terminal. A login shell stays open after the script ends. |
+| `script` | Runs the rendered text as a script in a login shell, in a host terminal, and records its exit. A login shell stays open after the script ends. |
 | `pull_request_tasks` | Creates one queued Pull request repair task for each open pull request that is not excluded and has no open task, through `creation::create_browser`. The rendered prompt is the description of each task. |
 | `task` | Creates one task through `creation::create_browser` and starts it at once. The title is the move name, the description is the rendered text when it is not empty, and the task uses the saved workflow, delivery target, tests, and proof. |
 
@@ -183,16 +183,83 @@ A terminal run has these states:
 
 | State | Authority | Notes |
 | --- | --- | --- |
-| Live | The host terminal registry | `live` in a response is read from `HostTerminals::contains` at read time. It is never stored. |
+| Live | The host terminal registry | `live` in a response is read from `HostTerminals::contains` at read time by `moves::observed`. It is never stored. |
 | Ended | The host terminal registry | The terminal is gone: you chose Stop, the shell exited, or Suplex stopped. |
 | Archived | Suplex (`archived_at`) | Hidden from the run history, the moves list `lastRun`, Activity, and the Board. Still readable by ID. |
+
+### Run result
+
+Every run response has `status` (`MoveRunStatus`), `exitCode`, `endedAt`, and
+`error`. `run_response` derives them from the row as if the terminal were
+closed, and `observed` makes a terminal run without a recorded result
+`running` while the registry has its terminal. Every browser and agent read
+goes through `observed`, so an empty registry after a restart reads `unknown`,
+never `running`.
+
+| Runner | Result |
+| --- | --- |
+| `prompt`, `script` | `running` until the command ends. Exit code 0 is `succeeded`; another code or a signal is `failed`. `stopped` when Suplex closed the terminal first. `unknown` with no recorded result and no open terminal, such as an older run or one a restart cut off. |
+| `task`, `pull_request_tasks` | `started`, or `failed` when an outcome failed. No exit code or `endedAt`. No task status is read or copied. |
+
+**Command exit.** The command line writes the command's exit status to a
+private file, `runtime/move-results/<run>.exit` next to the database
+(`moves::result_file`), before the login shell after it starts
+(`shell::script`, `shell::command`). The host terminal looks for the file every
+200 ms and once more when the process ends (`Spec::with_command_exit`), with or
+without a viewer, and removes it. `record_end` stores `ended_at`, `exit_code`, and
+`result` once; a later end keeps the first result. When the
+terminal ends first, `with_exit` records the process exit: `stopped` when
+Suplex closed it, else the exit code. A script that runs `exit N` ends the
+terminal with that code. The login shell after a command keeps the directory
+and variables the command left. Stop and archive answer after the result is
+recorded (`HostTerminals::close_and_wait`).
+
+**Error.** `error` is not stored. `run_error` derives it at read time from the
+result and the exit code: a failed command names its exit code (or the
+signal), a stopped run says that Suplex closed the terminal first, an
+`unknown` run says that no result was recorded, and a failed task run counts
+its failed outcomes and gives the first reason. A `running`, `succeeded`, or
+`started` run has none. A single-run read (`GET /api/agent/move-runs/{id}`,
+`moves::agent_run`) adds the last complete output line from the saved plain
+text (`with_last_line`); lists, `lastRun`, the start response, and the browser
+routes state the exit code alone.
+
+### Output
+
+`terminals::plain::PlainLog` keeps a plain-text log of a move terminal next to
+the emulator. It removes control sequences and applies carriage returns,
+backspaces, tabs, and line erases to the current line. It skips the alternate
+screen and ignores other cursor movement. It keeps the last 2,000 lines, each
+cut at 4,000 characters, numbered from the start of the output.
+
+- **Agents.** `GET /api/agent/move-runs/{id}/transcript` (`moves::agent_output`)
+  needs the Move grant to see the run and the transcript grant
+  (`transcripts_granted_at`, read for each request) to read output; without it
+  the response is 403 `transcripts_grant_required`. It returns a page of lines
+  from `cursor` with `nextCursor`, `hasMore`, `droppedLines`, `partialLine`,
+  `live`, `status`, and `source`. Pages have up to `limit` lines (default 200,
+  at most 1,000) and about 60,000 bytes. While the terminal is in the registry,
+  also while it closes, the page comes from the live log
+  (`HostTerminals::plain_page`); after that from the `plain` key of
+  `transcript_json`, saved when the command ends and again when the terminal
+  ends. The saved log keeps its line numbers, so a cursor taken while the run
+  was live continues in the saved text. A transcript saved without the key
+  reads its replay through `plain::from_replay`, numbered from 0. A `task` or
+  `pull_request_tasks` run, or a terminal run with no saved output, returns 404.
+- **Browser.** Unchanged: the run view shows the live terminal or the saved
+  replay.
 
 - **Stop** (`DELETE /api/move-runs/{id}/terminal`) closes the terminal.
 - **Archive** (`POST /api/move-runs/{id}/archive`) sets `archived_at` once and
   closes the terminal if it is live. A repeated archive succeeds.
-- **Transcript.** When the terminal process ends, for any reason, the host
-  gives the screen and scrollback (up to 2,000 lines) to the run. Suplex
-  stores it in `transcript_json` as `{cols, rows, output}`.
+- **Transcript.** When the command ends, and again when the terminal process
+  ends for any reason, the host gives the screen and scrollback (up to 2,000
+  lines) to the run. Suplex stores it in `transcript_json` as
+  `{cols, rows, output, plain}`, where `plain` is the plain-text log
+  `{first, lines, partial}`. The browser reads only `cols`, `rows`, and
+  `output`. `HostTerminals::close` keeps the closing terminal
+  in the registry, not live, until its exit is saved, so its output stays
+  readable in between.
   `GET /api/move-runs/{id}/transcript` returns it, or 404 when there is none.
   An ended run shows it read-only in `run-transcript.tsx`. The page retries
   for a short time after Stop, because the save happens after the process
@@ -219,7 +286,8 @@ Deleting a move deletes its runs (the foreign key cascades).
 Every route checks the session and the CSRF rule, then project access through
 the move. Browser types come from `apps/web/contracts/generated`
 (`MoveResponse`, `MoveRunResponse`, `MoveRunsResponse`, `MovesResponse`,
-`MoveRunTranscript`, `MoveRunner`). Fetches live in
+`MoveRunTranscript`, `MoveRunner`, `MoveRunStatus`, and for the Agent API
+`MoveRunOutput` and `MoveRunOutputSource`). Fetches live in
 [`move-api.ts`](../../apps/web/features/moves/lib/move-api.ts).
 
 ## Storage
@@ -227,7 +295,7 @@ the move. Browser types come from `apps/web/contracts/generated`
 | Table | Columns | Migrations |
 | --- | --- | --- |
 | `suplex_moves` | `id`, `company_id`, `project_id`, `name`, `prompt`, `runner` (`prompt`, `script`, `pull_request_tasks`, `task`), `profile_id` (null on profile delete), `confirm`, `workflow`, `delivery_target`, `run_project_tests`, `visual_evidence`, `created_by_user_id`, timestamps. Unique `(project_id, name)`. | `20261001003021651_add_moves`, `20261001014053320_run_moves_in_a_shell`, `20261001030651655_move_run_types_and_providers`, `20261005000102976_task_moves` |
-| `suplex_move_runs` | `id`, `move_id`, `company_id`, `project_id`, `move_name`, `runner`, `prompt`, `inputs_json`, `excluded_pull_requests_json`, `outcomes_json`, `started_by_user_id`, `started_at`, `idempotency_key`, `archived_at`, `transcript_json`. Unique `(move_id, idempotency_key)`. | `20261001003021651_add_moves`, `20261001021153679_archive_move_runs`, `20261001021832268_save_move_run_transcripts` |
+| `suplex_move_runs` | `id`, `move_id`, `company_id`, `project_id`, `move_name`, `runner`, `prompt`, `inputs_json`, `excluded_pull_requests_json`, `outcomes_json`, `started_by_user_id`, `started_at`, `idempotency_key`, `archived_at`, `transcript_json`, `ended_at`, `exit_code`, `result` (`succeeded`, `failed`, `stopped`). Unique `(move_id, idempotency_key)`. | `20261001003021651_add_moves`, `20261001021153679_archive_move_runs`, `20261001021832268_save_move_run_transcripts`, `20261128160410478_record_move_run_results` |
 
 `20261001030651655` rebuilds `suplex_moves` to change its runner CHECK. It
 renames the `shell` runner to `prompt` in moves and in run history. Migrations
@@ -270,7 +338,8 @@ permissions, as in your own shell.
 | Fact | Authority |
 | --- | --- |
 | The move, its runner, agent, and confirmation | Suplex |
-| Whether a run is live | The host terminal registry |
+| Whether a run is live, and whether a terminal run is `running` | The host terminal registry |
+| A command's exit code and end | The command's own exit status file, read by the terminal owner |
 | Task status for `pull_request_tasks` and `task` outcomes | The task, read at display time |
 | Worktree contents and commits | Git |
 | Open pull requests | GitHub, read when the run starts |
@@ -286,8 +355,9 @@ reloads the page, and the reload cancels the start request.
 
 - A start request that the client cancels while it runs can leave a worktree
   without a run row, because the handler stops at the cancel point.
-- A command that ends in the moment between terminal open and the run insert
-  keeps no transcript.
+- A command runs as your user and could write its own exit status file.
+- A hard stop of Suplex (no shutdown) while a command runs saves no output
+  for it, and the run reads `unknown`.
 - Run worktrees accumulate. Archive does not remove them.
 - A Suplex restart ends every live terminal run.
 

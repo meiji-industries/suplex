@@ -33,7 +33,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{BridgeEvent, clamp, exit_reason};
+use super::{
+    BridgeEvent, clamp, exit_reason,
+    plain::{Page, PlainLog, PlainText},
+};
 
 // Fixed scrollback (about 5 MiB at 80 columns, 32 MiB at 500);
 // size it by width if wide terminals use too much memory.
@@ -65,6 +68,8 @@ pub struct Transcript {
     pub rows: u16,
     /// Bytes that reproduce the screen on a reset xterm.
     pub output: Vec<u8>,
+    /// The plain-text log, when the terminal keeps one.
+    pub plain: Option<PlainText>,
 }
 
 /// How a terminal's process ended, with its transcript.
@@ -101,6 +106,7 @@ pub struct Spec {
     command_exit: Option<CommandExit>,
     /// Variables beyond the user environment, never in an argument.
     environment: Vec<(String, String)>,
+    plain_log: bool,
 }
 
 /// `$SHELL`, else `/bin/zsh`, else `/bin/sh`.
@@ -129,6 +135,7 @@ impl Spec {
             on_exit: None,
             command_exit: None,
             environment: Vec::new(),
+            plain_log: false,
         }
     }
 
@@ -144,6 +151,7 @@ impl Spec {
             on_exit: None,
             command_exit: None,
             environment: Vec::new(),
+            plain_log: false,
         }
     }
 
@@ -160,6 +168,7 @@ impl Spec {
             on_exit: None,
             command_exit: None,
             environment: Vec::new(),
+            plain_log: false,
         }
     }
 
@@ -177,6 +186,7 @@ impl Spec {
             on_exit: None,
             command_exit: None,
             environment: Vec::new(),
+            plain_log: false,
         }
     }
 
@@ -210,6 +220,13 @@ impl Spec {
             path,
             save: Box::new(save),
         });
+        self
+    }
+
+    /// Keeps a plain-text log of the output, readable while the terminal
+    /// runs and given with each transcript.
+    pub fn with_plain_log(mut self) -> Self {
+        self.plain_log = true;
         self
     }
 
@@ -264,6 +281,7 @@ enum Command {
 
 struct Screen {
     parser: vt100::Parser,
+    plain: Option<PlainLog>,
     exited: Option<String>,
 }
 
@@ -317,31 +335,42 @@ impl HostTerminals {
         Some(Viewer::attach(terminal))
     }
 
-    /// The current screen and scrollback of terminal `id` while it runs.
-    pub fn transcript(&self, id: &str) -> Option<Transcript> {
-        let terminal = lock(&self.terminals)
-            .get(id)
-            .filter(|terminal| !terminal.close.is_cancelled())
-            .cloned()?;
-        Some(terminal.transcript())
-    }
-
     pub fn contains(&self, id: &str) -> bool {
         lock(&self.terminals)
             .get(id)
             .is_some_and(|terminal| !terminal.close.is_cancelled())
     }
 
+    /// Ends terminal `id`. It is no longer live at once, and stays readable
+    /// through [`Self::plain_page`] until its process has ended and its exit
+    /// callback has finished.
     pub fn close(&self, id: &str) {
-        if let Some(terminal) = lock(&self.terminals).remove(id) {
+        if let Some(terminal) = lock(&self.terminals).get(id) {
             terminal.close.cancel();
         }
+    }
+
+    /// A page of terminal `id`'s plain-text log, while its process runs or
+    /// its exit is being saved. `None` without a terminal or a log.
+    pub fn plain_page(
+        &self,
+        id: &str,
+        cursor: Option<u64>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Option<Page> {
+        let terminal = lock(&self.terminals).get(id).cloned()?;
+        let screen = lock(&terminal.screen);
+        screen
+            .plain
+            .as_ref()
+            .map(|log| log.page(cursor, limit, max_bytes))
     }
 
     /// Closes terminal `id` and waits a bounded time for its process to end
     /// and its exit callback to finish.
     pub async fn close_and_wait(&self, id: &str) {
-        let terminal = lock(&self.terminals).remove(id);
+        let terminal = lock(&self.terminals).get(id).cloned();
         if let Some(terminal) = terminal {
             terminal.close.cancel();
             let _ = tokio::time::timeout(HANGUP_GRACE * 3, terminal.finished.cancelled()).await;
@@ -424,6 +453,7 @@ fn spawn(
         persistent: spec.persistent,
         screen: Mutex::new(Screen {
             parser: vt100::Parser::new(rows, cols, SCROLLBACK_LINES),
+            plain: spec.plain_log.then(PlainLog::new),
             exited: None,
         }),
         events: broadcast::channel(BACKLOG).0,
@@ -514,7 +544,14 @@ async fn run(
         let _ = terminal.events.send(Event::Exited(reason.into()));
         let output = replay(&mut screen.parser);
         let (rows, cols) = screen.parser.screen().size();
-        Transcript { cols, rows, output }
+        // The process ended, so its unfinished last line is final.
+        let plain = screen.plain.as_ref().map(|log| log.snapshot().finished());
+        Transcript {
+            cols,
+            rows,
+            output,
+            plain,
+        }
     };
     if let Some(save) = on_exit {
         let exit = Exit {
@@ -595,12 +632,21 @@ impl Terminal {
         let mut screen = lock(&self.screen);
         let output = replay(&mut screen.parser);
         let (rows, cols) = screen.parser.screen().size();
-        Transcript { cols, rows, output }
+        let plain = screen.plain.as_ref().map(PlainLog::snapshot);
+        Transcript {
+            cols,
+            rows,
+            output,
+            plain,
+        }
     }
 
     fn publish(&self, bytes: &[u8]) {
         let mut screen = lock(&self.screen);
         screen.parser.process(bytes);
+        if let Some(log) = screen.plain.as_mut() {
+            log.process(bytes);
+        }
         let (rows, cols) = screen.parser.screen().size();
         let _ = self.events.send(Event::Output(bytes.into(), cols, rows));
     }
@@ -905,6 +951,7 @@ mod tests {
             file.display()
         );
         let spec = command(&script)
+            .with_plain_log()
             .with_command_exit(file.clone(), move |code, transcript| {
                 drop(sender.send((code, transcript)));
             })
@@ -918,12 +965,20 @@ mod tests {
         assert!(String::from_utf8_lossy(&transcript.output).contains("before"));
         assert!(terminals.contains(&id) && !file.exists());
         follow(&mut viewer, &mut parser(), |text| text.contains("after")).await;
-        let live = terminals.transcript(&id).unwrap();
-        assert!(String::from_utf8_lossy(&live.output).contains("beforeafter"));
+        let live = terminals.plain_page(&id, None, 100, 60_000).unwrap();
+        assert_eq!(live.partial_line.as_deref(), Some("beforeafter"));
         terminals.close(&id);
         let exit = exit.await.unwrap();
         assert!(exit.closed);
-        assert!(terminals.transcript(&id).is_none());
+        assert_eq!(exit.transcript.plain.unwrap().lines, ["beforeafter"]);
+        // The registry drops the terminal once its exit callback returns.
+        for _ in 0..100 {
+            if terminals.plain_page(&id, None, 100, 60_000).is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the ended terminal stayed in the registry");
     }
 
     #[tokio::test]

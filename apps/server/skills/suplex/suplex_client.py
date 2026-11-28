@@ -318,11 +318,11 @@ class SuplexClient:
         return self.call("GET", f"/api/agent/moves/{urllib.parse.quote(move_id)}/runs")
 
     def get_move_run(self, run_id: str) -> dict:
-        """A run with live, status, exitCode, and endedAt.
+        """A run with live, status, exitCode, endedAt, and error.
 
         status is running, succeeded, failed, stopped, started (a task run), or unknown. unknown means no
         recorded result and no open terminal; never read it as success. live is whether the terminal is open
-        now; a login shell can keep it open after the command ends."""
+        now; a login shell can keep it open after the command ends. error is a short failure summary or None."""
         return self.call("GET", f"/api/agent/move-runs/{urllib.parse.quote(run_id)}")
 
     def wait_move_run(self, run_id: str, timeout: float = 600, interval: float = 2) -> dict:
@@ -336,9 +336,12 @@ class SuplexClient:
                 raise SuplexError("The Move run is still running", 408, "move_run_running")
             time.sleep(interval)
 
-    def get_move_run_transcript(self, run_id: str) -> dict:
-        """The terminal output: live while the terminal is open, else as saved when the command or terminal ended."""
-        return self.call("GET", f"/api/agent/move-runs/{urllib.parse.quote(run_id)}/transcript")
+    def get_move_run_transcript(self, run_id: str, cursor: int | None = None, limit: int | None = None) -> dict:
+        """One page of a terminal run's output as plain text: live while the terminal is open, else as saved
+        when the command or terminal ended. Needs the transcript grant. Pass nextCursor as cursor for the next lines."""
+        query = {name: value for name, value in (("cursor", cursor), ("limit", limit)) if value is not None}
+        suffix = f"?{urllib.parse.urlencode(query)}" if query else ""
+        return self.call("GET", f"/api/agent/move-runs/{urllib.parse.quote(run_id)}/transcript{suffix}")
 
     def stop_move_run(self, run_id: str) -> None:
         """Stop a live run by closing its terminal."""
@@ -537,8 +540,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--key", help="idempotency key; derived from the request when omitted")
 
     runs = commands.add_parser("runs", help="Move runs").add_subparsers(dest="action", metavar="ACTION", required=True, parser_class=_Parser)
-    for action, help_text in (("get", "read a run"), ("transcript", "read a run transcript"), ("stop", "stop a live run"), ("archive", "archive a run")):
+    for action, help_text in (("get", "read a run and its status"), ("stop", "stop a live run"), ("archive", "archive a run")):
         runs.add_parser(action, help=help_text).add_argument("run")
+    sub = runs.add_parser("transcript", help="one page of a run's plain-text output; needs the transcript grant")
+    sub.add_argument("run")
+    sub.add_argument("--cursor", type=int, help="nextCursor from the previous page")
+    sub.add_argument("--limit", type=int, help="most lines in the page (1 to 1000, default 200)")
     sub = runs.add_parser("wait", help="read a run until its status is not running")
     sub.add_argument("run")
     sub.add_argument("--timeout", type=float, default=600, help="seconds; default 600")
@@ -626,10 +633,11 @@ def dispatch(client: SuplexClient, args: argparse.Namespace, stdin=None):
             return client.start_move(args.move, inputs=inputs, excluded_pull_requests=args.exclude_pull_request, key=args.key)
 
     if command == "runs":
+        if action == "transcript":
+            return client.get_move_run_transcript(args.run, cursor=args.cursor, limit=args.limit)
         if action == "wait":
             return client.wait_move_run(args.run, timeout=args.timeout)
-        method = {"get": client.get_move_run, "transcript": client.get_move_run_transcript,
-                  "stop": client.stop_move_run, "archive": client.archive_move_run}[action]
+        method = {"get": client.get_move_run, "stop": client.stop_move_run, "archive": client.archive_move_run}[action]
         return method(args.run)
     raise _UsageError("give a command; run with --help for the list")
 
@@ -797,6 +805,7 @@ def _self_check() -> None:
          {"inputs": {"branch": "main"}, "excludedPullRequests": [], "idempotencyKey": "k"}),
         (["runs", "get", "r1"], "GET", "/api/agent/move-runs/r1", None),
         (["runs", "transcript", "r1"], "GET", "/api/agent/move-runs/r1/transcript", None),
+        (["runs", "transcript", "r1", "--cursor", "0", "--limit", "50"], "GET", "/api/agent/move-runs/r1/transcript?cursor=0&limit=50", None),
         (["runs", "stop", "r1"], "DELETE", "/api/agent/move-runs/r1/terminal", None),
         (["runs", "archive", "r1"], "POST", "/api/agent/move-runs/r1/archive", None),
     ]

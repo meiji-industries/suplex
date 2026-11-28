@@ -378,10 +378,18 @@ impl Bridge {
                 .await
             }
             "suplex_get_move_run_transcript" => {
-                let id = super::run_id_arguments(args).map_err(invalid)?;
+                let tool = super::move_run_output_arguments(args).map_err(invalid)?;
+                let mut pairs = vec![("limit", tool.limit.to_string())];
+                if let Some(cursor) = tool.cursor {
+                    pairs.push(("cursor", cursor.to_string()));
+                }
                 self.request(
                     Method::GET,
-                    &format!("/api/agent/move-runs/{}/transcript", encode(&id)),
+                    &format!(
+                        "/api/agent/move-runs/{}/transcript?{}",
+                        encode(&tool.run_id),
+                        query(&pairs)
+                    ),
                     None,
                     &[],
                 )
@@ -905,11 +913,10 @@ mod tests {
             call("suplex_get_move_run", json!({"runId":run_id})).await["status"],
             200
         );
-        // Task runs have no terminal transcript; it is still the same concealed
-        // missing-transcript response exposed by the Agent API.
+        // Reading output needs the transcript grant, which this agent lacks.
         assert_eq!(
             call("suplex_get_move_run_transcript", json!({"runId":run_id})).await["status"],
-            404
+            403
         );
         assert_eq!(
             call("suplex_stop_move_run", json!({"runId":run_id})).await["status"],

@@ -566,8 +566,9 @@ Routes (MCP tool, client method):
 A run reports `live` (its terminal is open now), `status`, `exitCode`,
 `endedAt`, and `error`. A prompt or script run is `running` until its own
 command ends, then `succeeded` (exit code 0), `failed` (another code, or a
-signal), or `stopped` (the terminal was closed first). A login shell stays open
-after the command, so `live` can stay `true` after the result. `unknown` means
+signal), or `stopped` (the terminal was closed first). A script run's terminal
+ends with its script. A login shell stays open after a prompt run's agent, so
+`live` can stay `true` after its result. `unknown` means
 Suplex has no result and no open terminal, for example an older run or a host
 restart: never read it as success. A `task` or `pull_request_tasks` run is
 `started` or `failed`, with no exit code; read each task in `outcomes`. `error`
@@ -581,8 +582,8 @@ output.
 
 The output route returns plain text without terminal control sequences: from
 the open terminal, else as saved when the command or the terminal ended. The
-terminal merges standard output and standard error, and after the command it
-also has the login shell. Lines have stable numbers from the start of the
+terminal merges standard output and standard error. A script run's output
+ends with its script; after a prompt run's agent, it also has the login shell. Lines have stable numbers from the start of the
 output. Suplex keeps the last 2,000 lines; `droppedLines` counts requested
 lines that are gone. A page has up to `limit` lines (default 200, at most
 1,000) and about 60,000 bytes. Pass `nextCursor` as `cursor` to read the next

@@ -33,7 +33,7 @@ run. There is no scheduling: a person starts every run.
 | Runner | What a run does |
 | --- | --- |
 | `prompt` | Opens a Worker agent, interactive, in a host terminal. The agent receives the rendered prompt and keeps its normal permission prompts. A login shell stays open after the agent exits. |
-| `script` | Runs the rendered text as a script in a login shell, in a host terminal, and records its exit. A login shell stays open after the script ends. |
+| `script` | Runs the rendered text as a script in a login shell (`$SHELL -l -c`), in a host terminal, and records its exit. The terminal ends when the script ends. |
 | `pull_request_tasks` | Creates one queued Pull request repair task for each open pull request that is not excluded and has no open task, through `creation::create_browser`. The rendered prompt is the description of each task. |
 | `task` | Creates one task through `creation::create_browser` and starts it at once. The title is the move name, the description is the rendered text when it is not empty, and the task uses the saved workflow, delivery target, tests, and proof. |
 
@@ -192,7 +192,7 @@ A terminal run has these states:
 | State | Authority | Notes |
 | --- | --- | --- |
 | Live | The host terminal registry | `live` in a response is read from `HostTerminals::contains` at read time by `moves::observed`. It is never stored. |
-| Ended | The host terminal registry | The terminal is gone: you chose Stop, the shell exited, or Suplex stopped. |
+| Ended | The host terminal registry | The terminal is gone: the script ended, you chose Stop, the shell exited, or Suplex stopped. |
 | Archived | Suplex (`archived_at`) | Hidden from the run history, the moves list `lastRun`, Activity, and the Board. Still readable by ID. |
 
 ### Run result
@@ -209,18 +209,21 @@ never `running`.
 | `prompt`, `script` | `running` until the command ends. Exit code 0 is `succeeded`; another code or a signal is `failed`. `stopped` when Suplex closed the terminal first. `unknown` with no recorded result and no open terminal, such as an older run or one a restart cut off. |
 | `task`, `pull_request_tasks` | `started`, or `failed` when an outcome failed. No exit code or `endedAt`. No task status is read or copied. |
 
-**Command exit.** The command line writes the command's exit status to a
-private file, `runtime/move-results/<run>.exit` next to the database
-(`moves::result_file`), before the login shell after it starts
-(`shell::script`, `shell::command`). The host terminal looks for the file every
-200 ms and once more when the process ends (`Spec::with_command_exit`), with or
-without a viewer, and removes it. `record_end` stores `ended_at`, `exit_code`, and
-`result` once; a later end keeps the first result. When the
-terminal ends first, `with_exit` records the process exit: `stopped` when
-Suplex closed it, else the exit code. A script that runs `exit N` ends the
-terminal with that code. The login shell after a command keeps the directory
-and variables the command left. Stop and archive answer after the result is
-recorded (`HostTerminals::close_and_wait`).
+**Command exit.** A script is the whole `$SHELL -l -c` command
+(`shell::script`), so the terminal process ends with the script: with the
+status of its last command, or the code of its own `exit N`. `with_exit`
+records that exit: `stopped` when Suplex closed the terminal first, `failed`
+for a signal, else the exit code. A prompt run's command line writes the
+agent's exit status to a private file, `runtime/move-results/<run>.exit` next
+to the database (`moves::result_file`), before the login shell after it starts
+(`shell::command`). The host terminal looks for that file every 200 ms and
+once more when the process ends (`Spec::with_command_exit`), with or without a
+viewer, and removes it. The login shell after the agent keeps the directory
+and variables the agent left. `record_end` stores `ended_at`, `exit_code`, and
+`result` once; a later end keeps the first result. Both record the result
+before the terminal leaves the registry, so `live` is `false` only after it.
+Stop and archive answer after the result is recorded
+(`HostTerminals::close_and_wait`).
 
 **Error.** `error` is not stored. `run_error` derives it at read time from the
 result and the exit code: a failed command names its exit code (or the

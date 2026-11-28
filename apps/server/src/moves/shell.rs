@@ -1,6 +1,7 @@
 //! Terminal runners, in a host terminal at a fresh worktree. A prompt runs
-//! the selected agent, interactive, and you answer its permission prompts. A
-//! script runs as written. Either way a login shell stays open afterward.
+//! the selected agent, interactive, and you answer its permission prompts,
+//! then a login shell stays open. A script runs as written in a login shell,
+//! and the terminal ends with the script.
 //!
 //! Both run in a non-interactive login shell, which reads the login profile
 //! but not `.bashrc` or `.zshrc`. Many tool installers add their directory to
@@ -138,16 +139,11 @@ pub fn antigravity_args<'a>(model: &'a str, effort: &'a str, rest: &[&'a str]) -
     args
 }
 
-/// The user tool directories on PATH, the script as written, then a login
-/// shell after it exits. The status of the script's last command goes to
-/// `exit_file`. A script that exits itself ends the terminal with its status
-/// instead.
-pub fn script(script: &str, exit_file: &Path) -> String {
-    format!(
-        "{}\n{script}\n{}\nexec \"$SHELL\" -l",
-        user_path(),
-        record_exit(exit_file)
-    )
+/// The user tool directories on PATH, then the script as written. Nothing
+/// follows it, so the terminal ends with the script, with the status of its
+/// last command or of its own `exit`.
+pub fn script(script: &str) -> String {
+    format!("{}\n{script}", user_path())
 }
 
 fn git(directory: &Path, args: &[&str]) -> Result<(), String> {
@@ -249,11 +245,12 @@ mod tests {
     }
 
     #[test]
-    fn a_script_keeps_its_text_and_the_shell_after_it() {
-        let line = script("echo 'a'\nfalse", Path::new("/run/x/exit"));
-        assert!(line.starts_with(&format!("{}\necho 'a'\nfalse\n", user_path())));
-        assert!(line.ends_with("\nprintf '%s\\n' \"$?\" > '/run/x/exit'\nexec \"$SHELL\" -l"));
-        for text in [".bashrc", ".zshrc", "source ", " . ", " -i"] {
+    fn a_script_keeps_its_text_and_nothing_follows_it() {
+        let line = script("echo 'a'\nfalse");
+        assert_eq!(line, format!("{}\necho 'a'\nfalse", user_path()));
+        for text in [
+            ".bashrc", ".zshrc", "source ", " . ", " -i", "exec ", "$SHELL",
+        ] {
             assert!(!line.contains(text), "{text}");
         }
         assert!(
@@ -279,7 +276,8 @@ mod tests {
     }
 
     /// Runs `line` as `Spec::move_run` would, without `-l` so the host
-    /// profile does not apply, with a minimal PATH and `$SHELL` as `true`.
+    /// profile does not apply, with a minimal PATH. `$SHELL` is `true`, so a
+    /// follow-on login shell would end with status 0.
     fn run(shell: &str, home: &Path, path: &str, line: &str) -> (i32, String) {
         let output = Command::new(shell)
             .args(["-c", line])
@@ -320,12 +318,12 @@ mod tests {
             }
             let local = home.0.join(".local/bin").display().to_string();
             let path = format!("/usr/bin:{local}:/bin");
-            let exit = home.0.join("exit");
             let text = "fly-tool; local-tool; cargo-tool; mise-tool\n\
                 printf '%s|%s\\n' \"$PATH\" \"$(pwd -P)\"\n\
                 printf '%s\\n' \"${suplex_tool_directory-unset}\"\nfalse";
-            let (status, output) = run(shell, &home.0, &path, &script(text, &exit));
-            assert_eq!(status, 0, "{shell}: {output}");
+            // The shell ends with the status of the script's last command.
+            let (status, output) = run(shell, &home.0, &path, &script(text));
+            assert_eq!(status, 1, "{shell}: {output}");
             let lines = output.lines().collect::<Vec<_>>();
             assert_eq!(
                 lines[..4],
@@ -348,16 +346,12 @@ mod tests {
                 "{shell}: existing PATH order kept, no duplicate, no missing directory"
             );
             assert_eq!(lines[5], "unset", "{shell}");
-            assert_eq!(fs::read_to_string(&exit).unwrap(), "1\n", "{shell}");
 
-            let (status, _) = run(shell, &home.0, &path, &script("", &exit));
+            let (status, _) = run(shell, &home.0, &path, &script(""));
             assert_eq!(status, 0, "{shell}");
-            assert_eq!(fs::read_to_string(&exit).unwrap(), "0\n", "{shell}");
 
-            fs::remove_file(&exit).unwrap();
-            let (status, _) = run(shell, &home.0, &path, &script("exit 7", &exit));
-            assert_eq!(status, 7, "{shell}");
-            assert!(!exit.exists(), "{shell}");
+            let (status, output) = run(shell, &home.0, &path, &script("exit 7\necho after"));
+            assert_eq!((status, output.as_str()), (7, ""), "{shell}");
         }
     }
 }

@@ -1105,7 +1105,7 @@ pub fn observed_move(terminals: &HostTerminals, mut item: MoveResponse) -> MoveR
 }
 
 /// Records how a terminal run's command ended, once. A later end, such as the
-/// login shell after the command closing, keeps the first result.
+/// login shell after a prompt run's agent closing, keeps the first result.
 pub(crate) fn record_end(
     database: &SuplexDatabase,
     run_id: &str,
@@ -1422,12 +1422,15 @@ pub async fn start(
     let outcomes = async {
         Ok::<_, Box<dyn Error + Send + Sync>>(match stored.runner {
         MoveRunner::Prompt | MoveRunner::Script => {
-            let exit_file = state.with_database(|database| {
-                result_file(database.connection().path().map(std::path::Path::new), &run_id)
-            })?;
-            let (command, endpoint) = if stored.runner == MoveRunner::Script {
-                (shell::script(&rendered, &exit_file), None)
+            // A script is the whole command: its terminal ends with it. A
+            // prompt run writes the agent's exit code to a file, because a
+            // login shell follows the agent.
+            let (command, exit_file, endpoint) = if stored.runner == MoveRunner::Script {
+                (shell::script(&rendered), None, None)
             } else {
+                let exit_file = state.with_database(|database| {
+                    result_file(database.connection().path().map(std::path::Path::new), &run_id)
+                })?;
                 let (profile, database_path) = state.with_database(|database| {
                     let profile = crate::tasks::commands::selected_profile(
                         database,
@@ -1442,7 +1445,7 @@ pub async fn start(
                 let endpoint = agent::Endpoint::register(&database_path, &profile, &run_id)?;
                 let command =
                     shell::command(&profile, endpoint.as_ref(), &project.base_branch, &rendered, &exit_file);
-                (command, endpoint)
+                (command, Some(exit_file), endpoint)
             };
             let worktree =
                 std::path::Path::new(&project.worktree_root).join(format!("move-{run_id}"));
@@ -1574,16 +1577,17 @@ pub fn archive_run(
 }
 
 /// Opens the host terminal of a prompt or script run. The run records its
-/// result from its own process: the exit code its command writes to
-/// `exit_file` while the login shell after it stays open, else the exit of
-/// the terminal process. Each end saves the transcript, so a host restart
-/// after the command ended keeps it.
+/// result from its own process: for a prompt run, the exit code the agent
+/// command writes to `exit_file` while the login shell after it stays open;
+/// else the exit of the terminal process, which for a script run is the
+/// script's exit. Each end saves the transcript, so a host restart after the
+/// command ended keeps it.
 pub(crate) fn open_terminal_run(
     state: &AppState,
     run_id: &str,
     command: &str,
     cwd: std::path::PathBuf,
-    exit_file: std::path::PathBuf,
+    exit_file: Option<std::path::PathBuf>,
     endpoint: Option<agent::Endpoint>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let (saving, saved_run) = (state.clone(), run_id.to_owned());
@@ -1592,10 +1596,11 @@ pub(crate) fn open_terminal_run(
         .as_ref()
         .map(|endpoint| endpoint.environment.clone())
         .unwrap_or_default();
-    let spec = crate::terminals::host::Spec::move_run(command, cwd)
+    let mut spec = crate::terminals::host::Spec::move_run(command, cwd)
         .with_environment(environment)
-        .with_plain_log()
-        .with_command_exit(exit_file, move |code, transcript| {
+        .with_plain_log();
+    if let Some(exit_file) = exit_file {
+        spec = spec.with_command_exit(exit_file, move |code, transcript| {
             // The login shell stays open; the run's own command ended.
             if let Err(error) = ending.with_database(|database| {
                 record_end(database, &ended_run, command_result(code), Some(code))?;
@@ -1603,24 +1608,25 @@ pub(crate) fn open_terminal_run(
             }) {
                 eprintln!("Suplex could not record the move run result: {error}");
             }
-        })
-        .with_exit(move |exit| {
-            // Without a recorded result, the command ended the terminal
-            // itself, or Suplex closed the terminal first.
-            let result = match exit.code {
-                _ if exit.closed => MoveRunStatus::Stopped,
-                Some(code) => command_result(code),
-                None => MoveRunStatus::Failed,
-            };
-            if let Err(error) = saving.with_database(|database| {
-                record_end(database, &saved_run, result, exit.code)?;
-                save_transcript(database, &saved_run, exit.transcript)
-            }) {
-                eprintln!("Suplex could not save the move run transcript: {error}");
-            }
-            // The endpoint files last as long as the agent's terminal.
-            drop(endpoint);
         });
+    }
+    let spec = spec.with_exit(move |exit| {
+        // Without a recorded result, the command ended the terminal
+        // itself, or Suplex closed the terminal first.
+        let result = match exit.code {
+            _ if exit.closed => MoveRunStatus::Stopped,
+            Some(code) => command_result(code),
+            None => MoveRunStatus::Failed,
+        };
+        if let Err(error) = saving.with_database(|database| {
+            record_end(database, &saved_run, result, exit.code)?;
+            save_transcript(database, &saved_run, exit.transcript)
+        }) {
+            eprintln!("Suplex could not save the move run transcript: {error}");
+        }
+        // The endpoint files last as long as the agent's terminal.
+        drop(endpoint);
+    });
     state
         .host_terminals
         .open(&shell::terminal_id(run_id), spec, 120, 32)?;

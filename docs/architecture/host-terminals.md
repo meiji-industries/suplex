@@ -41,7 +41,7 @@ queries.
 | Task Shell (experiment on) | `host-shell-<task>` | `Spec::shell` | Task worktree | Closed on archive, and when idle after the task finishes. |
 | Session Mirror (experiment on) | from the session | `Spec::mirror` | Task worktree | Read-only; closes 5 seconds after its last viewer. |
 | Provider sign-in | from the login | `Spec::sign_in` | Host | Ends when the sign-in command exits; idle cleanup closes it when the experiment is off. |
-| Move run | `move-run:<run>` | `Spec::move_run` | Run worktree | Persistent. See [Moves](moves.md). |
+| Move run | `move-run:<run>` | `Spec::move_run` | Run worktree | Persistent until its command ends: a script run ends with its script; a prompt run's login shell stays open after its agent. See [Moves](moves.md). |
 | Quick shell | `quick-shell:<user>` | `Spec::quick_shell` | Home directory | Persistent. See [quick shell](#quick-shell). |
 
 The Terminal settings page turns the host terminal experiment on for task
@@ -60,11 +60,13 @@ variables do not reach the terminal.
 
 ## Transcripts
 
-`Spec::with_transcript(save)` gives the terminal's final screen and scrollback
-to `save` when the process ends, for any reason, including shutdown. `save`
-runs on a blocking thread before the terminal reports that it finished, so
-shutdown waits for it. Move runs use this to store a transcript. Other kinds
-keep none.
+`Spec::with_exit(save)` gives the exit code and the terminal's final screen
+and scrollback to `save` when the process ends, for any reason, including
+shutdown. Before that, the terminal reads output still in the PTY for up to
+500 ms, so the transcript ends with the process's last output. `save` runs on
+a blocking thread before the terminal reports that it finished, so shutdown
+waits for it. Move runs use this to store a transcript. Other kinds keep
+none.
 
 ## Browser connections
 

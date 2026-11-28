@@ -322,7 +322,8 @@ class SuplexClient:
 
         status is running, succeeded, failed, stopped, started (a task run), or unknown. unknown means no
         recorded result and no open terminal; never read it as success. live is whether the terminal is open
-        now; a login shell can keep it open after the command ends. error is a short failure summary or None."""
+        now. A script run's terminal ends with its script; a login shell can keep a prompt run's terminal
+        open after its agent ends. error is a short failure summary or None."""
         return self.call("GET", f"/api/agent/move-runs/{urllib.parse.quote(run_id)}")
 
     def wait_move_run(self, run_id: str, timeout: float = 600, interval: float = 2) -> dict:

@@ -47,9 +47,10 @@ A Move run reports `live`, `status`, `exitCode`, `endedAt`, and `error`. `live` 
 whether the run's host terminal is open now. A prompt or script run is
 `running` until its own command ends; then it is `succeeded` (exit code `0`),
 `failed` (another exit code, or a signal), or `stopped` (Suplex closed the
-terminal first). The command writes its exit status before the login shell
-that follows it opens, so the result and `endedAt` arrive while `live` is
-still `true`. `unknown` means no recorded result and no open terminal, such
+terminal first). A script run's terminal ends with its script, so `live`
+becomes `false` when the result arrives. A prompt run's agent writes its exit
+status before the login shell that follows it opens, so its result and
+`endedAt` arrive while `live` is still `true`. `unknown` means no recorded result and no open terminal, such
 as an older run or a run that a host restart cut off; it is never a success.
 A `task` or `pull_request_tasks` run is `started`, or `failed` when a task
 could not start, and has no exit code; each task in `outcomes` reports its
@@ -86,8 +87,9 @@ Suplex removes terminal control sequences and applies carriage returns,
 backspaces, and line erases to each line. Output on the alternate screen, such
 as a full-screen program, is not included, and other cursor movement is
 ignored, so a program that redraws its interface reads approximately. The
-terminal merges standard output and standard error. After the command ends,
-the output also has the login shell that stays open.
+terminal merges standard output and standard error. A script run's output
+ends with its script. After a prompt run's agent ends, the output also has the
+login shell that stays open.
 
 | Query | Meaning |
 | --- | --- |

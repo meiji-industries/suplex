@@ -605,6 +605,81 @@ pub(crate) mod tests {
         assert_eq!(agent.call(reqwest::Method::GET, &format!("/api/agent/move-runs/{run_id}"), None).await.0, 200);
     }
 
+    /// The company feed's moves once `ready` holds for them.
+    async fn published_moves(
+        receiver: &tokio::sync::watch::Receiver<Option<crate::sync::Published>>,
+        ready: impl Fn(&Value) -> bool,
+    ) -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let moves = receiver.borrow().as_ref().map(|lists| serde_json::to_value(&*lists.moves).unwrap());
+            if let Some(moves) = moves.filter(|moves| ready(moves)) {
+                return moves;
+            }
+            assert!(std::time::Instant::now() < deadline, "the feed did not publish the moves");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// An agent's move edit and the end of an agent's run reach every reader
+    /// the same way: the agent API, the browser routes, and the sync feed.
+    #[tokio::test]
+    async fn agent_move_changes_match_the_browser_routes_and_the_sync_feed() {
+        let agent = agent().await;
+        grant_moves(&agent);
+        let state = agent.server.state.clone();
+        let admin = Some(agent.server.admin_cookie.as_str());
+        let script = json!({"projectId":"project_api","name":"Agent script","prompt":"sleep 600","runner":"script","confirm":true,"idempotencyKey":"agent-script"});
+        let (status, created) = agent.call(reqwest::Method::POST, "/api/agent/moves", Some(script.clone())).await;
+        assert_eq!(status, 201, "{created}");
+        let move_id = created["id"].as_str().unwrap().to_owned();
+        let receiver = state.company_feed.subscribe("company_api");
+        published_moves(&receiver, |moves| moves[0]["confirm"] == true).await;
+
+        let mut edit = script;
+        edit["confirm"] = json!(false);
+        edit["updatedAt"] = created["updatedAt"].clone();
+        let (status, edited) = agent.call(reqwest::Method::PUT, &format!("/api/agent/moves/{move_id}"), Some(edit)).await;
+        assert_eq!((status, &edited["confirm"]), (200, &json!(false)), "{edited}");
+
+        // An agent-started run. The run row and its open host terminal are what
+        // `moves::start` writes; the fixture repository is not a worktree host.
+        let run_id = "moverun_agent";
+        state.with_database(|database| database.connection().execute(
+            "INSERT INTO suplex_move_runs (id, move_id, company_id, project_id, move_name, runner, prompt, inputs_json, excluded_pull_requests_json, outcomes_json, started_by_external_agent_id, started_at, idempotency_key) VALUES (?1, ?2, 'company_api', 'project_api', 'Agent script', 'script', 'sleep 600', '{}', '[]', '[]', ?3, ?4, 'agent-run')",
+            params![run_id, move_id, agent.agent_id, Utc::now().to_rfc3339()],
+        ).unwrap());
+        let terminal = crate::moves::shell::terminal_id(run_id);
+        let viewer = state.host_terminals.open(&terminal, crate::terminals::host::Spec::move_run("sleep 600", agent.root.clone()), 80, 24).unwrap();
+
+        let readers = || async {
+            let agent_move = agent.call(reqwest::Method::GET, &format!("/api/agent/moves/{move_id}"), None).await.1;
+            let agent_list = agent.call(reqwest::Method::GET, "/api/agent/moves?projectId=project_api", None).await.1;
+            let browser = agent.server.send(reqwest::Method::GET, "/api/companies/company_api/moves", admin, None).await.1;
+            let agent_runs = agent.call(reqwest::Method::GET, &format!("/api/agent/moves/{move_id}/runs"), None).await.1;
+            let agent_run = agent.call(reqwest::Method::GET, &format!("/api/agent/move-runs/{run_id}"), None).await.1;
+            let browser_runs = agent.server.send(reqwest::Method::GET, &format!("/api/moves/{move_id}/runs"), admin, None).await.1;
+            assert_eq!(agent_list["moves"], json!([agent_move.clone()]));
+            assert_eq!(browser["moves"], json!([agent_move.clone()]));
+            assert_eq!(browser_runs, agent_runs);
+            assert_eq!(agent_runs["runs"], json!([agent_run]));
+            agent_move
+        };
+        let live = |moves: &Value| moves[0]["lastRun"]["live"] == true;
+        let published = published_moves(&receiver, |moves| moves[0]["confirm"] == false && live(moves)).await;
+        let observed = readers().await;
+        assert_eq!((&observed["confirm"], &observed["lastRun"]["id"], &observed["lastRun"]["live"]), (&json!(false), &json!(run_id), &json!(true)));
+        assert_eq!(published, json!([observed]));
+
+        let (status, _) = agent.call(reqwest::Method::DELETE, &format!("/api/agent/move-runs/{run_id}/terminal"), None).await;
+        assert_eq!(status, 204);
+        let published = published_moves(&receiver, |moves| !live(moves)).await;
+        let ended = readers().await;
+        assert_eq!((&ended["confirm"], &ended["lastRun"]["live"]), (&json!(false), &json!(false)));
+        assert_eq!(published, json!([ended]));
+        drop(viewer);
+    }
+
     /// The writable fields of a Move response, to show what an update kept.
     fn move_settings(value: &Value) -> Value {
         let keys = [

@@ -233,11 +233,9 @@ impl SuplexMcpRuntime {
             }
             "suplex_start_move" => {
                 let (id, body) = super::move_run_arguments(args)?;
-                let (created, mut run) =
+                let (created, run) =
                     moves::start(state, moves::RunActor::Agent(principal), &id, body).await?;
-                run.live = state
-                    .host_terminals
-                    .contains(&moves::shell::terminal_id(&run.id));
+                let run = moves::observed(&state.host_terminals, run);
                 Ok((if created { 201 } else { 200 }, json!(run)))
             }
             "suplex_list_move_runs" => {

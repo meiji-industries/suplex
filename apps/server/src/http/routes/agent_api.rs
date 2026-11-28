@@ -519,10 +519,8 @@ async fn start_move(
     )
     .await
     {
-        Ok((created, mut run)) => {
-            run.live = state
-                .host_terminals
-                .contains(&moves::shell::terminal_id(&run.id));
+        Ok((created, run)) => {
+            let run = moves::observed(&state.host_terminals, run);
             no_store(
                 if created {
                     StatusCode::CREATED

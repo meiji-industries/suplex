@@ -231,6 +231,7 @@ mod tests {
             reasoning_level: "medium".to_owned(),
             service_tier: "default".to_owned(),
             provider_instance_id: None,
+            specialist_id: None,
         };
         agent_profiles::create(&mut fixture.database, &fixture.admin, &input, fixture.now)
             .unwrap()

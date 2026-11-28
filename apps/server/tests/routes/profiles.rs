@@ -35,7 +35,7 @@ mod tests {
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         assert_eq!(
             body,
-            r#"{"provider":"codex","model":"gpt-6-sol","reasoningLevel":"medium","serviceTier":"priority","providerInstanceId":null,"name":"Fixed","role":"worker","avatarSeed":"0123456789abcdef0123456789abcdef","id":"profile_fixed","archivedAt":null,"createdAt":"2026-09-24T00:00:00.000Z","updatedAt":"2026-09-24T00:00:00.000Z"}"#
+            r#"{"provider":"codex","model":"gpt-6-sol","reasoningLevel":"medium","serviceTier":"priority","providerInstanceId":null,"name":"Fixed","role":"worker","avatarSeed":"0123456789abcdef0123456789abcdef","specialistId":null,"id":"profile_fixed","archivedAt":null,"createdAt":"2026-09-24T00:00:00.000Z","updatedAt":"2026-09-24T00:00:00.000Z"}"#
         );
     }
 
@@ -115,6 +115,7 @@ mod tests {
                 reasoning_level: "medium".to_owned(),
                 service_tier: "default".to_owned(),
                 provider_instance_id: None,
+                specialist_id: None,
             };
             let worker = agent_profiles::create(database, "user_development", &input, now).unwrap().id;
             database.connection().execute("INSERT INTO suplex_users (id, display_name, username, role, status, created_at, updated_at, identity_version) VALUES ('member', 'M', 'member', 'member', 'active', ?1, ?1, 1)", [now.to_rfc3339()]).unwrap();

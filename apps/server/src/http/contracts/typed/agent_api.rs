@@ -169,6 +169,15 @@ pub struct TaskCreateBody {
     pub visual_evidence: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dry_run: Option<bool>,
+    /// The specialist to run; wins over task type and labels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub specialist_id: Option<String>,
+    /// A task type that a specialist definition can route on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_type: Option<String>,
+    /// Labels that a specialist definition can route on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Vec<String>>,
     /// The schema passes unknown keys through; the service rejects them.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -506,7 +515,13 @@ impl Contract for TaskCreateBody {
             .opt("deliveryTarget", choice::<DeliveryTarget>)
             .opt("runProjectTests", flag)
             .opt("visualEvidence", one_of(VISUAL_EVIDENCE))
-            .opt("dryRun", dry_run);
+            .opt("dryRun", dry_run)
+            .opt("specialistId", text(1, 128))
+            .opt("taskType", text(1, 128))
+            .opt(
+                "labels",
+                list(text(1, 256), 0, super::tasks::MAX_TASK_LABELS),
+            );
         let named = |name| {
             fields
                 .raw(name)

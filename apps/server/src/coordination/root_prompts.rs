@@ -127,6 +127,10 @@ pub fn initial_coordinator_prompt(
             visual_evidence_instruction(visual_evidence),
         )
     };
+    if let Some(section) = crate::specialists::brief::coordinator_section(&context["configuration"])
+    {
+        prompt.push_str(&format!("\n\n{section}"));
+    }
     let pending = dependencies
         .iter()
         .filter(|dependency| dependency.status != TaskStatus::Delivered)
@@ -158,6 +162,8 @@ pub struct WorkerAssignmentText<'a> {
     pub verification_range: Option<(&'a str, &'a str)>,
     /// `(label, report text)` of the Advisor report a repair implements.
     pub advisor_report: Option<(&'a str, &'a str)>,
+    /// The specialist brief of a specialist task.
+    pub specialist: Option<&'a str>,
 }
 
 pub fn compose_worker_assignment(assignment: &WorkerAssignmentText<'_>) -> Result<String, String> {
@@ -179,6 +185,9 @@ pub fn compose_worker_assignment(assignment: &WorkerAssignmentText<'_>) -> Resul
     }
     sections.push(format!("Acceptance criteria:\n{criteria}"));
     sections.push(format!("Worker instructions:\n{}", assignment.instruction));
+    if let Some(specialist) = assignment.specialist {
+        sections.push(format!("Specialist brief:\n{specialist}"));
+    }
     sections.push(format!(
         "Screenshots:\n{}",
         visual_evidence_instruction(assignment.visual_evidence)
@@ -727,11 +736,79 @@ mod tests {
             visual_evidence: "off",
             verification_range: None,
             advisor_report: None,
+            specialist: None,
         })
         .unwrap();
         assert_eq!(text, include_str!("root_worker_assignment_example.txt"));
         let prompt = worker_prompt("planned", "implementation", &text).unwrap();
         assert!(prompt.ends_with(&format!("\n\nAssignment:\n{text}")));
+    }
+
+    /// A specialist task carries persona, scope, memory, output, and gates to
+    /// the Coordinator and to every Worker assignment; a general task does not.
+    #[test]
+    fn specialist_tasks_carry_the_brief_to_coordinator_and_worker() {
+        let definition = crate::specialists::find("content").unwrap().clone();
+        let snapshot = crate::specialists::brief::TaskSpecialist {
+            matched_by: crate::specialists::routing::SpecialistMatchKind::Label,
+            reason: "The label seo:approved matches Content Specialist.".into(),
+            definition,
+        };
+        let configuration = json!({"visualEvidence":"off","specialist":snapshot});
+        let context = json!({"configuration":configuration,"images":[]});
+        let expected = [
+            "Specialist: Content Specialist (content)",
+            "Persona and instructions:\nYou are the Content Specialist.",
+            "Scope:\n- May read: server/content/blog",
+            "- May write: server/content/blog",
+            "- Must not touch: Application code; Pricing",
+            "Memory and context:\n- Posts live in server/content/blog.",
+            "Output contract:\n- Markdown posts under server/content/blog.",
+            "Quality gates:\n- Every copy rule in .agents/skills/blog-authoring/SKILL.md passes.",
+            "unslop:",
+        ];
+        for workflow in [Workflow::Standard, Workflow::DirectBuild] {
+            let mut control = TaskControlRow::fixture();
+            control.workflow = workflow;
+            let prompt = initial_coordinator_prompt(&control, &context, &[]);
+            for text in expected
+                .iter()
+                .chain(&["review the diff against the scope"])
+            {
+                assert!(prompt.contains(text), "{workflow:?} missing {text:?}");
+            }
+        }
+        let brief = crate::specialists::brief::worker_section(&configuration, None).unwrap();
+        let criteria = vec!["The post ships".to_owned()];
+        for purpose in ["implementation", "verification"] {
+            let text = compose_worker_assignment(&WorkerAssignmentText {
+                mode: "planned",
+                purpose,
+                plan: Some("Write the post"),
+                acceptance_criteria: &criteria,
+                instruction: "Implement the plan.",
+                visual_evidence: "off",
+                verification_range: None,
+                advisor_report: None,
+                specialist: Some(&brief),
+            })
+            .unwrap();
+            assert!(text.contains("Specialist brief:\nSpecialist: Content Specialist"));
+            for text_part in expected {
+                assert!(text.contains(text_part), "{purpose} missing {text_part:?}");
+            }
+        }
+        // The prompt reads the task's snapshot, not the current definition.
+        let mut changed = context.clone();
+        changed["configuration"]["specialist"]["definition"]["persona"] = json!("Snapshot persona");
+        let prompt = initial_coordinator_prompt(&TaskControlRow::fixture(), &changed, &[]);
+        assert!(prompt.contains("Persona and instructions:\nSnapshot persona"));
+        // A general task has no specialist text.
+        let general = json!({"configuration":{"visualEvidence":"off"},"images":[]});
+        assert!(
+            !initial_coordinator_prompt(&TaskControlRow::fixture(), &general, &[])
+                .contains("Specialist")
+        );
     }
 
     fn range() -> crate::coordination::workflows::ReviewRange {
@@ -889,6 +966,7 @@ mod tests {
             visual_evidence: "capture",
             verification_range: Some((&range.base_sha, &range.head_sha)),
             advisor_report: Some(("Rater", "Rated 7")),
+            specialist: None,
         })
         .unwrap();
         assert_eq!(
@@ -905,6 +983,7 @@ mod tests {
             visual_evidence: "off",
             verification_range: Some((&range.base_sha, &range.head_sha)),
             advisor_report: None,
+            specialist: None,
         })
         .unwrap();
         assert_eq!(

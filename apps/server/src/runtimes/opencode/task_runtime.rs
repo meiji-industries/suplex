@@ -1194,6 +1194,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
                     reasoning_level: "medium".into(),
                     service_tier: "default".into(),
                     provider_instance_id: None,
+                    specialist_id: None,
                 },
                 now,
             )

@@ -13,6 +13,7 @@ mod profiles;
 mod projects;
 mod runtimes;
 mod shared;
+mod specialists;
 mod sync;
 mod tasks;
 mod telemetry;

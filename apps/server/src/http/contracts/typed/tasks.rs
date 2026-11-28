@@ -16,6 +16,7 @@ use super::{
 const MAX_TASK_IMAGES: usize = 8;
 const MAX_TASK_IMAGE_BASE64_LENGTH: usize = 11_184_812;
 const MAX_TASK_DEPENDENCIES: usize = 50;
+pub(crate) const MAX_TASK_LABELS: usize = 20;
 pub(crate) const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
 pub(crate) const VISUAL_EVIDENCE: &[&str] = &["off", "capture", "required"];
 const IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
@@ -100,6 +101,26 @@ pub struct TaskCreateBody {
     #[serde(default)]
     #[garde(length(max = MAX_TASK_DEPENDENCIES), dive)]
     pub blocked_by_pull_requests: Vec<PullRequestDependency>,
+    /// The specialist to run; wins over task type and labels. See `docs/specialists.md`.
+    #[serde(
+        default,
+        deserialize_with = "optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[garde(inner(length(min = 1, max = 128)))]
+    pub specialist_id: Option<String>,
+    /// A task type that a specialist definition can route on.
+    #[serde(
+        default,
+        deserialize_with = "optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[garde(inner(length(min = 1, max = 128)))]
+    pub task_type: Option<String>,
+    /// Labels that a specialist definition can route on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[garde(length(max = MAX_TASK_LABELS), inner(length(min = 1, max = 256)))]
+    pub labels: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Validate)]
@@ -619,7 +640,10 @@ impl Contract for TaskCreateBody {
             .opt("source", source)
             .opt("issue", nullable(issue_association))
             .or("workflow", json!("standard"), choice::<Workflow>)
-            .or("advisorProfileIds", json!({}), advisors);
+            .or("advisorProfileIds", json!({}), advisors)
+            .opt("specialistId", text(1, 128))
+            .opt("taskType", text(1, 128))
+            .opt("labels", list(text(1, 256), 0, MAX_TASK_LABELS));
         dependencies(fields).strict()
     }
 }

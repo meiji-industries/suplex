@@ -1111,6 +1111,9 @@ async fn create_task(
                 run_project_tests: Some(request.run_project_tests),
                 visual_evidence: Some(request.visual_evidence.clone()),
                 dry_run: None,
+                specialist_id: request.specialist_id.clone(),
+                task_type: request.task_type.clone(),
+                labels: (!request.labels.is_empty()).then(|| request.labels.clone()),
                 extra: Map::new(),
             };
             match agent_api::create(state, principal, &raw, None).await {

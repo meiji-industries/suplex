@@ -47,6 +47,8 @@ pub struct AgentProfileSummary {
     provider: HarnessKind,
     model: String,
     reasoning_level: ReasoningLevel,
+    /// The specialist definition this agent carries; see `GET /api/agent/specialists`.
+    specialist_id: Option<String>,
     archived: bool,
     /// New projects receive this profile for its role: the Coordinator slot
     /// for a `root` profile, the Worker slot for a `worker` profile.
@@ -92,6 +94,34 @@ impl From<&Project> for AgentProjectAgents {
     }
 }
 
+/// `GET /api/agent/specialists`: every built-in specialist definition, the
+/// agents that carry it, and whether Suplex dispatches each trigger.
+pub fn specialists(
+    database: &SuplexDatabase,
+) -> DatabaseResult<crate::specialists::service::SpecialistsResponse> {
+    crate::specialists::service::list(database, crate::specialists::catalog())
+}
+
+/// `GET /api/agent/projects/{projectId}/specialist-routing`: the specialist
+/// and agents that task creation in a granted project would choose.
+pub fn specialist_routing(
+    database: &SuplexDatabase,
+    principal: &Principal,
+    project_id: &str,
+    query: &crate::http::contracts::typed::projects::SpecialistRoutingQuery,
+) -> DatabaseResult<crate::specialists::routing::SpecialistRouting> {
+    require_scope(
+        database,
+        principal,
+        &principal.company_id,
+        project_id,
+        false,
+        None,
+    )?;
+    let project = projects::get_in_company(database, &principal.company_id, project_id)?;
+    crate::specialists::service::route(database, &project, &query.request())
+}
+
 /// The projects the agent holds a grant to, in name order.
 pub(super) fn granted_projects(
     database: &SuplexDatabase,
@@ -128,6 +158,7 @@ struct StoredProfile {
     model: String,
     reasoning_level: ReasoningLevel,
     provider_instance_id: Option<String>,
+    specialist_id: Option<String>,
     archived: bool,
 }
 
@@ -160,7 +191,7 @@ pub fn list(
         .collect::<Vec<_>>();
     let defaults = defaults::resolve_all(database)?;
     let mut statement = database.connection().prepare(
-        "SELECT id, name, role, provider, model, reasoning_level, provider_instance_id, archived_at IS NOT NULL FROM suplex_profiles WHERE (?1 IS NULL OR role = ?1) AND (?2 OR archived_at IS NULL) ORDER BY role, name COLLATE NOCASE, id",
+        "SELECT id, name, role, provider, model, reasoning_level, provider_instance_id, archived_at IS NOT NULL, specialist_id FROM suplex_profiles WHERE (?1 IS NULL OR role = ?1) AND (?2 OR archived_at IS NULL) ORDER BY role, name COLLATE NOCASE, id",
     )?;
     let stored = statement
         .query_map(params![query.role, query.include_archived], |row| {
@@ -173,6 +204,7 @@ pub fn list(
                 reasoning_level: row.get(5)?,
                 provider_instance_id: row.get(6)?,
                 archived: row.get(7)?,
+                specialist_id: row.get(8)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -203,6 +235,7 @@ pub fn list(
                 provider: profile.provider,
                 model: profile.model,
                 reasoning_level: profile.reasoning_level,
+                specialist_id: profile.specialist_id,
                 archived: profile.archived,
                 projects,
             }

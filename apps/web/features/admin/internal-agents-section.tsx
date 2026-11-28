@@ -37,6 +37,7 @@ import type {
 } from "react";
 import type { ApiProfile } from "../../shell/view-shared.js";
 import type { ProfileDefaults } from "../../contracts/generated/ProfileDefaults.js";
+import type { SpecialistSummary } from "../../contracts/generated/SpecialistSummary.js";
 import type { DefaultSlot } from "./lib/agent-api.js";
 import { modelHint } from "./model-hints.js";
 
@@ -81,12 +82,18 @@ export function agentDescription(agent: ApiProfile): string {
 export function AgentCard({
   agent,
   defaults,
+  specialists = [],
   actions,
 }: {
   agent: ApiProfile;
   defaults?: ProfileDefaults | null;
+  specialists?: readonly SpecialistSummary[];
   actions?: ReactNode;
 }): ReactElement {
+  const specialist = agent.specialistId
+    ? (specialists.find((summary) => summary.definition.id === agent.specialistId)
+        ?.definition.name ?? agent.specialistId)
+    : null;
   return (
     <Card highlighted size="sm" aria-label={agent.name}>
       <CardHeader>
@@ -109,6 +116,7 @@ export function AgentCard({
                 Default {DEFAULT_SLOT_LABELS[slot]}
               </Badge>
             ))}
+            {specialist ? <Badge variant="purple">{specialist}</Badge> : null}
           </span>
         </CardDescription>
         {actions ? <CardAction>{actions}</CardAction> : null}
@@ -128,6 +136,7 @@ export function InternalAgentsSection({
   agents,
   sortedAgents,
   defaults,
+  specialists,
   onSetDefault,
   archiveTarget,
   onArchiveTargetChange,
@@ -142,6 +151,7 @@ export function InternalAgentsSection({
   agents: readonly ApiProfile[];
   sortedAgents: ApiProfile[];
   defaults: ProfileDefaults | null;
+  specialists: readonly SpecialistSummary[];
   onSetDefault: (agent: ApiProfile, slot: DefaultSlot) => Promise<void>;
   archiveTarget: ApiProfile | null;
   onArchiveTargetChange: Dispatch<SetStateAction<ApiProfile | null>>;
@@ -178,6 +188,7 @@ export function InternalAgentsSection({
               key={agent.id}
               agent={agent}
               defaults={defaults}
+              specialists={specialists}
               actions={
                 <span className="flex items-center gap-1">
                   <Button

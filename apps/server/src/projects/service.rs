@@ -2226,6 +2226,7 @@ mod tests {
                 reasoning_level: "medium".to_owned(),
                 service_tier: "default".to_owned(),
                 provider_instance_id: None,
+                specialist_id: None,
             };
             agent_profiles::create(&mut database, &admin.id, &input, now)
                 .unwrap()

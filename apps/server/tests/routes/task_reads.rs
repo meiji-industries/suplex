@@ -1298,6 +1298,7 @@ mod tests {
                 visual_evidence: "off",
                 verification_range: None,
                 advisor_report: None,
+                specialist: None,
             },
         )
         .unwrap();

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::platform::database::{DatabaseResult, SuplexDatabase};
 
-const SELECTION: &str = "SELECT id, name, role, avatar_seed, provider, model, reasoning_level, service_tier, provider_instance_id, archived_at, created_at, updated_at FROM suplex_profiles";
+const SELECTION: &str = "SELECT id, name, role, avatar_seed, provider, model, reasoning_level, service_tier, provider_instance_id, specialist_id, archived_at, created_at, updated_at FROM suplex_profiles";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,6 +24,8 @@ pub struct AgentProfile {
     pub reasoning_level: String,
     pub service_tier: String,
     pub provider_instance_id: Option<String>,
+    /// The specialist definition this agent carries, if any.
+    pub specialist_id: Option<String>,
     pub archived_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -40,6 +42,8 @@ pub struct ProfileInput {
     pub reasoning_level: String,
     pub service_tier: String,
     pub provider_instance_id: Option<String>,
+    #[serde(default)]
+    pub specialist_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -54,6 +58,9 @@ pub struct ProfilePatch {
     pub service_tier: Option<String>,
     #[serde(default, deserialize_with = "present_nullable_string")]
     pub provider_instance_id: Option<Option<String>>,
+    /// Absent keeps the specialist; `null` clears it.
+    #[serde(default, deserialize_with = "present_nullable_string")]
+    pub specialist_id: Option<Option<String>>,
     pub archived: Option<bool>,
 }
 
@@ -96,9 +103,10 @@ fn profile(row: &Row<'_>) -> rusqlite::Result<AgentProfile> {
         reasoning_level: row.get(6)?,
         service_tier: row.get(7)?,
         provider_instance_id: row.get(8)?,
-        archived_at: row.get(9)?,
-        created_at: row.get(10)?,
-        updated_at: row.get(11)?,
+        specialist_id: row.get(9)?,
+        archived_at: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
     })
 }
 
@@ -188,6 +196,17 @@ fn assert_instance(database: &SuplexDatabase, input: &ProfileInput) -> DatabaseR
     }
 }
 
+/// A specialist must name a built-in definition.
+fn assert_specialist(input: &ProfileInput) -> DatabaseResult<()> {
+    match &input.specialist_id {
+        Some(id) if crate::specialists::find(id).is_none() => Err(ProfileFailure::new(
+            "The selected specialist does not exist",
+            422,
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// A new or changed provider must be available on this host: Antigravity
 /// needs its flag. An agent that already uses Antigravity keeps it, so its
 /// other fields can change, and it can be archived, while the flag is off.
@@ -263,9 +282,10 @@ pub fn create(
     database.transaction(false, |database| {
         assert_name(database, &input.name, "")?;
         assert_instance(database, input)?;
+        assert_specialist(input)?;
         database.connection().execute(
-            "INSERT INTO suplex_profiles (id, name, role, avatar_seed, provider, model, reasoning_level, service_tier, provider_instance_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
-            params![id, input.name, input.role, input.avatar_seed, input.provider, input.model, input.reasoning_level, input.service_tier, input.provider_instance_id, now_iso],
+            "INSERT INTO suplex_profiles (id, name, role, avatar_seed, provider, model, reasoning_level, service_tier, provider_instance_id, specialist_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+            params![id, input.name, input.role, input.avatar_seed, input.provider, input.model, input.reasoning_level, input.service_tier, input.provider_instance_id, input.specialist_id, now_iso],
         )?;
         audit(database, user_id, "agent_profile_created", &id, now)?;
         Ok(())
@@ -292,6 +312,7 @@ pub fn update(
             reasoning_level: changes.reasoning_level.unwrap_or_else(|| current.reasoning_level.clone()),
             service_tier: changes.service_tier.unwrap_or_else(|| current.service_tier.clone()),
             provider_instance_id: changes.provider_instance_id.unwrap_or_else(|| current.provider_instance_id.clone()),
+            specialist_id: changes.specialist_id.unwrap_or_else(|| current.specialist_id.clone()),
         };
         assert_name(database, &input.name, id)?;
         assert_provider_enabled(
@@ -315,6 +336,10 @@ pub fn update(
             }
         }
         assert_instance(database, &input)?;
+        // An agent keeps a specialist that a later build removed until someone changes it.
+        if input.specialist_id != current.specialist_id {
+            assert_specialist(&input)?;
+        }
         let now_iso = rfc3339_millis(now);
         let archived_at = match changes.archived {
             None => current.archived_at,
@@ -322,8 +347,8 @@ pub fn update(
             Some(false) => None,
         };
         database.connection().execute(
-            "UPDATE suplex_profiles SET name = ?1, role = ?2, avatar_seed = ?3, provider = ?4, model = ?5, reasoning_level = ?6, service_tier = ?7, provider_instance_id = ?8, archived_at = ?9, updated_at = ?10 WHERE id = ?11",
-            params![input.name, input.role, input.avatar_seed, input.provider, input.model, input.reasoning_level, input.service_tier, input.provider_instance_id, archived_at, now_iso, id],
+            "UPDATE suplex_profiles SET name = ?1, role = ?2, avatar_seed = ?3, provider = ?4, model = ?5, reasoning_level = ?6, service_tier = ?7, provider_instance_id = ?8, archived_at = ?9, updated_at = ?10, specialist_id = ?12 WHERE id = ?11",
+            params![input.name, input.role, input.avatar_seed, input.provider, input.model, input.reasoning_level, input.service_tier, input.provider_instance_id, archived_at, now_iso, id, input.specialist_id],
         )?;
         audit(database, user_id, "agent_profile_updated", id, now)?;
         get(database, id)
@@ -360,6 +385,10 @@ pub fn duplicate(
         reasoning_level: source.reasoning_level,
         service_tier: source.service_tier,
         provider_instance_id: source.provider_instance_id,
+        // A copy keeps the specialist while this build still ships it.
+        specialist_id: source
+            .specialist_id
+            .filter(|id| crate::specialists::find(id).is_some()),
     };
     create(database, user_id, &input, now)
 }
@@ -764,6 +793,7 @@ mod tests {
                 reasoning_level: "high".into(),
                 service_tier: "default".into(),
                 provider_instance_id: None,
+                specialist_id: None,
             };
             let created = create(&mut database, &admin, &input, now).unwrap_err();
             assert_eq!(
@@ -927,6 +957,7 @@ mod tests {
             reasoning_level: "medium".to_owned(),
             service_tier: "priority".to_owned(),
             provider_instance_id: None,
+            specialist_id: None,
         };
         let created = create(&mut database, &admin.user.id, &input, now).unwrap();
         assert!(created.id.starts_with("profile_"));

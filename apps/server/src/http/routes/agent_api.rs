@@ -150,6 +150,11 @@ pub fn router() -> Router<AppState> {
             .route(&format!("{prefix}/workflows"), get(workflows))
             .route(&format!("{prefix}/templates"), get(templates))
             .route(&format!("{prefix}/profiles"), get(profiles))
+            .route(&format!("{prefix}/specialists"), get(specialists))
+            .route(
+                &format!("{prefix}/projects/{{project_id}}/specialist-routing"),
+                get(specialist_routing),
+            )
             .route(
                 &format!("{prefix}/projects/{{project_id}}/agents"),
                 patch(update_project_agents),
@@ -782,6 +787,50 @@ async fn profiles(
         state.with_database(|database| {
             Ok(serde_json::to_value(agent_profiles::list(
                 database, &principal, &query,
+            )?)?)
+        }),
+        StatusCode::OK,
+        true,
+    )
+}
+
+async fn specialists(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    attempt!(bearer(&state, &headers, true));
+    respond(
+        state.with_database(|database| {
+            Ok(serde_json::to_value(agent_profiles::specialists(
+                database,
+            )?)?)
+        }),
+        StatusCode::OK,
+        true,
+    )
+}
+
+async fn specialist_routing(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let principal = attempt!(bearer(&state, &headers, true));
+    let params = attempt!(validated(
+        contracts::ProjectDiscoveryQuery::parse(Some(&json!({"projectId": project_id}))),
+        true
+    ));
+    let query = attempt!(validated(
+        typed::projects::SpecialistRoutingQuery::parse(Some(&contracts::query_object(
+            query.as_deref()
+        ))),
+        true
+    ));
+    respond(
+        state.with_database(|database| {
+            Ok(serde_json::to_value(agent_profiles::specialist_routing(
+                database,
+                &principal,
+                &params.project_id,
+                &query,
             )?)?)
         }),
         StatusCode::OK,

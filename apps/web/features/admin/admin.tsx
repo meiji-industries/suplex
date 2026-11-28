@@ -18,6 +18,9 @@ import { UsersSection } from "./users-section.js";
 import { CompaniesSection } from "./companies-section.js";
 import { InternalAgentsManager } from "./internal-agents-manager.js";
 import { readProfileDefaults } from "./lib/agent-api.js";
+import { readSpecialists } from "./lib/specialist-api.js";
+import { SpecialistsSection } from "./specialists-section.js";
+import type { SpecialistSummary } from "../../contracts/generated/SpecialistSummary.js";
 import type { ProfileDefaults } from "../../contracts/generated/ProfileDefaults.js";
 import { ExternalAgentsSection } from "./external-agents-section.js";
 import { ExternalAgentAvatarDialog } from "./external-agent-avatar-dialog.js";
@@ -34,6 +37,7 @@ export function AdminView(): ReactElement {
   const [invitations, setInvitations] = useState<CompanyInvitation[]>([]);
   const [agents, setAgents] = useState<ApiProfile[]>([]);
   const [profileDefaults, setProfileDefaults] = useState<ProfileDefaults | null>(null);
+  const [specialists, setSpecialists] = useState<SpecialistSummary[]>([]);
   const [externalAgents, setExternalAgents] = useState<ApiExternalAgent[]>([]);
   const [companyProjects, setCompanyProjects] = useState<ApiProject[]>([]);
   const [inviteOpen, setInviteOpen] = useState(false);
@@ -99,6 +103,7 @@ export function AdminView(): ReactElement {
           externalAgentList,
           projectList,
           defaults,
+          specialistList,
         ] = await Promise.all([
           needsUsers
             ? readJsonUnchecked<{ users: ApiUser[] }>("/api/admin/users", options)
@@ -127,12 +132,16 @@ export function AdminView(): ReactElement {
           isAgents
             ? readProfileDefaults(signal).catch(() => null)
             : Promise.resolve(null),
+          isAgents
+            ? readSpecialists(signal).catch(() => ({ specialists: [] }))
+            : Promise.resolve({ specialists: [] }),
         ]);
         if (signal?.aborted) return;
         setUsers(userList.users);
         setInvitations(invitationList.invitations);
         setAgents(agentList.profiles);
         setProfileDefaults(defaults);
+        setSpecialists(specialistList.specialists);
         setExternalAgents(externalAgentList.agents);
         setCompanyProjects(projectList.projects);
         const projectIds = new Set(
@@ -350,7 +359,8 @@ export function AdminView(): ReactElement {
 
         {isAgents ? (
           <div>
-            <InternalAgentsManager agents={agents} defaults={profileDefaults} onSaved={reload} />
+            <InternalAgentsManager agents={agents} defaults={profileDefaults} specialists={specialists} onSaved={reload} />
+            <SpecialistsSection specialists={specialists} />
             <ExternalAgentsSection
               agents={externalAgents}
               projects={companyProjects}

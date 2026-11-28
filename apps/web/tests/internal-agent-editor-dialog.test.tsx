@@ -3,6 +3,7 @@ import { act, useState, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, test, vi } from "vitest";
 import type { ApiModel } from "../shell/view-shared.js";
+import type { SpecialistSummary } from "../contracts/generated/SpecialistSummary.js";
 import {
   InternalAgentDialog,
   type AgentProviderOption,
@@ -70,6 +71,8 @@ test("Model picker searches model fields and accepts an unlisted model", async (
       agentReasoning="medium"
       agentPriority="default"
       agentInstanceId={null}
+      agentSpecialistId={null}
+      specialists={[]}
       models={models}
       providerOptions={providerOptions}
       onOpenChange={vi.fn()}
@@ -84,6 +87,7 @@ test("Model picker searches model fields and accepts an unlisted model", async (
       onAgentReasoningChange={vi.fn()}
       onAgentPriorityChange={vi.fn()}
       onAgentInstanceIdChange={vi.fn()}
+      onAgentSpecialistIdChange={vi.fn()}
       onSave={async () => undefined}
     />;
   };
@@ -159,6 +163,8 @@ test("Model picker preserves a custom model when the catalog changes", async () 
         agentReasoning="high"
         agentPriority="priority"
         agentInstanceId={null}
+        agentSpecialistId={null}
+        specialists={[]}
         models={availableModels}
         providerOptions={providerOptions}
         onOpenChange={vi.fn()}
@@ -170,6 +176,7 @@ test("Model picker preserves a custom model when the catalog changes", async () 
         onAgentReasoningChange={vi.fn()}
         onAgentPriorityChange={vi.fn()}
         onAgentInstanceIdChange={vi.fn()}
+        onAgentSpecialistIdChange={vi.fn()}
         onSave={async () => undefined}
       />,
     );
@@ -203,6 +210,8 @@ test("Provider lists and selects a company-scoped instance", async () => {
         agentReasoning="medium"
         agentPriority="default"
         agentInstanceId={null}
+        agentSpecialistId={null}
+        specialists={[]}
         models={models}
         providerOptions={providerOptions}
         onOpenChange={vi.fn()}
@@ -214,6 +223,7 @@ test("Provider lists and selects a company-scoped instance", async () => {
         onAgentReasoningChange={vi.fn()}
         onAgentPriorityChange={vi.fn()}
         onAgentInstanceIdChange={onAgentInstanceIdChange}
+        onAgentSpecialistIdChange={vi.fn()}
         onSave={async () => undefined}
       />,
     );
@@ -235,4 +245,85 @@ test("Provider lists and selects a company-scoped instance", async () => {
 
   expect(onAgentProviderChange).toHaveBeenCalledWith("claude-code");
   expect(onAgentInstanceIdChange).toHaveBeenCalledWith("claude-acme");
+});
+
+const content = {
+  definition: {
+    id: "content",
+    name: "Content Specialist",
+    purpose: "Author, ship, and edit blog posts.",
+    persona: "You write posts.",
+    refusals: [],
+    skills: [],
+    passes: [],
+    inputs: [],
+    scope: { read: [], write: ["server/content/blog"], actions: [], mustNotTouch: [], forbiddenActions: [] },
+    memory: { context: "", files: [] },
+    triggers: { taskTypes: [], labels: ["seo:approved"], issueComments: [], schedules: [] },
+    output: ["Posts."],
+    qualityGates: ["Facts verified."],
+    model: { provider: null, model: null, reasoningLevel: "high", rationale: "Writing." },
+  },
+  agents: [],
+  triggers: [],
+} satisfies SpecialistSummary;
+
+test("Specialist field selects, changes, and clears the specialist", async () => {
+  const onAgentSpecialistIdChange = vi.fn();
+  const TestDialog = (): ReactElement => {
+    const [specialistId, setSpecialistId] = useState<string | null>(null);
+    return <InternalAgentDialog
+      open
+      editingAgentId={null}
+      agentName="Writer"
+      agentRole="worker"
+      agentAvatarSeed="seed"
+      agentModel="claude-sonnet-4"
+      agentProvider="claude-code"
+      agentReasoning="medium"
+      agentPriority="default"
+      agentInstanceId={null}
+      agentSpecialistId={specialistId}
+      models={models}
+      providerOptions={providerOptions}
+      specialists={[content]}
+      onOpenChange={vi.fn()}
+      onAgentNameChange={vi.fn()}
+      onAgentRoleChange={vi.fn()}
+      onAgentAvatarSeedChange={vi.fn()}
+      onAgentModelChange={vi.fn()}
+      onAgentProviderChange={vi.fn()}
+      onAgentReasoningChange={vi.fn()}
+      onAgentPriorityChange={vi.fn()}
+      onAgentInstanceIdChange={vi.fn()}
+      onAgentSpecialistIdChange={(value) => {
+        onAgentSpecialistIdChange(value);
+        setSpecialistId(value);
+      }}
+      onSave={async () => undefined}
+    />;
+  };
+  const container = document.createElement("div");
+  document.body.append(container);
+  await act(async () => {
+    createRoot(container).render(<TestDialog />);
+  });
+  const trigger = document.body.querySelector<HTMLButtonElement>("#agent-specialist")!;
+  expect(trigger.textContent).toContain("None");
+  const choose = async (label: string): Promise<void> => {
+    await act(async () => {
+      trigger.click();
+    });
+    const item = Array.from(document.body.querySelectorAll<HTMLElement>('[data-slot="select-item"]')).find((element) => element.textContent === label);
+    expect(item).not.toBeUndefined();
+    await act(async () => {
+      item!.click();
+    });
+  };
+  await choose("Content Specialist");
+  expect(onAgentSpecialistIdChange).toHaveBeenLastCalledWith("content");
+  expect(trigger.textContent).toContain("Content Specialist");
+  expect(document.body.textContent).toContain("Author, ship, and edit blog posts.");
+  await choose("None");
+  expect(onAgentSpecialistIdChange).toHaveBeenLastCalledWith(null);
 });

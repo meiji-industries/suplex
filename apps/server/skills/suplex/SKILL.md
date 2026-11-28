@@ -564,8 +564,9 @@ Routes (MCP tool, client method):
 A run reports `live` (its terminal is open now), `status`, `exitCode`, and
 `endedAt`. A prompt or script run is `running` until its own command ends, then
 `succeeded` (exit code 0), `failed` (another code, or a signal), or `stopped`
-(the terminal was closed first). A login shell stays open after the command, so
-`live` can stay `true` after the result. `unknown` means Suplex has no result
+(the terminal was closed first). A script run's terminal ends with its script.
+A login shell stays open after a prompt run's agent, so `live` can stay `true`
+after its result. `unknown` means Suplex has no result
 and no open terminal, for example an older run or a host restart: never read
 it as success. A `task` or `pull_request_tasks` run is `started` or `failed`,
 with no exit code; read each task in `outcomes`.

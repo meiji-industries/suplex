@@ -909,11 +909,7 @@ pub(crate) mod tests {
             ).unwrap();
         });
         std::fs::create_dir_all(cwd).unwrap();
-        let exit_file = state.with_database(|database| {
-            crate::moves::result_file(database.connection().path().map(std::path::Path::new), run_id)
-        }).unwrap();
-        let command = crate::moves::shell::script(script, &exit_file);
-        crate::moves::open_terminal_run(state, run_id, &command, cwd.to_path_buf(), exit_file, None).unwrap();
+        crate::moves::open_terminal_run(state, run_id, script, cwd.to_path_buf(), None, None).unwrap();
     }
 
     /// Reads `path` until `done` accepts the body.
@@ -960,22 +956,24 @@ pub(crate) mod tests {
         let listed = listed["moves"].as_array().unwrap().iter().find(|item| item["id"] == json!(move_id)).unwrap().clone();
         assert_eq!(listed["lastRun"]["live"], true, "{listed}");
 
-        // The script ends; the login shell after it stays open in the directory it left.
+        // The script ends, and its terminal ends with it: no shell stays open.
         let terminal = crate::moves::shell::terminal_id(&run_id);
         agent.server.state.host_terminals.attach(&terminal).unwrap().input(b"go\n".to_vec());
-        let ended = read_until(&agent, &run_path, |body| body["status"] != json!("running")).await;
-        assert_eq!((&ended["status"], &ended["exitCode"], &ended["live"]), (&json!("succeeded"), &json!(0), &json!(true)), "{ended}");
+        let ended = read_until(&agent, &run_path, |body| body["live"] == json!(false)).await;
+        assert_eq!((&ended["status"], &ended["exitCode"]), (&json!("succeeded"), &json!(0)), "{ended}");
         assert!(ended["endedAt"].is_string(), "{ended}");
-        let saved: String = agent.server.state.with_database(|database| database.connection().query_row("SELECT transcript_json FROM suplex_move_runs WHERE id = ?1", [&run_id], |row| row.get(0)).unwrap());
-        assert!(saved.contains("hello from the script"), "{saved}");
-        let marker = format!("pwd-{}", uuid::Uuid::new_v4().simple());
-        agent.server.state.host_terminals.attach(&terminal).unwrap().input(format!("printf '%s:' {marker}; pwd\n").into_bytes());
-        let inner = cwd.join("inner").canonicalize().unwrap();
-        let shell = read_until(&agent, &transcript_path, |body| {
-            let output = body["output"].as_str().unwrap_or_default().replace(['\r', '\n'], "");
-            output.contains(&format!("{marker}:{}", inner.display()))
-        }).await;
-        assert!(shell["output"].as_str().unwrap().contains("hello from the script"));
+        assert!(!agent.server.state.host_terminals.contains(&terminal));
+        let (_, runs) = agent.call(reqwest::Method::GET, &runs_path, None).await;
+        assert_eq!((&runs["runs"][0]["live"], &runs["runs"][0]["status"]), (&json!(false), &json!("succeeded")), "{runs}");
+        let (_, item) = agent.call(reqwest::Method::GET, &format!("/api/agent/moves/{move_id}"), None).await;
+        assert_eq!((&item["lastRun"]["live"], &item["lastRun"]["status"]), (&json!(false), &json!("succeeded")), "{item}");
+        // The saved transcript ends with the script's last output, on the Agent API and the web route.
+        let (status, after) = agent.call(reqwest::Method::GET, &transcript_path, None).await;
+        assert_eq!(status, 200, "{after}");
+        assert!(after["output"].as_str().unwrap().contains("hello from the script"), "{after}");
+        let (status, web) = agent.server.send(reqwest::Method::GET, &format!("/api/move-runs/{run_id}/transcript"), Some(&agent.server.admin_cookie.clone()), None).await;
+        assert_eq!(status, 200, "{web}");
+        assert_eq!(web["output"], after["output"], "{web}");
 
         // Without the project grant the run is concealed; without the Move grant the agent learns the setting.
         agent.server.state.with_database(|database| {
@@ -991,17 +989,11 @@ pub(crate) mod tests {
         assert_eq!((status, denied["code"].as_str()), (403, Some("moves_grant_required")), "{denied}");
         grant_moves(&agent);
 
-        // After the terminal closes, the result stays and the saved transcript answers.
-        agent.server.state.host_terminals.close(&terminal);
-        let closed = read_until(&agent, &run_path, |body| body["live"] == json!(false)).await;
-        assert_eq!((&closed["status"], &closed["exitCode"], &closed["endedAt"]), (&json!("succeeded"), &json!(0), &ended["endedAt"]), "{closed}");
-        let (_, runs) = agent.call(reqwest::Method::GET, &runs_path, None).await;
-        assert_eq!(runs["runs"][0]["live"], false);
-        let (_, item) = agent.call(reqwest::Method::GET, &format!("/api/agent/moves/{move_id}"), None).await;
-        assert_eq!(item["lastRun"]["live"], false);
+        // The result and the saved transcript stay.
+        let (_, still) = agent.call(reqwest::Method::GET, &run_path, None).await;
+        assert_eq!((&still["status"], &still["exitCode"], &still["endedAt"], &still["live"]), (&json!("succeeded"), &json!(0), &ended["endedAt"], &json!(false)), "{still}");
         let (status, after) = agent.call(reqwest::Method::GET, &transcript_path, None).await;
-        assert_eq!(status, 200, "{after}");
-        assert!(after["output"].as_str().unwrap().contains("hello from the script"), "{after}");
+        assert!(status == 200 && after["output"].as_str().unwrap().contains("hello from the script"), "{after}");
         let _ = std::fs::remove_dir_all(&cwd);
     }
 
@@ -1014,20 +1006,21 @@ pub(crate) mod tests {
         let cwd = std::env::temp_dir().join(format!("move-run-{}", uuid::Uuid::new_v4()));
         let run = |name: &str| format!("moverun_{name}_{}", uuid::Uuid::new_v4().simple());
         let (last, explicit, stopped) = (run("last"), run("exit"), run("stop"));
-        // A failing last command: the login shell still opens after it.
-        open_script_run(&agent, &move_id, &last, "printf 'checking\\n'; false", &cwd);
+        // A multi-line script whose last command fails ends with that status.
+        open_script_run(&agent, &move_id, &last, "printf 'checking\\n'\ntrue\nfalse", &cwd);
         // An explicit exit ends the terminal with its code.
-        open_script_run(&agent, &move_id, &explicit, "printf 'checking\\n'; exit 7", &cwd);
+        open_script_run(&agent, &move_id, &explicit, "printf 'checking\\n'\nexit 7\nprintf 'never\\n'", &cwd);
         open_script_run(&agent, &move_id, &stopped, "sleep 60", &cwd);
 
-        let failed = read_until(&agent, &format!("/api/agent/move-runs/{last}"), |body| body["status"] != json!("running")).await;
-        assert_eq!((&failed["status"], &failed["exitCode"], &failed["live"]), (&json!("failed"), &json!(1), &json!(true)), "{failed}");
-        assert!(failed["endedAt"].is_string());
-        let exited = read_until(&agent, &format!("/api/agent/move-runs/{explicit}"), |body| body["live"] == json!(false)).await;
-        assert_eq!((&exited["status"], &exited["exitCode"]), (&json!("failed"), &json!(7)), "{exited}");
-        assert!(exited["endedAt"].is_string());
-        let (status, transcript) = agent.call(reqwest::Method::GET, &format!("/api/agent/move-runs/{explicit}/transcript"), None).await;
-        assert!(status == 200 && transcript["output"].as_str().unwrap().contains("checking"), "{transcript}");
+        for (id, code) in [(&last, 1), (&explicit, 7)] {
+            let ended = read_until(&agent, &format!("/api/agent/move-runs/{id}"), |body| body["live"] == json!(false)).await;
+            assert_eq!((&ended["status"], &ended["exitCode"]), (&json!("failed"), &json!(code)), "{ended}");
+            assert!(ended["endedAt"].is_string());
+            assert!(!agent.server.state.host_terminals.contains(&crate::moves::shell::terminal_id(id)));
+            let (status, transcript) = agent.call(reqwest::Method::GET, &format!("/api/agent/move-runs/{id}/transcript"), None).await;
+            let output = transcript["output"].as_str().unwrap_or_default();
+            assert!(status == 200 && output.contains("checking") && !output.contains("never"), "{transcript}");
+        }
 
         let still = read_until(&agent, &format!("/api/agent/move-runs/{stopped}"), |body| body["live"] == json!(true)).await;
         assert_eq!((&still["status"], &still["exitCode"], &still["endedAt"]), (&json!("running"), &Value::Null, &Value::Null), "{still}");
@@ -1036,7 +1029,6 @@ pub(crate) mod tests {
         let ended = read_until(&agent, &format!("/api/agent/move-runs/{stopped}"), |body| body["live"] == json!(false)).await;
         assert_eq!((&ended["status"], &ended["exitCode"]), (&json!("stopped"), &Value::Null), "{ended}");
         assert!(ended["endedAt"].is_string());
-        agent.server.state.host_terminals.close(&crate::moves::shell::terminal_id(&last));
 
         // No recorded result and no open terminal, as after a host restart: unknown, never success.
         let now = Utc::now().to_rfc3339();

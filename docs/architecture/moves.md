@@ -33,7 +33,7 @@ run. There is no scheduling: a person starts every run.
 | Runner | What a run does |
 | --- | --- |
 | `prompt` | Opens a Worker agent, interactive, in a host terminal. The agent receives the rendered prompt and keeps its normal permission prompts. A login shell stays open after the agent exits. |
-| `script` | Runs the rendered text as a script in a login shell, in a host terminal. A login shell stays open after the script ends. |
+| `script` | Runs the rendered text as a script in a login shell (`$SHELL -l -c`), in a host terminal. The terminal ends when the script ends, and the run records the script's exit code. |
 | `pull_request_tasks` | Creates one queued Pull request repair task for each open pull request that is not excluded and has no open task, through `creation::create_browser`. The rendered prompt is the description of each task. |
 | `task` | Creates one task through `creation::create_browser` and starts it at once. The title is the move name, the description is the rendered text when it is not empty, and the task uses the saved workflow, delivery target, tests, and proof. |
 
@@ -184,7 +184,7 @@ A terminal run has these states:
 | State | Authority | Notes |
 | --- | --- | --- |
 | Live | The host terminal registry | `live` in a response is read from `HostTerminals::contains` at read time. It is never stored. |
-| Ended | The host terminal registry | The terminal is gone: you chose Stop, the shell exited, or Suplex stopped. |
+| Ended | The host terminal registry | The terminal is gone: the script ended, you chose Stop, the shell exited, or Suplex stopped. |
 | Archived | Suplex (`archived_at`) | Hidden from the run history, the moves list `lastRun`, Activity, and the Board. Still readable by ID. |
 
 - **Stop** (`DELETE /api/move-runs/{id}/terminal`) closes the terminal.

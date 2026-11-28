@@ -45,6 +45,9 @@ const READ_BYTES: usize = 16 * 1024;
 const LINGER: Duration = Duration::from_secs(5);
 /// Time between SIGHUP and SIGKILL when a terminal closes.
 const HANGUP_GRACE: Duration = Duration::from_secs(1);
+/// After the process ends, the longest wait for output it wrote before it
+/// ended. A background process that keeps the PTY open cannot hold the exit.
+const DRAIN_LIMIT: Duration = Duration::from_millis(500);
 const KEPT_ENVIRONMENT: [&str; 7] = [
     "HOME",
     "USER",
@@ -180,8 +183,9 @@ impl Spec {
         }
     }
 
-    /// A move run: a command in a login shell that stays open while no
-    /// browser shows it, until the person ends it or Suplex stops.
+    /// A move run: a command in a login shell. The terminal stays open while
+    /// no browser shows it, until the command ends, the person ends it, or
+    /// Suplex stops.
     pub fn move_run(command: &str, cwd: PathBuf) -> Self {
         Self {
             persistent: true,
@@ -498,6 +502,18 @@ async fn run(
             }
         }
     };
+    // Output the process wrote just before it ended can reach the PTY after
+    // the exit. Read it until the PTY closes, so the transcript ends with it.
+    if reading {
+        let deadline = Instant::now() + DRAIN_LIMIT;
+        while let Ok(Ok(count)) = tokio::time::timeout_at(deadline, reader.read(&mut buffer)).await
+        {
+            if count == 0 {
+                break;
+            }
+            terminal.publish(&buffer[..count]);
+        }
+    }
     // A command that wrote its code just before the process ended still counts.
     if let Some(unobserved) = observe_command_exit(&terminal, command_exit).await {
         let _ = std::fs::remove_file(&unobserved.path);
@@ -924,6 +940,42 @@ mod tests {
         let exit = exit.await.unwrap();
         assert!(exit.closed);
         assert!(terminals.transcript(&id).is_none());
+    }
+
+    #[test]
+    fn a_move_run_is_its_command_in_a_login_shell_and_nothing_after() {
+        let spec = Spec::move_run("make\nexit 3", std::env::temp_dir());
+        assert_eq!(spec.program, login_shell());
+        assert_eq!(spec.args, ["-l", "-c", "make\nexit 3"]);
+        assert!(spec.persistent && spec.command_exit.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_move_run_ends_with_its_command_and_keeps_its_last_output() {
+        let terminals = HostTerminals::default();
+        let id = unique();
+        let (sender, received) = tokio::sync::oneshot::channel();
+        let spec = Spec::move_run(
+            "seq 1 5000\nprintf 'last line'\nexit 4",
+            std::env::temp_dir(),
+        )
+        .with_exit(move |exit| drop(sender.send(exit)));
+        let _viewer = terminals.open(&id, spec, 80, 24).unwrap();
+        let exit = tokio::time::timeout(Duration::from_secs(20), received)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((exit.code, exit.closed), (Some(4), false));
+        let mut replayed = vt100::Parser::new(24, 80, SCROLLBACK_LINES);
+        replayed.process(&exit.transcript.output);
+        assert!(replayed.screen().contents().contains("5000\nlast line"));
+        for _ in 0..50 {
+            if !terminals.contains(&id) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the move run terminal is still open");
     }
 
     #[tokio::test]

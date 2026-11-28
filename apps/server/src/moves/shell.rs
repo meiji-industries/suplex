@@ -1,6 +1,7 @@
 //! Terminal runners, in a host terminal at a fresh worktree. A prompt runs
-//! the selected agent, interactive, and you answer its permission prompts. A
-//! script runs as written. Either way a login shell stays open afterward.
+//! the selected agent, interactive, and you answer its permission prompts,
+//! then a login shell stays open. A script runs as written in a login shell,
+//! and the terminal ends with the script.
 
 use std::{error::Error, path::Path, process::Command};
 
@@ -83,13 +84,6 @@ pub fn antigravity_args<'a>(model: &'a str, effort: &'a str, rest: &[&'a str]) -
     args.extend(["--effort", effort]);
     args.extend(rest);
     args
-}
-
-/// The script as written, then a login shell after it exits. The status of
-/// the script's last command goes to `exit_file`. A script that exits itself
-/// ends the terminal with its status instead.
-pub fn script(script: &str, exit_file: &Path) -> String {
-    format!("{script}\n{}\nexec \"$SHELL\" -l", record_exit(exit_file))
 }
 
 fn git(directory: &Path, args: &[&str]) -> Result<(), String> {

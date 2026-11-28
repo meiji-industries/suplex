@@ -1,4 +1,5 @@
-import { Fragment, useCallback, useEffect, useRef, useState, type MouseEvent, type ReactElement } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { Fragment, useRef, useState, type MouseEvent, type ReactElement } from "react";
 import { Archive, ChevronDown, ChevronRight, Ellipsis, Pencil, Play, RotateCcw, Sparkles, Square, SquareTerminal, Trash2, Zap } from "lucide-react";
 
 import { EmptyState } from "../../components/app/empty-state.js";
@@ -24,18 +25,19 @@ import { ApplicationFrame } from "../../shell/application-frame.js";
 import { useCompanyContext } from "../../shell/company-context.js";
 import { navigate } from "../../shell/navigation-state.js";
 import { relativeTime, type ApiProject } from "../../shell/view-shared.js";
-import { listProjects } from "../projects/lib/project-api.js";
+import { useProjects } from "../projects/lib/projects.js";
 import { useTaskData } from "../tasks/task-data.js";
 import { TaskStatusIcon, TaskTitleLink } from "../tasks/task-status.js";
-import { archiveMoveRun, endMoveRun, listMoveRuns, listMoves, startMove } from "./lib/move-api.js";
+import { archiveMoveRun, endMoveRun, startMove } from "./lib/move-api.js";
 import { DeleteMoveDialog, MoveDialog, runnerLabels } from "./move-dialog.js";
 import { MovesIllustration } from "./moves-illustration.js";
 import { MoveRunView } from "./move-run.js";
-import { runsInTerminal } from "./lib/move-runs.js";
+import { moveRunsKey, movesKey, runsInTerminal, useMoveRuns, useMoves } from "./lib/move-runs.js";
 import { RecommendMoves } from "./recommend-moves.js";
 import { RunBadge } from "./run-badge.js";
 import { asksForInputs, StartMoveDialog } from "./start-move-dialog.js";
 
+const noProjects: ApiProject[] = [];
 const moveViews = [["all", "All"], ["live", "Live"], ["ended", "Ended"]] as const;
 /** Move, project, runner, status, last run, and Start columns of the wide move list. */
 const moveColumns = "lg:grid-cols-[minmax(12rem,1fr)_fit-content(12rem)_repeat(4,max-content)]";
@@ -46,14 +48,25 @@ const rowClick = (open: () => void) => (event: MouseEvent<HTMLTableRowElement>):
   if (!(event.target as HTMLElement).closest("a, button, input, label")) open();
 };
 
+const message = (cause: unknown, fallback: string): string => cause instanceof Error ? cause.message : fallback;
+
 export function MovesView(): ReactElement {
-  const { currentCompany } = useCompanyContext();
+  const { user, currentCompany } = useCompanyContext();
   const companyId = currentCompany?.id;
   const [, moveId, runId] = /^\/moves\/([^/]+)(?:\/runs\/([^/]+))?$/.exec(window.location.pathname) ?? [];
-  const [moves, setMoves] = useState<MoveResponse[] | null>(null);
-  const [projects, setProjects] = useState<ApiProject[]>([]);
-  const [runs, setRuns] = useState<MoveRunResponse[] | null>(null);
-  const [error, setError] = useState("");
+  const queries = useQueryClient();
+  // Moves and projects are the cached lists that the sync socket keeps current, so a change by an agent shows at once.
+  const movesQuery = useMoves(companyId);
+  const projectsQuery = useProjects(companyId);
+  const moves = movesQuery.data ?? null;
+  const projects = projectsQuery.data ?? noProjects;
+  const selected = moveId ? moves?.find(move => move.id === moveId) : undefined;
+  const runsQuery = useMoveRuns(selected && !runId ? selected : undefined);
+  const runs = runsQuery.data ?? null;
+  const [commandError, setError] = useState("");
+  const readError = movesQuery.error ?? projectsQuery.error ?? runsQuery.error;
+  const error = commandError || (readError ? message(readError, "Moves are not available") : "");
+  // Each dialog keeps the move value it opened with, so a pushed frame does not reset what the person types.
   const [editing, setEditing] = useState<{ move: MoveResponse | null } | null>(null);
   const [starting, setStarting] = useState<{ move: MoveResponse; prefill: MoveRunResponse | null } | null>(null);
   const launching = useRef(false);
@@ -63,21 +76,18 @@ export function MovesView(): ReactElement {
   const [projectId, setProjectId] = useState("all");
   const [view, setView] = useState<(typeof moveViews)[number][0]>("all");
   const tasks = useTaskData().data ?? [];
-  const reload = useCallback(async () => {
-    if (!companyId) return;
-    try {
-      const [nextMoves, nextProjects, nextRuns] = await Promise.all([listMoves(companyId), listProjects(companyId), moveId ? listMoveRuns(moveId) : Promise.resolve(null)]);
-      setMoves(nextMoves); setProjects(nextProjects); setRuns(nextRuns); setError("");
-    } catch (cause) { setError(cause instanceof Error ? cause.message : "Moves are not available"); }
-  }, [companyId, moveId]);
-  useEffect(() => { setRuns(null); void reload(); }, [reload, runId]);
+  // A command reads the moves and the run history again. It does not wait for the socket.
+  const reload = (): void => {
+    setError("");
+    void queries.invalidateQueries({ queryKey: movesKey(user?.id, companyId) });
+    void queries.invalidateQueries({ queryKey: moveRunsKey(user?.id, moveId) });
+  };
   const visible = (moves ?? []).filter(move => (view === "all" || (view === "live") === Boolean(move.lastRun?.live) && Boolean(move.lastRun)) && (projectId === "all" || move.projectId === projectId) && move.name.toLowerCase().includes(query.trim().toLowerCase()));
-  const selected = moveId ? moves?.find(move => move.id === moveId) : undefined;
   const project = (id: string): ApiProject | undefined => projects.find(item => item.id === id);
   const change = (operation: Promise<void>): void => {
-    operation.then(reload, (cause: unknown) => setError(cause instanceof Error ? cause.message : "Suplex could not change the run"));
+    operation.then(reload, (cause: unknown) => setError(message(cause, "Suplex could not change the run")));
   };
-  // A move without inputs needs no form: it starts now, or after its confirmation.
+  // A move without inputs needs no form: it starts now, or after its confirmation. `move` is the value this render shows.
   const begin = (move: MoveResponse, prefill: MoveRunResponse | null): void => {
     if (asksForInputs(move) || move.confirm) { setStarting({ move, prefill }); return; }
     if (launching.current) return;
@@ -88,17 +98,17 @@ export function MovesView(): ReactElement {
   };
   const started = (run: MoveRunResponse): void => {
     setStarting(null);
+    reload();
     const taskId = run.runner === "task" ? run.outcomes[0]?.taskId : undefined;
     if (runsInTerminal(run.runner)) navigate(withCompany(`/moves/${run.moveId}/runs/${run.id}`, companyId));
     else if (taskId) navigate(withCompany(`/tasks/${taskId}`, companyId));
-    else if (moveId === run.moveId && !runId) void reload();
-    else navigate(withCompany(`/moves/${run.moveId}`, companyId));
+    else if (moveId !== run.moveId || runId) navigate(withCompany(`/moves/${run.moveId}`, companyId));
   };
   const headerPrimary = selected
     ? <><Button variant="ghost" size="sm" onClick={() => setEditing({ move: selected })}><Pencil />Edit</Button><Button size="sm" onClick={() => begin(selected, null)}><Play />Start</Button></>
     : moveId ? undefined : <>{moves?.length && projects.length ? <Button variant="ghost" size="sm" aria-label="Recommend moves" title="Recommend moves" onClick={() => setRecommending(true)}><Sparkles /><span className="hidden sm:inline">Recommend moves</span></Button> : null}<NewButton disabled={!projects.length} onClick={() => setEditing({ move: null })}>New move</NewButton></>;
   const recommendFor = projectId !== "all" ? projectId : projects[0]?.id ?? "";
-  const imported = (): void => { setRecommending(false); void reload(); };
+  const imported = (): void => { setRecommending(false); reload(); };
   return <ApplicationFrame title={selected?.name ?? "Moves"} headerPrimary={headerPrimary} viewportBound={Boolean(selected && runId)}>
     {error ? <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert> : null}
     {!moves ? <LoadingState /> : moveId ? selected ? runId ? <MoveRunView key={runId} move={selected} runId={runId} project={project(selected.projectId)} onClose={() => { navigate(withCompany(`/moves/${selected.id}`, selected.companyId)); }} onStartAgain={run => begin(selected, run)} /> : <RunHistory runs={runs} tasks={tasks} companyId={selected.companyId} onStart={() => begin(selected, null)} onStartAgain={run => begin(selected, run)} onStop={run => change(endMoveRun(run.id))} onArchive={run => change(archiveMoveRun(run.id))} /> : <EmptyState icon={Zap} title="Move not found" /> : moves.length ? <div className="flex min-w-0 flex-1 flex-col">
@@ -110,8 +120,8 @@ export function MovesView(): ReactElement {
       </DataList> : <EmptyState icon={Zap} title="No matching moves" description="Change the filters to find your moves." action={<Button variant="outline" onClick={() => { setQuery(""); setProjectId("all"); setView("all"); }}>Clear filters</Button>} />}
     </div> : <Empty><MovesIllustration /><EmptyHeader><h2 className="whitespace-nowrap text-center text-xl font-extralight tracking-tight sm:text-3xl">You write the move. <span className="text-primary">Suplex runs it.</span></h2></EmptyHeader><EmptyContent><NewButton disabled={!projects.length} onClick={() => setEditing({ move: null })}>New move</NewButton></EmptyContent>{companyId && recommendFor ? <div className="w-full max-w-4xl text-left"><RecommendMoves companyId={companyId} projects={projects} moves={moves} initialProjectId={recommendFor} onImported={imported} /></div> : null}</Empty>}
     {companyId && recommendFor ? <Dialog open={recommending} onOpenChange={setRecommending}><DialogContent className="sm:max-w-3xl"><DialogHeader><DialogTitle>Recommend moves</DialogTitle><DialogDescription>Your default agent reads the project and proposes moves for the commands it defines.</DialogDescription></DialogHeader>{recommending ? <RecommendMoves companyId={companyId} projects={projects} moves={moves ?? []} initialProjectId={recommendFor} onImported={imported} /> : null}</DialogContent></Dialog> : null}
-    {companyId ? <MoveDialog companyId={companyId} projects={projects} move={editing?.move ?? null} open={Boolean(editing)} onOpenChange={open => { if (!open) setEditing(null); }} onSaved={move => { setEditing(null); void reload(); if (!moveId) navigate(withCompany(`/moves/${move.id}`, move.companyId)); }} onDeleted={() => { setEditing(null); navigate(withCompany("/moves", companyId)); }} /> : null}
-    <DeleteMoveDialog move={deleting} open={Boolean(deleting)} onOpenChange={open => { if (!open) setDeleting(null); }} onDeleted={() => void reload()} />
+    {companyId ? <MoveDialog companyId={companyId} projects={projects} move={editing?.move ?? null} open={Boolean(editing)} onOpenChange={open => { if (!open) setEditing(null); }} onSaved={move => { setEditing(null); reload(); if (!moveId) navigate(withCompany(`/moves/${move.id}`, move.companyId)); }} onDeleted={() => { setEditing(null); navigate(withCompany("/moves", companyId)); }} /> : null}
+    <DeleteMoveDialog move={deleting} open={Boolean(deleting)} onOpenChange={open => { if (!open) setDeleting(null); }} onDeleted={reload} />
     {starting ? <StartMoveDialog move={starting.move} prefill={starting.prefill} open onOpenChange={open => { if (!open) setStarting(null); }} onStarted={started} /> : null}
   </ApplicationFrame>;
 }

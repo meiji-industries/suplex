@@ -5,6 +5,7 @@
 use std::{error::Error, path::Path, process::Command};
 
 use super::agent::{self, Endpoint};
+use crate::profiles::provider_login::shell_quoted;
 use crate::tasks::{
     TaskError,
     control::{HarnessKind, TaskProfile},
@@ -20,13 +21,26 @@ fn preamble(base_branch: &str) -> String {
     )
 }
 
+/// Writes the exit status of the command before it to `exit_file`, so Suplex
+/// records the run's result while the login shell after it stays open. It
+/// changes no directory or variable, so the shell starts where the command
+/// left off.
+fn record_exit(exit_file: &Path) -> String {
+    format!(
+        "printf '%s\\n' \"$?\" > {}",
+        shell_quoted(&exit_file.to_string_lossy())
+    )
+}
+
 /// The agent's interactive command line, then a login shell, without the
-/// endpoint variables, after it exits.
+/// endpoint variables, after it exits. The agent's exit status goes to
+/// `exit_file`.
 pub fn command(
     profile: &TaskProfile,
     endpoint: Option<&Endpoint>,
     base_branch: &str,
     prompt: &str,
+    exit_file: &Path,
 ) -> String {
     let effort = profile.reasoning_level.as_str();
     let model = profile.model.as_str();
@@ -54,8 +68,9 @@ pub fn command(
         format!("env {removed}")
     };
     format!(
-        "{}; exec {shell}\"$SHELL\" -l",
-        agent::line(profile, endpoint, &[], &args)
+        "{}; {}; exec {shell}\"$SHELL\" -l",
+        agent::line(profile, endpoint, &[], &args),
+        record_exit(exit_file)
     )
 }
 
@@ -70,25 +85,11 @@ pub fn antigravity_args<'a>(model: &'a str, effort: &'a str, rest: &[&'a str]) -
     args
 }
 
-/// The environment variable that gives the script wrapper its exit token.
-pub const EXIT_TOKEN_VARIABLE: &str = "SUPLEX_MOVE_EXIT_TOKEN";
-
-/// The `/bin/sh` text that runs a script, given as `$1`, in a login shell,
-/// reports its exit status to the terminal owner, then opens a login shell.
-/// The token is removed from the environment before the script starts, so it
-/// is in no argument and not in the script's environment. The script runs in
-/// its own process, so `exit N` ends only the script.
-pub fn script_wrapper() -> String {
-    format!(
-        "token=${{{EXIT_TOKEN_VARIABLE}-}}\n\
-         unset {EXIT_TOKEN_VARIABLE}\n\
-         \"$SHELL\" -l -c \"$1\"\n\
-         suplex_status=$?\n\
-         printf '{}' \"$token\" \"$suplex_status\"\n\
-         unset token suplex_status\n\
-         exec \"$SHELL\" -l\n",
-        crate::terminals::plain::EXIT_REPORT_FORMAT
-    )
+/// The script as written, then a login shell after it exits. The status of
+/// the script's last command goes to `exit_file`. A script that exits itself
+/// ends the terminal with its status instead.
+pub fn script(script: &str, exit_file: &Path) -> String {
+    format!("{script}\n{}\nexec \"$SHELL\" -l", record_exit(exit_file))
 }
 
 fn git(directory: &Path, args: &[&str]) -> Result<(), String> {
@@ -147,12 +148,23 @@ mod tests {
 
     #[test]
     fn the_prompt_is_one_quoted_argument_and_a_shell_follows_the_agent() {
-        let line = command(&profile("claude-code"), None, "main", "Run it'; rm -rf / #");
+        let exit = Path::new("/run/move result/exit");
+        let line = command(
+            &profile("claude-code"),
+            None,
+            "main",
+            "Run it'; rm -rf / #",
+            exit,
+        );
         assert!(line.contains("'--model' 'opus' '--effort' 'high' 'You run a Suplex move"));
         assert!(line.contains("Run it'\\''; rm -rf / #'"));
-        assert!(line.ends_with("; exec \"$SHELL\" -l"));
         assert!(
-            command(&profile("codex"), None, "main", "x")
+            line.ends_with(
+                "#'; printf '%s\\n' \"$?\" > '/run/move result/exit'; exec \"$SHELL\" -l"
+            )
+        );
+        assert!(
+            command(&profile("codex"), None, "main", "x", exit)
                 .contains("'model_reasoning_effort=\"high\"'")
         );
     }
@@ -170,7 +182,8 @@ mod tests {
             ),
         ] {
             assert!(
-                command(&profile(provider), None, "main", "x").contains(arguments),
+                command(&profile(provider), None, "main", "x", Path::new("/exit"))
+                    .contains(arguments),
                 "{provider}"
             );
         }

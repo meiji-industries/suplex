@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactElement } from "react";
+import { useEffect, useRef, useState, type ReactElement } from "react";
 import { Bot, FolderKanban, GitPullRequest, ListTodo, MessageSquareText, Play, ShieldQuestion, SquareTerminal, Trash2 } from "lucide-react";
 
 import { EntityAvatar } from "../../components/app/entity-avatar.js";
@@ -67,14 +67,22 @@ export function MoveDialog({ companyId, projects, move, open, onOpenChange, onSa
   const [error, setError] = useState("");
   const [deleting, setDeleting] = useState(false);
   const [profiles, setProfiles] = useState<ApiProfile[]>([]);
+  // The draft starts from the move when the dialog opens. A pushed change of the moves or projects keeps what the person typed.
+  const opened = useRef<string | null>(null);
   useEffect(() => {
-    if (!open) return;
+    if (!open) { opened.current = null; return; }
+    const session = move?.id ?? "";
+    if (opened.current === session) return;
+    opened.current = session;
     setDraft(move ? { projectId: move.projectId, name: move.name, prompt: move.prompt, runner: move.runner, profileId: move.profileId, confirm: move.confirm, workflow: move.workflow, deliveryTarget: move.deliveryTarget, runProjectTests: move.runProjectTests, visualEvidence: move.visualEvidence } : blank(projects, admin));
     setError("");
+  }, [open, move, projects, admin]);
+  useEffect(() => {
+    if (!open) return;
     let current = true;
     listProfiles().then(next => { if (current) setProfiles(next); }, () => { if (current) setProfiles([]); });
     return () => { current = false; };
-  }, [open, move, projects, admin]);
+  }, [open]);
   const set = <Key extends keyof MoveBody>(key: Key, value: MoveBody[Key]): void => setDraft(current => ({ ...current, [key]: value }));
   const project = projects.find(candidate => candidate.id === draft.projectId);
   const connection = project?.integration?.repository;

@@ -7,10 +7,6 @@
 //! Full-screen programs (the alternate screen) are not in the log, and other
 //! cursor movement is ignored, so a program that redraws its interface reads
 //! approximately.
-//!
-//! The log also recognizes one private sequence, the exit report of a
-//! wrapped command: `OSC 7771 ; suplex-exit ; <token> ; <code> BEL`. Only a
-//! report with the log's own token counts.
 
 use std::collections::VecDeque;
 
@@ -21,21 +17,16 @@ pub const MAX_LINES: usize = 2_000;
 /// Characters after this column are dropped.
 pub const MAX_LINE_CHARS: usize = 4_000;
 const MAX_SEQUENCE_BYTES: usize = 512;
-const EXIT_PREFIX: &str = "7771;suplex-exit;";
 
-/// The printf format a wrapper uses to report its command's exit.
-pub const EXIT_REPORT_FORMAT: &str = "\\033]7771;suplex-exit;%s;%s\\007";
-
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum State {
+    #[default]
     Ground,
     Escape,
     /// ESC followed by an intermediate byte: one more byte ends it.
     EscapeIntermediate,
     Csi,
-    Osc,
-    OscEscape,
-    /// DCS, SOS, PM, or APC: a string that ends at ST or BEL.
+    /// OSC, DCS, SOS, PM, or APC: a string that ends at ST or BEL.
     Text,
     TextEscape,
 }
@@ -120,16 +111,20 @@ impl PlainText {
         self
     }
 
-    /// The last line with text, for a failure summary.
+    /// The last complete line with text, for a failure summary. The
+    /// unfinished line is left out: after a command it is usually the prompt
+    /// of the shell that follows.
     pub fn last_line(&self) -> Option<&str> {
-        std::iter::once(self.partial.as_str())
-            .chain(self.lines.iter().rev().map(String::as_str))
-            .map(str::trim)
+        self.lines
+            .iter()
+            .rev()
+            .map(|line| line.trim())
             .find(|line| !line.is_empty())
     }
 }
 
 /// Builds [`PlainText`] from terminal output bytes.
+#[derive(Default)]
 pub struct PlainLog {
     lines: VecDeque<String>,
     first: u64,
@@ -139,34 +134,18 @@ pub struct PlainLog {
     sequence: Vec<u8>,
     utf8: Vec<u8>,
     alternate: bool,
-    exit_token: Option<String>,
 }
 
 impl PlainLog {
-    /// `exit_token` enables the exit report for this log only.
-    pub fn new(exit_token: Option<String>) -> Self {
-        Self {
-            lines: VecDeque::new(),
-            first: 0,
-            current: Vec::new(),
-            column: 0,
-            state: State::Ground,
-            sequence: Vec::new(),
-            utf8: Vec::new(),
-            alternate: false,
-            exit_token,
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Adds output. Returns the exit code of a valid exit report in it.
-    pub fn process(&mut self, bytes: &[u8]) -> Option<i32> {
-        let mut exit = None;
+    /// Adds output.
+    pub fn process(&mut self, bytes: &[u8]) {
         for &byte in bytes {
-            if let Some(code) = self.byte(byte) {
-                exit = Some(code);
-            }
+            self.byte(byte);
         }
-        exit
     }
 
     pub fn snapshot(&self) -> PlainText {
@@ -211,14 +190,13 @@ impl PlainLog {
             .to_owned()
     }
 
-    fn byte(&mut self, byte: u8) -> Option<i32> {
+    fn byte(&mut self, byte: u8) {
         match self.state {
-            State::Ground => return self.ground(byte),
+            State::Ground => self.ground(byte),
             State::Escape => {
                 self.state = match byte {
                     b'[' => State::Csi,
-                    b']' => State::Osc,
-                    b'P' | b'X' | b'^' | b'_' => State::Text,
+                    b']' | b'P' | b'X' | b'^' | b'_' => State::Text,
                     0x20..=0x2f => State::EscapeIntermediate,
                     _ => State::Ground,
                 };
@@ -233,18 +211,6 @@ impl PlainLog {
                 0x1b => self.state = State::Escape,
                 _ => self.collect(byte),
             },
-            State::Osc => match byte {
-                0x07 => return self.osc(),
-                0x1b => self.state = State::OscEscape,
-                _ => self.collect(byte),
-            },
-            State::OscEscape => {
-                if byte == b'\\' {
-                    return self.osc();
-                }
-                self.state = State::Escape;
-                return self.byte(byte);
-            }
             State::Text => match byte {
                 0x07 => self.state = State::Ground,
                 0x1b => self.state = State::TextEscape,
@@ -258,7 +224,6 @@ impl PlainLog {
                 };
             }
         }
-        None
     }
 
     fn collect(&mut self, byte: u8) {
@@ -267,7 +232,7 @@ impl PlainLog {
         }
     }
 
-    fn ground(&mut self, byte: u8) -> Option<i32> {
+    fn ground(&mut self, byte: u8) {
         if byte >= 0x80 {
             self.utf8.push(byte);
             let expected = match self.utf8[0] {
@@ -284,7 +249,7 @@ impl PlainLog {
                 self.utf8.clear();
                 self.put(character);
             }
-            return None;
+            return;
         }
         if !self.utf8.is_empty() {
             self.utf8.clear();
@@ -304,7 +269,6 @@ impl PlainLog {
             0x20..=0x7e => self.put(char::from(byte)),
             _ => {}
         }
-        None
     }
 
     fn put(&mut self, character: char) {
@@ -367,16 +331,6 @@ impl PlainLog {
             _ => {}
         }
     }
-
-    fn osc(&mut self) -> Option<i32> {
-        self.state = State::Ground;
-        let text = String::from_utf8_lossy(&self.sequence).into_owned();
-        let token = self.exit_token.as_deref()?;
-        let (reported, code) = text.strip_prefix(EXIT_PREFIX)?.split_once(';')?;
-        (reported == token)
-            .then(|| code.trim().parse().ok())
-            .flatten()
-    }
 }
 
 /// Plain text from a saved terminal replay, for a run saved before the log.
@@ -416,7 +370,7 @@ mod tests {
     use super::*;
 
     fn log(bytes: &[u8]) -> PlainText {
-        let mut log = PlainLog::new(None);
+        let mut log = PlainLog::new();
         log.process(bytes);
         log.snapshot()
     }
@@ -448,25 +402,8 @@ mod tests {
     }
 
     #[test]
-    fn only_the_own_token_reports_an_exit_even_across_reads() {
-        let mut log = PlainLog::new(Some("secret".into()));
-        assert_eq!(log.process(b"\x1b]7771;suplex-exit;other;0\x07"), None);
-        assert_eq!(log.process(b"out\r\n\x1b]7771;suplex-ex"), None);
-        assert_eq!(log.process(b"it;secret;3\x07$ "), Some(3));
-        let text = log.snapshot();
-        assert_eq!(
-            (text.lines.as_slice(), text.partial.as_str()),
-            (&["out".to_owned()][..], "$")
-        );
-        assert_eq!(
-            PlainLog::new(None).process(b"\x1b]7771;suplex-exit;;0\x07"),
-            None
-        );
-    }
-
-    #[test]
     fn lines_stay_bounded_and_keep_their_numbers() {
-        let mut log = PlainLog::new(None);
+        let mut log = PlainLog::new();
         for line in 0..MAX_LINES + 5 {
             log.process(format!("{line}\n").as_bytes());
         }

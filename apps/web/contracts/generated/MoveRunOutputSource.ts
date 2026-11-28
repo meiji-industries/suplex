@@ -3,6 +3,6 @@
 /**
  * TypeScript `MoveRunOutputSource`: where the output was read. `terminal`
  * is the open terminal, so later reads can return more output. `saved` is
- * the output saved when the terminal ended.
+ * the output saved when the command or the terminal ended.
  */
 export type MoveRunOutputSource = "terminal" | "saved";

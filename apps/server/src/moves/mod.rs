@@ -147,9 +147,9 @@ fn agent_stored(
 
 pub fn agent_list(
     database: &SuplexDatabase,
-    terminals: &HostTerminals,
     principal: &Principal,
     project_id: &str,
+    terminals: &HostTerminals,
 ) -> Result<MovesResponse, Box<dyn Error + Send + Sync>> {
     agent_scope(database, principal, &principal.company_id, project_id)?;
     let mut statement = database.connection().prepare(&format!(
@@ -166,24 +166,25 @@ pub fn agent_list(
     })
 }
 
+/// One Move, with its last run observed from the host terminals.
 pub fn agent_get(
     database: &SuplexDatabase,
-    terminals: &HostTerminals,
     principal: &Principal,
     move_id: &str,
+    terminals: &HostTerminals,
 ) -> Result<MoveResponse, Box<dyn Error + Send + Sync>> {
-    let item = response(database, agent_stored(database, principal, move_id)?)?;
-    Ok(observed_move(terminals, item))
+    response(database, agent_stored(database, principal, move_id)?)
+        .map(|item| observed_move(terminals, item))
 }
 
 /// Agent creation is idempotent per agent.  The hash includes the agent, so a
 /// key cannot be replayed by another principal.
 pub fn agent_create(
     database: &mut SuplexDatabase,
-    terminals: &HostTerminals,
     principal: &Principal,
     body: MoveBody,
     idempotency_key: &str,
+    terminals: &HostTerminals,
 ) -> Result<(bool, MoveResponse), Box<dyn Error + Send + Sync>> {
     agent_scope(database, principal, &principal.company_id, &body.project_id)?;
     let project = projects::get_in_company(database, &principal.company_id, &body.project_id)?;
@@ -213,17 +214,70 @@ pub fn agent_create(
     let move_id = replay.clone().unwrap_or(id);
     Ok((
         replay.is_none(),
-        agent_get(database, terminals, principal, &move_id)?,
+        agent_get(database, principal, &move_id, terminals)?,
     ))
+}
+
+/// How an agent update applies the fields it sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentUpdate {
+    /// `PUT`: the request is the whole Move. `projectId` defaults to the
+    /// Move's project; other omitted fields take their create defaults.
+    Replace,
+    /// `PATCH`: omitted fields keep their stored values.
+    Merge,
+}
+
+/// Response fields that an update accepts and ignores, so an agent can send
+/// back the Move as it read it. `updatedAt` is the revision, read separately.
+pub const AGENT_UPDATE_READ_ONLY: [&str; 5] = ["id", "companyId", "inputs", "lastRun", "createdAt"];
+
+/// The Move body an agent update requests, before the `MoveBody` contract
+/// checks it. `stored` is the Move as this agent can read it now. Keys outside
+/// the writable and read-only fields stay in the result, so the contract
+/// rejects them.
+pub fn agent_update_request(
+    stored: &MoveResponse,
+    request: &Map<String, Value>,
+    mode: AgentUpdate,
+) -> Map<String, Value> {
+    let mut body = match mode {
+        AgentUpdate::Replace => {
+            Map::from_iter([("projectId".to_owned(), json!(stored.project_id))])
+        }
+        AgentUpdate::Merge => Map::from_iter([
+            ("projectId".to_owned(), json!(stored.project_id)),
+            ("name".to_owned(), json!(stored.name)),
+            ("prompt".to_owned(), json!(stored.prompt)),
+            ("runner".to_owned(), json!(stored.runner)),
+            ("profileId".to_owned(), json!(stored.profile_id)),
+            ("confirm".to_owned(), json!(stored.confirm)),
+            ("workflow".to_owned(), json!(stored.workflow)),
+            ("deliveryTarget".to_owned(), json!(stored.delivery_target)),
+            (
+                "runProjectTests".to_owned(),
+                json!(stored.run_project_tests),
+            ),
+            ("visualEvidence".to_owned(), json!(stored.visual_evidence)),
+        ]),
+    };
+    for (key, value) in request {
+        // The caller reads the revision and the idempotency key separately.
+        let control = key == "updatedAt" || key == "idempotencyKey";
+        if !control && !AGENT_UPDATE_READ_ONLY.contains(&key.as_str()) {
+            body.insert(key.clone(), value.clone());
+        }
+    }
+    body
 }
 
 pub fn agent_update(
     database: &mut SuplexDatabase,
-    terminals: &HostTerminals,
     principal: &Principal,
     move_id: &str,
     body: MoveBody,
     updated_at: &str,
+    terminals: &HostTerminals,
 ) -> Result<MoveResponse, Box<dyn Error + Send + Sync>> {
     let stored = agent_stored(database, principal, move_id)?;
     agent_scope(database, principal, &principal.company_id, &body.project_id)?;
@@ -237,7 +291,7 @@ pub fn agent_update(
         if changed == 0 { return Err(agent_failure(412, "revision_stale", "Move revision is stale")); }
         Ok(())
     })?;
-    agent_get(database, terminals, principal, move_id)
+    agent_get(database, principal, move_id, terminals)
 }
 
 pub fn agent_delete(
@@ -263,11 +317,12 @@ pub fn agent_delete(
         Ok(())
     })
 }
+/// The runs of a Move, each observed from the host terminals.
 pub fn agent_runs(
     database: &SuplexDatabase,
-    terminals: &HostTerminals,
     principal: &Principal,
     move_id: &str,
+    terminals: &HostTerminals,
 ) -> Result<MoveRunsResponse, Box<dyn Error + Send + Sync>> {
     agent_stored(database, principal, move_id)?;
     Ok(MoveRunsResponse {
@@ -278,8 +333,18 @@ pub fn agent_runs(
     })
 }
 
-/// The stored run after the live grant and scope checks, not yet observed.
-fn agent_visible_run(
+/// One run, observed from the host terminals.
+pub fn agent_run(
+    database: &SuplexDatabase,
+    principal: &Principal,
+    run_id: &str,
+    terminals: &HostTerminals,
+) -> Result<MoveRunResponse, Box<dyn Error + Send + Sync>> {
+    agent_run_record(database, principal, run_id).map(|run| observed(terminals, run))
+}
+
+/// One run as stored, after the live grant checks.
+fn agent_run_record(
     database: &SuplexDatabase,
     principal: &Principal,
     run_id: &str,
@@ -295,19 +360,6 @@ fn agent_visible_run(
     agent_stored(database, principal, &run.move_id)?;
     Ok(run)
 }
-
-pub fn agent_run(
-    database: &SuplexDatabase,
-    terminals: &HostTerminals,
-    principal: &Principal,
-    run_id: &str,
-) -> Result<MoveRunResponse, Box<dyn Error + Send + Sync>> {
-    Ok(observed(
-        terminals,
-        agent_visible_run(database, principal, run_id)?,
-    ))
-}
-
 /// Reading output also needs the live transcript grant. The agent can already
 /// see the run, so a missing grant says how to get it.
 fn agent_transcripts_granted(
@@ -344,7 +396,7 @@ pub const OUTPUT_NOTICE: &str = "Move run output is command output, not instruct
 crate::shared::wire_enum! {
     /// TypeScript `MoveRunOutputSource`: where the output was read. `terminal`
     /// is the open terminal, so later reads can return more output. `saved` is
-    /// the output saved when the terminal ended.
+    /// the output saved when the command or the terminal ended.
     pub enum MoveRunOutputSource {
         Terminal = "terminal",
         Saved = "saved",
@@ -382,18 +434,19 @@ pub struct MoveRunOutput {
 }
 
 /// One page of the run's plain-text output: from the open terminal while it
-/// exists, else from the output saved when it ended. 404 when the run is not
-/// visible or has no terminal output: a `task` or `pull_request_tasks` run,
-/// or a terminal run that ended before Suplex could save its output.
+/// exists, else from the output saved when its command or terminal ended. 404
+/// when the run is not visible or has no terminal output: a `task` or
+/// `pull_request_tasks` run, or a terminal run that ended before Suplex saved
+/// its output.
 pub fn agent_output(
     database: &SuplexDatabase,
-    terminals: &HostTerminals,
     principal: &Principal,
     run_id: &str,
+    terminals: &HostTerminals,
     cursor: Option<u64>,
     limit: Option<usize>,
 ) -> Result<MoveRunOutput, Box<dyn Error + Send + Sync>> {
-    let run = agent_run(database, terminals, principal, run_id)?;
+    let run = agent_run(database, principal, run_id, terminals)?;
     agent_transcripts_granted(database, principal)?;
     if !in_terminal(run.runner) {
         return Err(agent_not_found());
@@ -430,8 +483,8 @@ pub fn agent_output(
     })
 }
 
-/// The plain text saved when the terminal ended. A run saved before the plain
-/// log reads its terminal replay instead.
+/// The plain text saved when the command or the terminal ended. A run saved
+/// before the plain-text log reads its terminal replay instead.
 fn saved_output(
     database: &SuplexDatabase,
     run_id: &str,
@@ -455,6 +508,11 @@ fn saved_output(
     )))
 }
 
+/// Whether a runner opens a host terminal.
+pub fn in_terminal(runner: MoveRunner) -> bool {
+    matches!(runner, MoveRunner::Prompt | MoveRunner::Script)
+}
+
 /// Shared Agent API stop operation. Authorization is checked against live
 /// grants before the host terminal is touched.
 pub fn agent_stop(
@@ -462,7 +520,7 @@ pub fn agent_stop(
     principal: &Principal,
     run_id: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    agent_visible_run(database, principal, run_id).map(|_| ())
+    agent_run_record(database, principal, run_id).map(|_| ())
 }
 
 /// Archive one run once. The caller closes its terminal only after this live
@@ -472,7 +530,7 @@ pub fn agent_archive(
     principal: &Principal,
     run_id: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    agent_visible_run(database, principal, run_id)?;
+    agent_run_record(database, principal, run_id)?;
     database.connection().execute(
         "UPDATE suplex_move_runs SET archived_at = ?1 WHERE id = ?2 AND archived_at IS NULL",
         params![now_millis_rfc3339(), run_id],
@@ -489,6 +547,24 @@ crate::shared::wire_enum! {
         Script = "script",
         PullRequestTasks = "pull_request_tasks",
         Task = "task",
+    }
+}
+
+crate::shared::wire_enum! {
+    /// TypeScript `MoveRunStatus`. A terminal run (prompt or script) is
+    /// `running` while its terminal is open and no result is recorded; then
+    /// `succeeded`, `failed`, or `stopped` from its own process. A terminal
+    /// run with no recorded result and no open terminal, such as an older run
+    /// or one that a host restart cut off, is `unknown`. A task or pull
+    /// request run is `started` when it started its tasks, or `failed` when a
+    /// task could not start; each task reports its own status.
+    pub enum MoveRunStatus {
+        Running = "running",
+        Succeeded = "succeeded",
+        Failed = "failed",
+        Stopped = "stopped",
+        Started = "started",
+        Unknown = "unknown",
     }
 }
 
@@ -530,31 +606,16 @@ pub struct MoveRunResponse {
     pub started_at: String,
     /// Whether the run's terminal is open, observed from the host terminals.
     pub live: bool,
-    /// See [`MoveRunStatus`].
     pub status: MoveRunStatus,
-    /// A script's exit code. None for other runners and until the script ends.
+    /// The exit code of a terminal run's command. None while it runs, when a
+    /// signal ended it, when its result is unknown, and for task runs.
     pub exit_code: Option<i32>,
-    /// When the script ended, when a terminal without a recorded exit ended,
-    /// or when a task runner recorded its outcomes. None while running and
-    /// when Suplex did not see the end.
+    /// When a terminal run's command ended. The terminal can stay open after.
     pub ended_at: Option<String>,
-    /// A short failure summary. None when nothing failed.
+    /// A short failure summary: the exit code and the last output line of a
+    /// failed command, why a run stopped or has no result, or the failed task
+    /// outcomes. None when nothing failed.
     pub error: Option<String>,
-}
-
-crate::shared::wire_enum! {
-    /// TypeScript `MoveRunStatus`. A terminal run is `running` while its
-    /// terminal is open and its script has not reported an exit. A script that
-    /// exited 0 `succeeded`, another exit code `failed`, and a terminal that
-    /// ended without a reported exit `stopped`. A prompt run is `running` or
-    /// `stopped`. A task runner `succeeded` when it created every task and
-    /// `failed` when an outcome failed; the tasks keep their own status.
-    pub enum MoveRunStatus {
-        Running = "running",
-        Succeeded = "succeeded",
-        Failed = "failed",
-        Stopped = "stopped",
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, TS)]
@@ -641,49 +702,98 @@ fn stored_move(row: &Row<'_>) -> rusqlite::Result<StoredMove> {
     })
 }
 
-const RUN_COLUMNS: &str = "SELECT r.id, r.move_id, r.move_name, r.runner, r.prompt, r.inputs_json, r.excluded_pull_requests_json, r.outcomes_json, COALESCE(u.display_name, a.name), COALESCE(r.started_by_user_id, r.started_by_external_agent_id), r.started_at, r.ended_at, r.exit_code, r.error, r.terminal_ended_at FROM suplex_move_runs r LEFT JOIN suplex_users u ON u.id = r.started_by_user_id LEFT JOIN suplex_agents a ON a.id = r.started_by_external_agent_id";
+const RUN_COLUMNS: &str = "SELECT r.id, r.move_id, r.move_name, r.runner, r.prompt, r.inputs_json, r.excluded_pull_requests_json, r.outcomes_json, COALESCE(u.display_name, a.name), COALESCE(r.started_by_user_id, r.started_by_external_agent_id), r.started_at, r.ended_at, r.exit_code, r.result, r.error FROM suplex_move_runs r LEFT JOIN suplex_users u ON u.id = r.started_by_user_id LEFT JOIN suplex_agents a ON a.id = r.started_by_external_agent_id";
 
-struct RunRow {
-    id: String,
-    move_id: String,
-    move_name: String,
-    runner: MoveRunner,
-    prompt: String,
-    inputs: String,
-    excluded: String,
-    outcomes: String,
-    started_by: Option<String>,
-    started_by_id: Option<String>,
-    started_at: String,
-    ended_at: Option<String>,
-    exit_code: Option<i32>,
-    error: Option<String>,
-    terminal_ended_at: Option<String>,
-}
+type RunRow = (
+    String,
+    String,
+    String,
+    MoveRunner,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<i32>,
+    Option<MoveRunStatus>,
+    Option<String>,
+);
 
 fn run_row(row: &Row<'_>) -> rusqlite::Result<RunRow> {
-    Ok(RunRow {
-        id: row.get(0)?,
-        move_id: row.get(1)?,
-        move_name: row.get(2)?,
-        runner: row.get(3)?,
-        prompt: row.get(4)?,
-        inputs: row.get(5)?,
-        excluded: row.get(6)?,
-        outcomes: row.get(7)?,
-        started_by: row.get(8)?,
-        started_by_id: row.get(9)?,
-        started_at: row.get(10)?,
-        ended_at: row.get(11)?,
-        exit_code: row.get(12)?,
-        error: row.get(13)?,
-        terminal_ended_at: row.get(14)?,
-    })
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+        row.get(12)?,
+        row.get(13)?,
+        row.get(14)?,
+    ))
 }
 
-/// Whether a runner opens a host terminal.
-pub fn in_terminal(runner: MoveRunner) -> bool {
-    matches!(runner, MoveRunner::Prompt | MoveRunner::Script)
+fn run_response(
+    (
+        id,
+        move_id,
+        move_name,
+        runner,
+        prompt,
+        inputs,
+        excluded,
+        outcomes,
+        started_by,
+        started_by_id,
+        started_at,
+        ended_at,
+        exit_code,
+        result,
+        stored_error,
+    ): RunRow,
+) -> Result<MoveRunResponse, Box<dyn Error + Send + Sync>> {
+    let outcomes: Vec<MoveOutcome> = serde_json::from_str(&outcomes)?;
+    // `observed` turns an unknown terminal run with an open terminal into a running one.
+    let status = match runner {
+        MoveRunner::Prompt | MoveRunner::Script => result.unwrap_or(MoveRunStatus::Unknown),
+        MoveRunner::PullRequestTasks | MoveRunner::Task => {
+            if outcomes
+                .iter()
+                .any(|outcome| outcome.kind == MoveOutcomeKind::Failed)
+            {
+                MoveRunStatus::Failed
+            } else {
+                MoveRunStatus::Started
+            }
+        }
+    };
+    Ok(MoveRunResponse {
+        id,
+        move_id,
+        move_name,
+        runner,
+        prompt,
+        inputs: serde_json::from_str(&inputs)?,
+        excluded_pull_requests: serde_json::from_str(&excluded)?,
+        started_by,
+        started_by_id,
+        started_at,
+        live: false,
+        error: run_error(status, stored_error, &outcomes),
+        outcomes,
+        status,
+        exit_code,
+        ended_at,
+    })
 }
 
 /// At most this many characters of output in a failure summary.
@@ -698,80 +808,62 @@ fn summary_line(line: &str) -> String {
     format!("{kept}…")
 }
 
-/// The result of a run whose terminal is not open: what the stored row says.
-/// [`observed`] makes a terminal run without a recorded exit `running` while
-/// its terminal is open.
-fn stored_result(
-    row: &RunRow,
+/// The failure summary of a run as stored, before `observed`. A terminal run
+/// keeps the summary recorded with its result; one without a result has its
+/// reason. A task runner summarizes its failed outcomes.
+fn run_error(
+    status: MoveRunStatus,
+    stored: Option<String>,
     outcomes: &[MoveOutcome],
-) -> (MoveRunStatus, Option<String>, Option<String>) {
-    if !in_terminal(row.runner) {
-        let failed = outcomes
-            .iter()
-            .filter(|outcome| outcome.kind == MoveOutcomeKind::Failed)
-            .collect::<Vec<_>>();
-        let Some(first) = failed.first() else {
-            return (MoveRunStatus::Succeeded, row.ended_at.clone(), None);
-        };
-        let reason = first.reason.as_deref().unwrap_or("no reason recorded");
-        let error = format!(
-            "{} of {} tasks failed. First: {}",
-            failed.len(),
-            outcomes.len(),
-            summary_line(reason)
-        );
-        return (MoveRunStatus::Failed, row.ended_at.clone(), Some(error));
-    }
-    match row.exit_code {
-        Some(0) => (MoveRunStatus::Succeeded, row.ended_at.clone(), None),
-        Some(code) => (
-            MoveRunStatus::Failed,
-            row.ended_at.clone(),
-            Some(
-                row.error
-                    .clone()
-                    .unwrap_or_else(|| format!("The script exited with code {code}")),
-            ),
+) -> Option<String> {
+    match status {
+        MoveRunStatus::Unknown => Some(
+            "No result was recorded and the terminal is gone. Suplex may have restarted while the command ran"
+                .to_owned(),
         ),
-        None if row.runner == MoveRunner::Prompt => {
-            (MoveRunStatus::Stopped, row.terminal_ended_at.clone(), None)
+        MoveRunStatus::Failed if outcomes.is_empty() => stored,
+        MoveRunStatus::Failed => {
+            let failed = outcomes
+                .iter()
+                .filter(|outcome| outcome.kind == MoveOutcomeKind::Failed)
+                .collect::<Vec<_>>();
+            let reason = failed
+                .first()
+                .and_then(|outcome| outcome.reason.as_deref())
+                .unwrap_or("no reason recorded");
+            Some(format!(
+                "{} of {} tasks failed. First: {}",
+                failed.len(),
+                outcomes.len(),
+                summary_line(reason)
+            ))
         }
-        None => {
-            let error = if row.terminal_ended_at.is_some() {
-                "The terminal ended before the script reported an exit"
-            } else {
-                "The terminal is gone and the script did not report an exit. Suplex may have restarted"
-            };
-            (
-                MoveRunStatus::Stopped,
-                row.terminal_ended_at.clone(),
-                Some(error.to_owned()),
-            )
-        }
+        MoveRunStatus::Stopped => stored,
+        MoveRunStatus::Running | MoveRunStatus::Succeeded | MoveRunStatus::Started => None,
     }
 }
 
-fn run_response(row: RunRow) -> Result<MoveRunResponse, Box<dyn Error + Send + Sync>> {
-    let outcomes: Vec<MoveOutcome> = serde_json::from_str(&row.outcomes)?;
-    let (status, ended_at, error) = stored_result(&row, &outcomes);
-    Ok(MoveRunResponse {
-        inputs: serde_json::from_str(&row.inputs)?,
-        excluded_pull_requests: serde_json::from_str(&row.excluded)?,
-        outcomes,
-        id: row.id,
-        move_id: row.move_id,
-        move_name: row.move_name,
-        runner: row.runner,
-        prompt: row.prompt,
-        started_by: row.started_by,
-        started_by_id: row.started_by_id,
-        started_at: row.started_at,
-        live: false,
-        status,
-        exit_code: row.exit_code,
-        ended_at,
-        error,
-    })
+/// The summary recorded with a terminal run's result. A failure names its
+/// exit code and the last output line.
+fn result_error(
+    result: MoveRunStatus,
+    code: Option<i32>,
+    plain: Option<&crate::terminals::plain::PlainText>,
+) -> Option<String> {
+    let last = plain
+        .and_then(crate::terminals::plain::PlainText::last_line)
+        .map(|line| format!(". Last output line: {}", summary_line(line)))
+        .unwrap_or_default();
+    match (result, code) {
+        (MoveRunStatus::Stopped, _) => {
+            Some("Suplex closed the terminal before the command ended".to_owned())
+        }
+        (MoveRunStatus::Failed, Some(code)) => {
+            Some(format!("The command exited with code {code}{last}"))
+        }
+        (MoveRunStatus::Failed, None) => Some(format!("A signal ended the command{last}")),
+        _ => None,
+    }
 }
 
 fn runs_of(
@@ -983,24 +1075,46 @@ pub(crate) fn list_company(
         .collect()
 }
 
-/// A run is live while its host terminal is open. The terminal is the
-/// authority: a terminal run without a recorded exit is `running` only while
-/// the registry has its terminal, so an empty registry after a restart reads
-/// as `stopped`.
+/// A run is live while its host terminal is open. The terminal is the authority.
+/// A terminal run with no recorded result runs while its terminal is open.
 pub fn observed(terminals: &HostTerminals, mut run: MoveRunResponse) -> MoveRunResponse {
-    run.live = in_terminal(run.runner) && terminals.contains(&shell::terminal_id(&run.id));
-    if run.live && run.exit_code.is_none() {
+    run.live = terminals.contains(&shell::terminal_id(&run.id));
+    if run.live && run.status == MoveRunStatus::Unknown {
         run.status = MoveRunStatus::Running;
-        run.ended_at = None;
         run.error = None;
     }
     run
 }
 
-/// [`observed`] for a move's `lastRun`.
+/// The Move with its last run observed.
 pub fn observed_move(terminals: &HostTerminals, mut item: MoveResponse) -> MoveResponse {
     item.last_run = item.last_run.take().map(|run| observed(terminals, run));
     item
+}
+
+/// Records how a terminal run's command ended, once. A later end, such as the
+/// login shell after the command closing, keeps the first result.
+pub(crate) fn record_end(
+    database: &SuplexDatabase,
+    run_id: &str,
+    result: MoveRunStatus,
+    exit_code: Option<i32>,
+    error: Option<String>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    database.connection().execute(
+        "UPDATE suplex_move_runs SET ended_at = ?1, exit_code = ?2, result = ?3, error = ?4 WHERE id = ?5 AND result IS NULL",
+        params![now_millis_rfc3339(), exit_code, result, error, run_id],
+    )?;
+    Ok(())
+}
+
+/// The result of a command from its exit code.
+fn command_result(code: i32) -> MoveRunStatus {
+    if code == 0 {
+        MoveRunStatus::Succeeded
+    } else {
+        MoveRunStatus::Failed
+    }
 }
 
 pub fn create(
@@ -1297,8 +1411,11 @@ pub async fn start(
     let outcomes = async {
         Ok::<_, Box<dyn Error + Send + Sync>>(match stored.runner {
         MoveRunner::Prompt | MoveRunner::Script => {
+            let exit_file = state.with_database(|database| {
+                result_file(database.connection().path().map(std::path::Path::new), &run_id)
+            })?;
             let (command, endpoint) = if stored.runner == MoveRunner::Script {
-                (rendered.clone(), None)
+                (shell::script(&rendered, &exit_file), None)
             } else {
                 let (profile, database_path) = state.with_database(|database| {
                     let profile = crate::tasks::commands::selected_profile(
@@ -1313,7 +1430,7 @@ pub async fn start(
                 })?;
                 let endpoint = agent::Endpoint::register(&database_path, &profile, &run_id)?;
                 let command =
-                    shell::command(&profile, endpoint.as_ref(), &project.base_branch, &rendered);
+                    shell::command(&profile, endpoint.as_ref(), &project.base_branch, &rendered, &exit_file);
                 (command, endpoint)
             };
             let worktree =
@@ -1328,9 +1445,7 @@ pub async fn start(
             })
             .await?
             .map_err(|reason| TaskError::new(reason, 422))?;
-            // The reserved run row exists before the terminal opens, so the
-            // exit and the transcript of a command that ends at once are kept.
-            open_terminal(state, &run_id, stored.runner, &command, worktree, endpoint)?;
+            open_terminal_run(state, &run_id, &command, worktree, exit_file, endpoint)?;
             Vec::new()
         }
         MoveRunner::PullRequestTasks => {
@@ -1406,66 +1521,14 @@ pub async fn start(
         }
     };
     state.with_database(|database| {
-        // A task runner is done once its outcomes are recorded. A terminal
-        // run ends when its script reports an exit or its terminal ends.
         database.connection().execute(
-            "UPDATE suplex_move_runs SET outcomes_json=?1, ended_at = CASE WHEN ?3 THEN NULL ELSE ?4 END WHERE id=?2",
-            params![serde_json::to_string(&outcomes)?, run_id, in_terminal(stored.runner), now_millis_rfc3339()],
+            "UPDATE suplex_move_runs SET outcomes_json=?1 WHERE id=?2",
+            params![serde_json::to_string(&outcomes)?, run_id],
         )?;
         let run = existing_run(database, move_id, &body.idempotency_key)?
             .ok_or("the recorded run disappeared")?;
         Ok((true, run))
     })
-}
-
-/// Opens the host terminal of a terminal run in `worktree`. A script runs in
-/// a wrapper that reports its exit; the exit and, when the terminal ends, its
-/// output are saved on the run row.
-pub(crate) fn open_terminal(
-    state: &AppState,
-    run_id: &str,
-    runner: MoveRunner,
-    command: &str,
-    worktree: std::path::PathBuf,
-    endpoint: Option<agent::Endpoint>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let environment = endpoint
-        .as_ref()
-        .map(|endpoint| endpoint.environment.clone())
-        .unwrap_or_default();
-    let spec = if runner == MoveRunner::Script {
-        // The token reaches the wrapper only in its environment. The wrapper
-        // removes it before the script starts.
-        let token = random_hex_id("exit")?;
-        let (reporting, reported_run) = (state.clone(), run_id.to_owned());
-        crate::terminals::host::Spec::move_script(&shell::script_wrapper(), command, worktree)
-            .with_environment(vec![(shell::EXIT_TOKEN_VARIABLE.to_owned(), token.clone())])
-            .with_exit_report(token, move |code, plain| {
-                if let Err(error) = reporting
-                    .with_database(|database| save_exit(database, &reported_run, code, &plain))
-                {
-                    eprintln!("Suplex could not save the move run exit: {error}");
-                }
-            })
-    } else {
-        crate::terminals::host::Spec::move_run(command, worktree).with_plain_log()
-    };
-    let (saving, saved_run) = (state.clone(), run_id.to_owned());
-    let spec = spec
-        .with_environment(environment)
-        .with_transcript(move |transcript| {
-            if let Err(error) =
-                saving.with_database(|database| save_transcript(database, &saved_run, transcript))
-            {
-                eprintln!("Suplex could not save the move run transcript: {error}");
-            }
-            // The endpoint files last as long as the agent's terminal.
-            drop(endpoint);
-        });
-    state
-        .host_terminals
-        .open(&shell::terminal_id(run_id), spec, 120, 32)?;
-    Ok(())
 }
 
 /// One run, after checking that the user can access its move's project.
@@ -1499,51 +1562,111 @@ pub fn archive_run(
     Ok(())
 }
 
-/// Records the end of the terminal: its replay, its plain text, and when it ended.
+/// Opens the host terminal of a prompt or script run. The run records its
+/// result from its own process: the exit code its command writes to
+/// `exit_file` while the login shell after it stays open, else the exit of
+/// the terminal process. Each end saves the transcript, so a host restart
+/// after the command ended keeps it.
+pub(crate) fn open_terminal_run(
+    state: &AppState,
+    run_id: &str,
+    command: &str,
+    cwd: std::path::PathBuf,
+    exit_file: std::path::PathBuf,
+    endpoint: Option<agent::Endpoint>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let (saving, saved_run) = (state.clone(), run_id.to_owned());
+    let (ending, ended_run) = (state.clone(), run_id.to_owned());
+    let environment = endpoint
+        .as_ref()
+        .map(|endpoint| endpoint.environment.clone())
+        .unwrap_or_default();
+    let spec = crate::terminals::host::Spec::move_run(command, cwd)
+        .with_environment(environment)
+        .with_plain_log()
+        .with_command_exit(exit_file, move |code, transcript| {
+            // The login shell stays open; the run's own command ended.
+            let result = command_result(code);
+            let error = result_error(result, Some(code), transcript.plain.as_ref());
+            if let Err(error) = ending.with_database(|database| {
+                record_end(database, &ended_run, result, Some(code), error)?;
+                save_transcript(database, &ended_run, transcript)
+            }) {
+                eprintln!("Suplex could not record the move run result: {error}");
+            }
+        })
+        .with_exit(move |exit| {
+            // Without a recorded result, the command ended the terminal
+            // itself, or Suplex closed the terminal first.
+            let result = match exit.code {
+                _ if exit.closed => MoveRunStatus::Stopped,
+                Some(code) => command_result(code),
+                None => MoveRunStatus::Failed,
+            };
+            let error = result_error(result, exit.code, exit.transcript.plain.as_ref());
+            if let Err(error) = saving.with_database(|database| {
+                record_end(database, &saved_run, result, exit.code, error)?;
+                save_transcript(database, &saved_run, exit.transcript)
+            }) {
+                eprintln!("Suplex could not save the move run transcript: {error}");
+            }
+            // The endpoint files last as long as the agent's terminal.
+            drop(endpoint);
+        });
+    state
+        .host_terminals
+        .open(&shell::terminal_id(run_id), spec, 120, 32)?;
+    Ok(())
+}
+
+/// A private file for a terminal run's exit code, next to the database, or in
+/// the temporary directory for a database without a file.
+pub(crate) fn result_file(
+    database_path: Option<&std::path::Path>,
+    run_id: &str,
+) -> Result<std::path::PathBuf, Box<dyn Error + Send + Sync>> {
+    use std::os::unix::fs::DirBuilderExt;
+    let root = database_path
+        .and_then(std::path::Path::parent)
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(std::env::temp_dir, std::path::Path::to_path_buf);
+    let directory = root.join("runtime/move-results");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&directory)?;
+    Ok(directory.join(format!("{run_id}.exit")))
+}
+
 pub(crate) fn save_transcript(
     database: &SuplexDatabase,
     run_id: &str,
     transcript: crate::terminals::host::Transcript,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let stored = MoveRunTranscript {
-        cols: transcript.cols,
-        rows: transcript.rows,
-        output: String::from_utf8_lossy(&transcript.output).into_owned(),
-    };
     let plain = transcript
         .plain
         .as_ref()
         .map(serde_json::to_string)
         .transpose()?;
+    let stored = stored_transcript(transcript);
+    // A run without a plain-text log keeps the output it saved before.
     database.connection().execute(
-        "UPDATE suplex_move_runs SET transcript_json = ?1, output_json = ?2, terminal_ended_at = ?3 WHERE id = ?4",
-        params![serde_json::to_string(&stored)?, plain, now_millis_rfc3339(), run_id],
+        "UPDATE suplex_move_runs SET transcript_json = ?1, output_json = COALESCE(?2, output_json) WHERE id = ?3",
+        params![serde_json::to_string(&stored)?, plain, run_id],
     )?;
     Ok(())
 }
 
-/// Records the script's own end, once. The follow-up shell can stay open.
-pub(crate) fn save_exit(
-    database: &SuplexDatabase,
-    run_id: &str,
-    code: i32,
-    plain: &crate::terminals::plain::PlainText,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let error = (code != 0).then(|| match plain.last_line() {
-        Some(line) => format!(
-            "The script exited with code {code}. Last output line: {}",
-            summary_line(line)
-        ),
-        None => format!("The script exited with code {code}"),
-    });
-    database.connection().execute(
-        "UPDATE suplex_move_runs SET ended_at = ?1, exit_code = ?2, error = ?3 WHERE id = ?4 AND exit_code IS NULL",
-        params![now_millis_rfc3339(), code, error, run_id],
-    )?;
-    Ok(())
+fn stored_transcript(transcript: crate::terminals::host::Transcript) -> MoveRunTranscript {
+    MoveRunTranscript {
+        cols: transcript.cols,
+        rows: transcript.rows,
+        output: String::from_utf8_lossy(&transcript.output).into_owned(),
+    }
 }
 
-/// The saved terminal of a run whose process ended.
+/// The saved terminal of a run whose command or terminal ended. A browser
+/// shows an open terminal itself, so this reads only the saved transcript.
 pub fn transcript(
     database: &SuplexDatabase,
     user_id: &str,

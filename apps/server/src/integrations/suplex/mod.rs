@@ -165,15 +165,30 @@ pub fn move_create_arguments(
     body.remove("idempotencyKey");
     parsed::<MoveBody>(&body).map(|body| (body, key))
 }
+/// The Move ID, the requested fields, and the `updatedAt` revision. The
+/// fields are a partial update; `move_update_body` merges them onto the Move.
 pub fn move_update_arguments(
     fields: &Map<String, Value>,
-) -> Result<(String, MoveBody, String), InvalidArguments> {
+) -> Result<(String, Map<String, Value>, String), InvalidArguments> {
     let id = move_id_arguments(fields)?;
     let updated = string_field(fields, "updatedAt")?;
     let mut body = fields.clone();
     body.remove("moveId");
     body.remove("updatedAt");
-    parsed::<MoveBody>(&body).map(|body| (id, body, updated))
+    body.remove("idempotencyKey");
+    Ok((id, body, updated))
+}
+/// The complete body of a partial update: omitted fields keep the stored
+/// values and the read-only fields of the Move response are ignored.
+pub fn move_update_body(
+    stored: &crate::moves::MoveResponse,
+    request: &Map<String, Value>,
+) -> Result<MoveBody, InvalidArguments> {
+    parsed::<MoveBody>(&crate::moves::agent_update_request(
+        stored,
+        request,
+        crate::moves::AgentUpdate::Merge,
+    ))
 }
 pub fn move_delete_arguments(
     fields: &Map<String, Value>,
@@ -283,6 +298,85 @@ mod tests {
         expected.sort();
         actual.sort();
         assert_eq!(actual, expected);
+
+        // suplex_update_move takes the fields of the published PATCH body.
+        let move_path = &openapi["paths"]["/api/agent/moves/{moveId}"];
+        let patch = &move_path["patch"]["requestBody"]["content"]["application/json"]["schema"];
+        let put = &move_path["put"]["requestBody"]["content"]["application/json"]["schema"];
+        assert_eq!(patch["properties"], put["properties"]);
+        let mut published = patch["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|key| *key != "idempotencyKey")
+            .cloned()
+            .collect::<Vec<_>>();
+        let update =
+            serde_json::to_value(&tool("suplex_update_move").unwrap().input_schema).unwrap();
+        let mut accepted = update["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|key| *key != "moveId")
+            .cloned()
+            .collect::<Vec<_>>();
+        published.sort();
+        accepted.sort();
+        assert_eq!(accepted, published);
+        assert_eq!(patch["required"], json!(["updatedAt"]));
+        for key in crate::moves::AGENT_UPDATE_READ_ONLY {
+            assert!(patch["properties"].get(key).is_some(), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_move_update_changes_only_the_named_fields() {
+        let fields = |value: Value| value.as_object().unwrap().clone();
+        let stored = crate::moves::MoveResponse {
+            id: "move_1".into(),
+            company_id: "company_1".into(),
+            project_id: "project_1".into(),
+            name: "Review".into(),
+            prompt: "Review it".into(),
+            runner: crate::moves::MoveRunner::PullRequestTasks,
+            profile_id: Some("profile_1".into()),
+            confirm: true,
+            workflow: crate::coordination::workflows::Workflow::Standard,
+            delivery_target: crate::tasks::control::DeliveryTarget::PullRequestReady,
+            run_project_tests: true,
+            visual_evidence: crate::tasks::response::VisualEvidence::Off,
+            inputs: Vec::new(),
+            last_run: None,
+            created_at: "2026-01-01T00:00:00.000Z".into(),
+            updated_at: "2026-01-02T00:00:00.000Z".into(),
+        };
+        let (id, request, updated) = move_update_arguments(&fields(
+            json!({"moveId": "move_1", "updatedAt": "u", "confirm": false}),
+        ))
+        .unwrap();
+        assert_eq!((id.as_str(), updated.as_str()), ("move_1", "u"));
+        let body = move_update_body(&stored, &request).unwrap();
+        assert_eq!(
+            (
+                body.confirm,
+                body.name.as_str(),
+                body.prompt.as_str(),
+                body.profile_id.as_deref(),
+                body.project_id.as_str()
+            ),
+            (false, "Review", "Review it", Some("profile_1"), "project_1")
+        );
+        let mut read = serde_json::to_value(&stored).unwrap();
+        read["confirm"] = json!(false);
+        assert!(
+            !move_update_body(&stored, read.as_object().unwrap())
+                .unwrap()
+                .confirm
+        );
+        assert!(move_update_body(&stored, &fields(json!({"schedule": "daily"}))).is_err());
+        assert!(
+            move_update_arguments(&fields(json!({"moveId": "move_1", "confirm": false}))).is_err()
+        );
     }
 
     #[test]

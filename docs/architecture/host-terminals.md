@@ -27,7 +27,7 @@ open starts a new terminal.
   The terminal is no longer live at once, but stays in the registry until its
   process has ended and its transcript is saved.
 - `plain_page(id, cursor, limit, bytes)` reads the plain-text log of a terminal
-  whose spec asked for one (`with_plain_log` or `with_exit_report`), also while
+  whose spec asked for one (`with_plain_log`), also while
   it closes. See [Moves](moves.md#output).
 
 A viewer that connects late, or falls behind, starts from a replay of the
@@ -41,7 +41,7 @@ queries.
 | Task Shell (experiment on) | `host-shell-<task>` | `Spec::shell` | Task worktree | Closed on archive, and when idle after the task finishes. |
 | Session Mirror (experiment on) | from the session | `Spec::mirror` | Task worktree | Read-only; closes 5 seconds after its last viewer. |
 | Provider sign-in | from the login | `Spec::sign_in` | Host | Ends when the sign-in command exits; idle cleanup closes it when the experiment is off. |
-| Move run | `move-run:<run>` | `Spec::move_run` (prompt), `Spec::move_script` (script) | Run worktree | Persistent. See [Moves](moves.md). |
+| Move run | `move-run:<run>` | `Spec::move_run` | Run worktree | Persistent. See [Moves](moves.md). |
 | Quick shell | `quick-shell:<user>` | `Spec::quick_shell` | Home directory | Persistent. See [quick shell](#quick-shell). |
 
 The Terminal settings page turns the host terminal experiment on for task

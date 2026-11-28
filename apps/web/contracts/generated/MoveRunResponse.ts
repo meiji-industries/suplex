@@ -7,22 +7,19 @@ export type MoveRunResponse = { id: string, moveId: string, moveName: string, ru
 /**
  * Whether the run's terminal is open, observed from the host terminals.
  */
-live: boolean, 
+live: boolean, status: MoveRunStatus, 
 /**
- * See [`MoveRunStatus`].
- */
-status: MoveRunStatus, 
-/**
- * A script's exit code. None for other runners and until the script ends.
+ * The exit code of a terminal run's command. None while it runs, when a
+ * signal ended it, when its result is unknown, and for task runs.
  */
 exitCode: number | null, 
 /**
- * When the script ended, when a terminal without a recorded exit ended,
- * or when a task runner recorded its outcomes. None while running and
- * when Suplex did not see the end.
+ * When a terminal run's command ended. The terminal can stay open after.
  */
 endedAt: string | null, 
 /**
- * A short failure summary. None when nothing failed.
+ * A short failure summary: the exit code and the last output line of a
+ * failed command, why a run stopped or has no result, or the failed task
+ * outcomes. None when nothing failed.
  */
 error: string | null, };

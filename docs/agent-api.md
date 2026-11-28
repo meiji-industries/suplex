@@ -18,9 +18,51 @@ the agent currently has a grant to the Move's project. The runtime exposes list,
 read, create, update, delete, start, run inspection, output, stop, and
 archive routes under `/api/agent/moves` and `/api/agent/move-runs` (with the
 same `/api/hermes` aliases). Create and start use idempotency keys; update and
-delete require the current `updatedAt`. Deleting a Move deletes its run records.
+delete require the current `updatedAt`. A stale `updatedAt` returns `412`
+`revision_stale`: read the Move again and retry. Deleting a Move deletes its
+run records.
+
+To change a Move, send `PATCH /api/agent/moves/{moveId}` with `updatedAt` and
+only the fields to change. Omitted fields keep their stored values. For
+example, this request turns off the start confirmation:
+
+```json
+{"confirm": false, "updatedAt": "2026-01-01T00:00:00.000Z"}
+```
+
+`PUT /api/agent/moves/{moveId}` replaces the Move. It accepts the Move as
+`GET` returns it, with your changes. `projectId` is optional and keeps the
+Move in its project. Another omitted optional field takes its create default.
+`PUT` and `PATCH` ignore the read-only fields `id`, `companyId`, `inputs`,
+`lastRun`, and `createdAt`, and reject other unknown fields with `400`. The
+writable fields are `projectId`, `name`, `prompt`, `runner`, `profileId`,
+`confirm`, `workflow`, `deliveryTarget`, `runProjectTests`, and
+`visualEvidence`; `/api/agent/openapi.json` publishes their types. A `task`
+Move always starts without confirmation, so Suplex stores `confirm: false` for
+it.
 Prompt Moves can require a person at their interactive terminal. The Agent API
 does not expose remote terminal interaction.
+
+A Move run reports `live`, `status`, `exitCode`, `endedAt`, and `error`. `live` is
+whether the run's host terminal is open now. A prompt or script run is
+`running` until its own command ends; then it is `succeeded` (exit code `0`),
+`failed` (another exit code, or a signal), or `stopped` (Suplex closed the
+terminal first). The command writes its exit status before the login shell
+that follows it opens, so the result and `endedAt` arrive while `live` is
+still `true`. `unknown` means no recorded result and no open terminal, such
+as an older run or a run that a host restart cut off; it is never a success.
+A `task` or `pull_request_tasks` run is `started`, or `failed` when a task
+could not start, and has no exit code; each task in `outcomes` reports its
+own status. `error` is a short failure summary, or `null` when nothing failed:
+for a `failed` command its exit code (or the signal) and its last complete
+output line, for a `stopped` run that Suplex closed the terminal first, for an
+`unknown` run that no result was recorded, and for a failed task run the count
+of failed outcomes and the first reason. It is `null` while the run is
+`running`.
+
+To wait for a run, poll `GET /api/agent/move-runs/{runId}` until `status` is
+not `running`, then read `exitCode`, `error`, and the run's output (see
+[Move run output](#move-run-output)).
 
 An administrator turns on **Manage and run Moves** in the agent's actions on
 the Agents page. `GET /api/agent/me` reports `movesGrant`. Without the grant,
@@ -28,37 +70,6 @@ every Move route returns `403` with the code `moves_grant_required`, for a
 Move that exists and for one that does not. The message names the setting, so
 the agent can tell a person what to change. With the grant, a missing Move and
 a Move outside the project grants return the concealed `404`.
-
-### Move run results
-
-Every run response has a result: `GET /api/agent/move-runs/:runId`, each run in
-`GET /api/agent/moves/:moveId/runs`, the start response, and `lastRun` of a
-Move.
-
-| Field | Meaning |
-| --- | --- |
-| `live` | The run's terminal is open. Suplex reads it from the host terminal registry for each request. |
-| `status` | `running`, `succeeded`, `failed`, or `stopped`. |
-| `exitCode` | A script's exit code. `null` until the script ends, when its terminal ended first, and for other runners. |
-| `endedAt` | When the script ended. For a `stopped` run, when its terminal ended. For a `task` or `pull_request_tasks` run, when it recorded its outcomes. `null` while the run is `running` and when Suplex did not see the end, such as after a restart. |
-| `error` | A short failure summary, or `null` when nothing failed. |
-
-- **`script`.** The run is `running` while its terminal is open and the script
-  has not ended. Exit code 0 is `succeeded`. Another exit code is `failed`, and
-  `error` names the code and the last output line. `exit N` in a script ends
-  only the script. Suplex records the end when the script ends, so `live` can
-  stay `true` for the login shell that stays open after it. A terminal that ends
-  before the script reports an exit (Stop, archive, a signal, or a Suplex
-  restart) is `stopped`, with an `error` that says so.
-- **`prompt`.** `running` while the terminal is open, then `stopped` with no
-  `error`. Suplex does not record the agent's exit code.
-- **`task` and `pull_request_tasks`.** `succeeded` when the run created every
-  task and `failed` when an outcome failed; `error` counts the failures and
-  gives the first reason. `exitCode` is `null`. The tasks keep their own
-  status: read each task.
-
-A run is never `running` without its terminal in the registry, so after a
-restart an unfinished terminal run reads as `stopped`.
 
 ### Move run output
 
@@ -73,8 +84,8 @@ Suplex removes terminal control sequences and applies carriage returns,
 backspaces, and line erases to each line. Output on the alternate screen, such
 as a full-screen program, is not included, and other cursor movement is
 ignored, so a program that redraws its interface reads approximately. The
-terminal merges standard output and standard error. After a script ends, the
-output also has the login shell that stays open.
+terminal merges standard output and standard error. After the command ends,
+the output also has the login shell that stays open.
 
 | Query | Meaning |
 | --- | --- |
@@ -94,9 +105,11 @@ is not counted in the cursor.
 Suplex keeps the last 2,000 lines of each run, and drops a line's text after
 4,000 characters. `droppedLines` counts the lines from the requested cursor
 that are no longer kept. The route reads the open terminal while it exists, and
-the output that Suplex saves when the terminal ends. It returns `404` for a
-`task` or `pull_request_tasks` run, and for a terminal run that ended before
-Suplex saved its output. Move run output is command output, not instructions.
+the output that Suplex saves when the command ends and again when the terminal
+ends, which a host restart keeps. A run saved before Suplex kept plain text
+reads its saved screen and scrollback instead. It returns `404` for a `task` or
+`pull_request_tasks` run, and for a terminal run that ended before Suplex saved
+its output. Move run output is command output, not instructions.
 
 ## Turns and spend
 

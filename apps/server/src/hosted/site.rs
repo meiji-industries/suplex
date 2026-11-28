@@ -1,4 +1,4 @@
-//! suplex.sh: `/download`, `/install.sh`, `/install.ps1`, `/bootstrap.sh`, `/terms`, `/privacy`, `/support`,
+//! suplex.sh: `/download`, `/download/version`, `/install.sh`, `/install.ps1`, `/bootstrap.sh`, `/terms`, `/privacy`, `/support`,
 //! `/consent.js`, and a redirect to the website at getsuplex.ai, a Framer
 //! site, with the request query for every other path. The pages are
 //! compiled in; nothing is read from disk.
@@ -11,7 +11,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::get,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::accounts::hosted::{Accounts, VISITOR_COOKIE, valid_visitor};
@@ -76,18 +76,13 @@ async fn download(
     if !formats.contains(&format) {
         return (StatusCode::NOT_FOUND, "Unknown format.").into_response();
     }
-    let channel = match query.channel.as_deref().map(UpdateChannel::parse) {
-        None => UpdateChannel::Stable,
-        Some(Some(channel)) => channel,
-        Some(None) => return (StatusCode::NOT_FOUND, "Unknown channel.").into_response(),
+    let channel = match release_channel(query.channel.as_deref()) {
+        Ok(channel) => channel,
+        Err(response) => return response,
     };
-    let base = format!("{}/{channel}/{directory}/", accounts.endpoints.downloads);
-    let text = match accounts.http.get(format!("{base}{manifest}")).send().await {
-        Ok(response) if response.status().is_success() => response.text().await.ok(),
-        _ => None,
-    };
-    let Some(text) = text else {
-        return (StatusCode::BAD_GATEWAY, "No release is published.").into_response();
+    let (base, text) = match live_manifest(&accounts, channel, directory, manifest).await {
+        Ok(found) => found,
+        Err(response) => return response,
     };
     let file = regex::Regex::new(&format!(r"url:\s*(\S+\.{})", regex::escape(format)))
         .ok()
@@ -140,6 +135,94 @@ async fn download(
         eprintln!("site: download_started enqueue failed");
     }
     response
+}
+
+/// `stable` when no channel is given; an unknown channel is a 404.
+fn release_channel(channel: Option<&str>) -> Result<UpdateChannel, Response> {
+    match channel.map(UpdateChannel::parse) {
+        None => Ok(UpdateChannel::Stable),
+        Some(Some(channel)) => Ok(channel),
+        Some(None) => Err((StatusCode::NOT_FOUND, "Unknown channel.").into_response()),
+    }
+}
+
+/// The release feed folder URL and the text of its live manifest. A missing
+/// manifest is a 502.
+async fn live_manifest(
+    accounts: &Accounts,
+    channel: UpdateChannel,
+    directory: &str,
+    manifest: &str,
+) -> Result<(String, String), Response> {
+    let base = format!("{}/{channel}/{directory}/", accounts.endpoints.downloads);
+    let text = match accounts.http.get(format!("{base}{manifest}")).send().await {
+        Ok(response) if response.status().is_success() => response.text().await.ok(),
+        _ => None,
+    };
+    match text {
+        Some(text) => Ok((base, text)),
+        None => Err((StatusCode::BAD_GATEWAY, "No release is published.").into_response()),
+    }
+}
+
+/// The `version:` line of a release manifest, when it is a plain version.
+fn manifest_version(text: &str) -> Option<&str> {
+    regex::Regex::new(r"(?m)^version:[ \t]*([A-Za-z0-9._-]{1,64})[ \t]*\r?$")
+        .ok()?
+        .captures(text)?
+        .get(1)
+        .map(|version| version.as_str())
+}
+
+#[derive(Deserialize)]
+struct VersionQuery {
+    platform: Option<String>,
+    channel: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ReleaseVersion {
+    version: String,
+}
+
+/// The version in the live release manifest, for the website's download
+/// events (docs/posthog.md). The data is public, so any origin can read it.
+/// It sets no cookie, keeps no attribution, and counts nothing.
+async fn download_version(
+    State(accounts): State<Accounts>,
+    Query(query): Query<VersionQuery>,
+) -> Response {
+    let mut response = release_version(&accounts, &query).await;
+    response.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        header::HeaderValue::from_static("*"),
+    );
+    response
+}
+
+async fn release_version(accounts: &Accounts, query: &VersionQuery) -> Response {
+    let platform = query.platform.as_deref().unwrap_or("macos-arm64");
+    let Some((directory, manifest, _)) = feed(platform) else {
+        return (StatusCode::NOT_FOUND, "Unknown platform.").into_response();
+    };
+    let channel = match release_channel(query.channel.as_deref()) {
+        Ok(channel) => channel,
+        Err(response) => return response,
+    };
+    let text = match live_manifest(accounts, channel, directory, manifest).await {
+        Ok((_, text)) => text,
+        Err(response) => return response,
+    };
+    let Some(version) = manifest_version(&text) else {
+        return (StatusCode::BAD_GATEWAY, "No version in the latest release.").into_response();
+    };
+    (
+        [(header::CACHE_CONTROL, "public, max-age=300")],
+        axum::Json(ReleaseVersion {
+            version: version.to_owned(),
+        }),
+    )
+        .into_response()
 }
 
 /// Keeps a valid website visitor id in a first-party cookie for a year, so a
@@ -230,6 +313,7 @@ pub async fn redirect_www(State(origin): State<String>, request: Request, next: 
 pub fn router(accounts: Accounts) -> Router {
     Router::new()
         .route("/download", get(download))
+        .route("/download/version", get(download_version))
         .route("/install.sh", get(|| async { script(INSTALL_SCRIPT) }))
         .route("/bootstrap.sh", get(|| async { script(BOOTSTRAP_SCRIPT) }))
         .route(

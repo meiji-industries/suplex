@@ -17,9 +17,10 @@
     defaults: "2026-05-30",
     consentStorageKey: "suplex.analytics.consent.v1",
     attributionStorageKey: "suplex.analytics.attribution.v1",
-    // The release version for download events. The download host has no version source that
-    // a browser on the website can read (docs/posthog.md), so set it here or on the link.
-    downloadVersion: "unknown",
+    // The release version for download events. Without one, the script reads it from
+    // versionUrl after consent (docs/posthog.md).
+    downloadVersion: "",
+    versionUrl: "https://suplex.sh/download/version",
     enableDataLayer: true,
   };
   var config = Object.assign({}, defaults, window.SUPLEX_POSTHOG_CONFIG || {});
@@ -36,9 +37,12 @@
   var sdkReferrerProperties = ["$referrer", "$initial_referrer", "$session_entry_referrer"];
   var posthog;
   var started = false;
-  // The path and query of the last recorded $pageview. One page view records one $pageview,
-  // also when the SDK loads, the visitor accepts, or Framer writes the same URL to history.
+  // The path of the last recorded $pageview. One page view records one $pageview, also when
+  // the SDK loads, the visitor accepts, or Framer writes the same path to history.
   var lastPageview = null;
+  // How long website_download_started waits for the release version.
+  var versionWaitMs = 1500;
+  var maxVersionLength = 64;
 
   function bounded(value) {
     return typeof value === "string" ? value.trim().slice(0, maxValueLength) : "";
@@ -184,7 +188,7 @@
 
   function capturePageview() {
     if (!posthog || !allowed()) return;
-    var page = window.location.pathname + window.location.search;
+    var page = window.location.pathname;
     if (page === lastPageview) return;
     lastPageview = page;
     posthog.capture("$pageview", safePageProperties());
@@ -200,13 +204,56 @@
     return url.origin === window.location.origin && url.pathname.replace(/\/+$/, "") === "/welcome";
   }
 
-  // A release version: the given value, else the configured one, else "unknown".
-  function downloadVersion(value) {
-    var candidates = [bounded(value), bounded(config.downloadVersion)];
-    for (var index = 0; index < candidates.length; index++) {
-      if (/^[A-Za-z0-9._-]+$/.test(candidates[index])) return candidates[index];
+  function validVersion(value) {
+    var version = typeof value === "string" ? value.trim() : "";
+    return version.length <= maxVersionLength && version !== "unknown" && /^[A-Za-z0-9._-]+$/.test(version) ? version : "";
+  }
+
+  function configuredVersion() { return validVersion(config.downloadVersion); }
+
+  // The versions read from versionUrl, and the requests made in this page load, by platform.
+  var fetchedVersions = {};
+  var versionRequests = {};
+
+  // A release version: the link's, else the configured one, else the fetched one, else
+  // "unknown". It never waits for a request.
+  function downloadVersion(platform, linkVersion) {
+    return validVersion(linkVersion) || configuredVersion() || fetchedVersions[platform] || "unknown";
+  }
+
+  // Reads the release version for a platform once per page load, after consent, and then
+  // calls `done`. Every failure only leaves the version unknown.
+  function requestVersion(platform, done) {
+    var callback = typeof done === "function" ? done : function () {};
+    var request = versionRequests[platform];
+    if (request) {
+      if (request.settled) callback();
+      else request.waiting.push(callback);
+      return;
     }
-    return "unknown";
+    if (!platform || configuredVersion() || !allowed() || typeof window.fetch !== "function") {
+      callback();
+      return;
+    }
+    request = versionRequests[platform] = { settled: false, waiting: [callback] };
+    function settle(value) {
+      if (request.settled) return;
+      request.settled = true;
+      var version = validVersion(value);
+      if (version) fetchedVersions[platform] = version;
+      request.waiting.splice(0).forEach(function (waiting) {
+        try { waiting(); } catch (_) { /* one caller does not stop the others */ }
+      });
+    }
+    try {
+      var url = new URL(config.versionUrl);
+      url.search = "";
+      url.hash = "";
+      url.searchParams.set("platform", platform);
+      window.fetch(url.toString(), { credentials: "omit", referrerPolicy: "no-referrer" })
+        .then(function (response) { return response && response.ok ? response.json() : null; })
+        .then(function (body) { settle(body && body.version); }, function () { settle(""); });
+    } catch (_) { settle(""); }
   }
 
   // The platform of the /welcome page that this page load opened, until the visitor leaves it.
@@ -220,16 +267,43 @@
     else if (platformFrom(here)) welcomePlatform = platformFrom(here);
   }
 
-  // website_download_started, at most once per page load, after consent.
+  // website_download_started, at most once per page load, after consent. It waits for the
+  // release version up to versionWaitMs, then sends what is known.
+  var downloadStartPending = false;
+
   function captureDownloadStarted() {
-    if (downloadStarted || !welcomePlatform || !posthog || !allowed()) return;
-    downloadStarted = true;
-    var properties = Object.assign(safePageProperties(), {
-      platform: welcomePlatform,
-      version: downloadVersion(""),
+    if (downloadStarted || downloadStartPending || !welcomePlatform || !posthog || !allowed()) return;
+    downloadStartPending = true;
+    var platform = welcomePlatform;
+    var timer = null;
+    function send() {
+      if (!downloadStartPending) return;
+      downloadStartPending = false;
+      if (timer !== null) window.clearTimeout(timer);
+      // A choice withdrawn while waiting sends nothing; a later grant tries again.
+      if (!posthog || !allowed()) return;
+      downloadStarted = true;
+      var properties = Object.assign(safePageProperties(), {
+        platform: platform,
+        version: downloadVersion(platform, ""),
+      });
+      posthog.capture("website_download_started", properties);
+      signalConversion("website_download_started", properties);
+    }
+    timer = window.setTimeout(send, versionWaitMs);
+    requestVersion(platform, send);
+  }
+
+  // Starts the version requests that this page can use: the /welcome platform and the
+  // download links without their own version. A click never waits for them.
+  function prefetchVersions() {
+    if (!allowed() || configuredVersion()) return;
+    if (welcomePlatform) requestVersion(welcomePlatform);
+    if (!document.querySelectorAll) return;
+    Array.prototype.forEach.call(document.querySelectorAll("a[href]"), function (element) {
+      var link = classifiedLink(element);
+      if (link && link.isDownload && link.platform && !validVersion(element.getAttribute("data-suplex-version"))) requestVersion(link.platform);
     });
-    posthog.capture("website_download_started", properties);
-    signalConversion("website_download_started", properties);
   }
 
   function capturePage() {
@@ -285,7 +359,7 @@
     });
     if (link.isDownload) {
       properties.platform = link.platform;
-      properties.version = downloadVersion(element.getAttribute("data-suplex-version"));
+      properties.version = downloadVersion(link.platform, element.getAttribute("data-suplex-version"));
     }
     posthog.capture(eventName, properties);
     signalConversion(eventName, properties);
@@ -364,8 +438,8 @@
     decorate(event.type === "submit" ? target.closest("form") : target.closest("a[href],area[href]"));
   }
 
-  // Framer calls replaceState for the URL it already shows, so a history call is not always a
-  // new page. capturePageview records a path and query once in a row.
+  // Framer calls replaceState for the path it already shows, also with another query, so a
+  // history call is not always a new page. capturePageview records a path once in a row.
   function installSpaPageviews() {
     ["pushState", "replaceState"].forEach(function (method) {
       var original = window.history[method];
@@ -425,6 +499,7 @@
           capturePage();
           // The client knows `visitor` only now.
           decorateAll();
+          prefetchVersions();
         } else {
           client.opt_out_capturing();
         }
@@ -444,6 +519,7 @@
       if (!started) loadSdk();
       else if (posthog) { posthog.opt_in_capturing(); capturePage(); }
       decorateAll();
+      prefetchVersions();
       return;
     }
     storageRemove(config.attributionStorageKey);
@@ -499,5 +575,5 @@
   if (allowed()) followConsent("granted");
 
   // Framer renders more links after this script runs. A complete page was decorated above.
-  if (document.readyState !== "complete") listen(window, "load", decorateAll, false);
+  if (document.readyState !== "complete") listen(window, "load", function () { decorateAll(); prefetchVersions(); }, false);
 }(window, document));

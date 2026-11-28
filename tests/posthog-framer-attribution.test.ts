@@ -17,6 +17,8 @@ function fixture(url = "https://suplex.sh/download?utm_source=github&utm_campaig
   window.document.write("<!doctype html><title>Download</title><script></script><a id='download' href='https://suplex.sh/download?platform=macos-arm64&token=private'>Download</a>");
   Object.defineProperty(window.document, "referrer", { configurable: true, value: "https://news.example/story?private=yes" });
   if (privacySignal) Object.defineProperty(window.navigator, "globalPrivacyControl", { configurable: true, value: true });
+  // The version request never answers here, so the version stays unknown.
+  (window as unknown as { fetch: unknown }).fetch = vi.fn(() => new Promise(() => undefined));
   window.eval(consentSource);
   window.eval(source);
   return window;
@@ -245,6 +247,7 @@ function landing({ url = LANDING, stored, gpc, dnt, touch, consentLast, framerPa
   if (gpc) Object.defineProperty(window.navigator, "globalPrivacyControl", { configurable: true, value: true });
   if (dnt) Object.defineProperty(window.navigator, "doNotTrack", { configurable: true, value: "1" });
   if (framerPatch) window.document.addEventListener = () => undefined;
+  (window as unknown as { fetch: unknown }).fetch = vi.fn(() => new Promise(() => undefined));
   if (!consentLast) window.eval(consentSource);
   window.eval(source);
   if (consentLast) window.eval(consentSource);
@@ -493,7 +496,14 @@ test("the landing _gl is read before the click and stays bounded", () => {
 type Capture = ReturnType<typeof vi.fn>;
 
 // A Framer page with the download links, the SDK loaded, and a recorded capture.
-function site({ url = "https://getsuplex.ai/", stored = "granted", gpc = false, config, links = "" }: { url?: string; stored?: string | null; gpc?: boolean; config?: Record<string, unknown>; links?: string } = {}) {
+type Fetch = (url: string, init?: Record<string, unknown>) => Promise<unknown>;
+
+// A version response from https://suplex.sh/download/version.
+function answer(body: unknown, ok = true): Fetch {
+  return () => Promise.resolve({ ok, json: () => Promise.resolve(body) });
+}
+
+function site({ url = "https://getsuplex.ai/", stored = "granted", gpc = false, config, links = "", fetch = () => Promise.reject(new Error("offline")) }: { url?: string; stored?: string | null; gpc?: boolean; config?: Record<string, unknown>; links?: string; fetch?: Fetch | null } = {}) {
   const window = new HappyWindow({ url });
   window.document.write(`<!doctype html><title>Suplex</title><script></script>${links}`);
   // Framer replaces document.addEventListener and drops what it receives.
@@ -501,6 +511,8 @@ function site({ url = "https://getsuplex.ai/", stored = "granted", gpc = false, 
   if (stored) window.localStorage.setItem("suplex.analytics.consent.v1", stored);
   if (gpc) Object.defineProperty(window.navigator, "globalPrivacyControl", { configurable: true, value: true });
   if (config) (window as unknown as { SUPLEX_POSTHOG_CONFIG: unknown }).SUPLEX_POSTHOG_CONFIG = config;
+  const request = vi.fn(fetch ?? (() => Promise.reject(new Error("no fetch"))));
+  (window as unknown as { fetch: unknown }).fetch = fetch ? request : undefined;
   window.eval(consentSource);
   window.eval(source);
   const capture: Capture = vi.fn();
@@ -508,7 +520,7 @@ function site({ url = "https://getsuplex.ai/", stored = "granted", gpc = false, 
     const options = (window as unknown as AnalyticsWindow).posthog._i[0]![1];
     (options.loaded as (client: unknown) => void)({ capture, get_distinct_id: () => "0190a1b2-c3d4-7e5f", opt_in_capturing: vi.fn(), opt_out_capturing: vi.fn() });
   };
-  return { window, win: window as unknown as AnalyticsWindow, capture, load };
+  return { window, win: window as unknown as AnalyticsWindow, capture, load, request };
 }
 
 function events(capture: Capture, name: string) {
@@ -669,8 +681,13 @@ test("one page view records one $pageview, and a navigation records a new one", 
   win.SuplexAnalytics.grantConsent();
   await settle(window);
   expect(events(capture, "$pageview").map(properties => properties.page_path)).toEqual(["/welcome"]);
+  // The same path with another query, or without one, is the same page view.
+  window.history.replaceState({}, "", "/welcome");
+  window.history.replaceState({}, "", "/welcome?platform=macos-arm64&utm_source=other");
+  await settle(window);
+  expect(events(capture, "$pageview").map(properties => properties.page_path)).toEqual(["/welcome"]);
   window.history.pushState({}, "", "/pricing");
-  window.history.replaceState({}, "", "/pricing");
+  window.history.replaceState({}, "", "/pricing?ref=menu");
   await settle(window);
   window.history.pushState({}, "", "/welcome?platform=windows-x64&gclid=Cj0K-test_1&secret=private");
   await settle(window);
@@ -699,4 +716,103 @@ test("dataLayer is on by default, an explicit false turns it off, and the config
   click(invalid.window, "#windows");
   expect(events(invalid.capture, "website_download_clicked")[0]).toMatchObject({ version: "unknown" });
   invalid.window.close();
+});
+
+const VERSION_URL = "https://suplex.sh/download/version";
+
+test("the fetched release version reaches website_download_started and later download clicks", async () => {
+  const { window, win, capture, load, request } = site({ url: WELCOME, links: WELCOME_LINKS, fetch: answer({ version: "1.13.7" }) });
+  load();
+  await settle(window);
+  expect(events(capture, "website_download_started")).toEqual([expect.objectContaining({ platform: "windows-x64", version: "1.13.7" })]);
+  click(window, "#windows");
+  click(window, "#download-deb");
+  expect(events(capture, "website_download_clicked").map(properties => [properties.platform, properties.version])).toEqual([
+    ["windows-x64", "1.13.7"],
+    ["linux-desktop-x64", "1.13.7"],
+  ]);
+  // One request per platform, with only the platform, no credentials, and no referrer.
+  const urls = request.mock.calls.map(([url]) => url);
+  expect(urls.sort()).toEqual([`${VERSION_URL}?platform=linux-desktop-x64`, `${VERSION_URL}?platform=windows-x64`]);
+  for (const [, init] of request.mock.calls) expect(init).toEqual({ credentials: "omit", referrerPolicy: "no-referrer" });
+  window.history.replaceState({}, "", "/welcome");
+  window.dispatchEvent(new window.Event("load"));
+  win.SuplexAnalytics.grantConsent();
+  await settle(window);
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(events(capture, "website_download_started")).toHaveLength(1);
+  expect(win.dataLayer!.map(item => (item as { version: string }).version)).toEqual(["1.13.7", "1.13.7", "1.13.7"]);
+  window.close();
+});
+
+test("a configured version, or a link version, is used without a request", async () => {
+  const { window, capture, load, request } = site({ url: WELCOME, links: `${WELCOME_LINKS}<a id='pinned' data-suplex-version='1.12.0' href='/welcome?platform=macos-arm64'>Mac</a>`, config: { downloadVersion: "1.2.0" }, fetch: answer({ version: "9.9.9" }) });
+  load();
+  window.dispatchEvent(new window.Event("load"));
+  await settle(window);
+  click(window, "#windows");
+  click(window, "#pinned");
+  expect(request).not.toHaveBeenCalled();
+  expect(events(capture, "website_download_started")).toEqual([expect.objectContaining({ version: "1.2.0" })]);
+  expect(events(capture, "website_download_clicked").map(properties => properties.version)).toEqual(["1.2.0", "1.12.0"]);
+  window.close();
+});
+
+test("no version request is made without consent or with a privacy signal", async () => {
+  for (const options of [{ stored: null }, { stored: "denied" }, { gpc: true }, { gpc: true, stored: "granted" }]) {
+    const name = JSON.stringify(options);
+    const { window, request } = site({ url: WELCOME, links: WELCOME_LINKS, fetch: answer({ version: "1.13.7" }), ...options });
+    window.dispatchEvent(new window.Event("load"));
+    window.history.replaceState({}, "", "/welcome");
+    click(window, "#windows");
+    await settle(window);
+    expect(request, name).not.toHaveBeenCalled();
+    window.close();
+  }
+});
+
+test("a failed or invalid version request leaves the version unknown and sends website_download_started once", async () => {
+  const failures: Array<[string, Fetch | null]> = [
+    ["network error", () => Promise.reject(new Error("offline"))],
+    ["throws", () => { throw new Error("blocked"); }],
+    ["not found", answer({ version: "1.13.7" }, false)],
+    ["bad JSON", () => Promise.resolve({ ok: true, json: () => Promise.reject(new SyntaxError("bad")) })],
+    ["no body", answer(null)],
+    ["unsafe value", answer({ version: "<script>" })],
+    ["too long", answer({ version: "1".repeat(65) })],
+    ["not a string", answer({ version: 1137 })],
+    ["the word unknown", answer({ version: "unknown" })],
+    ["no fetch API", null],
+  ];
+  for (const [name, fetch] of failures) {
+    const { window, win, capture, load } = site({ url: WELCOME, links: WELCOME_LINKS, fetch });
+    load();
+    click(window, "#windows");
+    await settle(window);
+    window.history.replaceState({}, "", "/welcome");
+    await settle(window);
+    expect(events(capture, "website_download_clicked"), name).toEqual([expect.objectContaining({ version: "unknown" })]);
+    expect(events(capture, "website_download_started"), name).toEqual([expect.objectContaining({ platform: "windows-x64", version: "unknown" })]);
+    expect(win.dataLayer, name).toHaveLength(2);
+    expect(JSON.stringify(capture.mock.calls), name).not.toContain("script");
+    window.close();
+  }
+});
+
+test("a version request that never answers delays only website_download_started, and only briefly", async () => {
+  const { window, win, capture, load, request } = site({ url: WELCOME, links: WELCOME_LINKS, fetch: () => new Promise(() => undefined) });
+  load();
+  // A click does not wait for the request.
+  click(window, "#windows");
+  expect(events(capture, "website_download_clicked")).toEqual([expect.objectContaining({ version: "unknown" })]);
+  window.history.replaceState({}, "", "/welcome");
+  await settle(window);
+  expect(events(capture, "website_download_started")).toEqual([]);
+  await new Promise(resolve => window.setTimeout(resolve, 1600));
+  window.history.replaceState({}, "", "/welcome");
+  win.SuplexAnalytics.grantConsent();
+  await settle(window);
+  expect(events(capture, "website_download_started")).toEqual([expect.objectContaining({ platform: "windows-x64", version: "unknown" })]);
+  expect(request.mock.calls.filter(([url]) => url === `${VERSION_URL}?platform=windows-x64`)).toHaveLength(1);
+  window.close();
 });

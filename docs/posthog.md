@@ -187,12 +187,14 @@ window.SuplexAnalytics.clearConsent()
 ```
 
 After consent it records the initial page and History API navigation. One
-page view records one `$pageview`: the script records a path and query only
-when it differs from the last recorded one. The SDK `loaded` callback, a consent
-notification, and Framer's `replaceState` or `pushState` calls for the URL it
-already shows do not add a second `$pageview`. A navigation to another path or
-query, and a return to an earlier page, record a new one. A withdrawn choice
-resets this, so a later grant records the open page. It stores
+page view records one `$pageview`: the script records a path only when it
+differs from the last recorded path. The query is not compared, because the
+event carries only `page_path`. The SDK `loaded` callback, a consent
+notification, and Framer's `replaceState` or `pushState` calls for the path it
+already shows, also with a changed or removed query, do not add a second
+`$pageview`. A navigation to another path, and a return to an earlier path,
+record a new one. A withdrawn choice resets this, so a later grant records the
+open page. It stores
 bounded first- and last-touch values for the UTM fields `source`, `medium`,
 `campaign`, `content`, and `term`; the referring hostname; and allowlisted click
 IDs. It never stores a referrer path or query. This attribution remains in the
@@ -235,7 +237,10 @@ A page load of `/welcome?platform=<allowlisted value>` sends
 `website_download_started` once, with the platform, the version, the safe page
 fields (`page_path` is `/welcome`, without the query), and the bounded
 attribution fields. It is sent when PostHog loads with granted consent, or when
-the visitor accepts later on that page. Later `replaceState` and `pushState`
+the visitor accepts later on that page. It waits up to 1.5 seconds for the
+version request (see [Download version](#download-version)), then is sent once
+with the version it knows. A request that fails or never answers gives
+`unknown`; it never stops the event. Later `replaceState` and `pushState`
 calls, including a URL without the query, do not send it again. A History API
 navigation to `/welcome?platform=` sends it when no earlier one was sent in
 this page load. A `/welcome` URL with no platform or an unknown platform, any
@@ -243,23 +248,40 @@ other path, and a visitor who leaves `/welcome` before accepting send none.
 
 #### Download version
 
-The version is the link's `data-suplex-version`, else
-`window.SUPLEX_POSTHOG_CONFIG.downloadVersion`, else `unknown`. Each value must
-match `^[A-Za-z0-9._-]+$`; an invalid value falls through to the next one.
-`website_download_started` uses the configured version. Set it before the
-snippet when Framer has the current release version:
+The version is the first valid value of:
+
+1. the link's `data-suplex-version` (download clicks only);
+2. `window.SUPLEX_POSTHOG_CONFIG.downloadVersion`, set before the snippet;
+3. the version read from `https://suplex.sh/download/version` (the
+   `versionUrl` setting);
+4. `unknown`.
+
+A valid value matches `^[A-Za-z0-9._-]+$`, has at most 64 characters, and is
+not `unknown`. An invalid value falls through to the next one. A plain Framer
+paste needs no setting. To pin a version, set it before the snippet:
 
 ```html
 <script>window.SUPLEX_POSTHOG_CONFIG = { downloadVersion: "1.2.3" };</script>
 ```
 
-The download host has no version source that the website can read. The
-release manifests (`latest-*.yml`) send no `Access-Control-Allow-Origin`
-header, and the host rejects the CORS preflight. `suplex.sh/download` only
-sends a `302` to the file, records a server-side `download_started`, and sends
-no CORS header. A browser fetch cannot read either one, so without a
-configured version the value is `unknown`. A CORS-readable version endpoint
-needs a server change.
+The script requests `/download/version?platform=<platform>` only with granted
+consent and no privacy signal, and only when no valid `downloadVersion` is
+set. It makes at most one request for each platform in each page load: for the
+`/welcome` platform, and for each download link on the page without its own
+version. It starts them when the visitor accepts, when PostHog loads, and on
+the window `load` event. The request has no query other than `platform`, sends
+no credentials, and sends no referrer. A missing `fetch`, a network error, a
+non-200 status, bad JSON, or an invalid value leaves the version `unknown`.
+A click never waits for a request: it uses the version known at the time of the
+click.
+
+`GET https://suplex.sh/download/version?platform=&channel=` takes the same
+`platform` and optional `channel` as `/download` and reads the same live
+release manifest. It returns `{"version":"1.2.3"}` with
+`Access-Control-Allow-Origin: *` and `Cache-Control: public, max-age=300`. An
+unknown platform or channel is 404; a missing manifest, or a manifest without a
+valid `version:` line, is 502. It sets no cookie, keeps no visitor or
+attribution, and records no `download_started` or other event.
 
 #### Links to suplex.sh
 

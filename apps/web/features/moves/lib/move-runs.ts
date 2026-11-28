@@ -35,7 +35,7 @@ export const moveRunsKey = (userId: string | undefined, moveId: string | undefin
 
 /**
  * The run history of one move. The socket does not push it: it polls, and reads again at once when the move's last run
- * changes, so a run that an agent starts or ends shows without a reload. An earlier run that is still live polls too.
+ * changes its id, `live`, or `status`, so a run that an agent starts or ends shows without a reload. An earlier run that is still live polls too.
  */
 export function useMoveRuns(move: MoveResponse | undefined): UseQueryResult<MoveRunResponse[]> {
   const user = useOptionalCompanyContext()?.user;
@@ -43,7 +43,7 @@ export function useMoveRuns(move: MoveResponse | undefined): UseQueryResult<Move
   const moveId = move?.id;
   const lastRun = move?.lastRun;
   return useQuery({
-    queryKey: [...moveRunsKey(user?.id, moveId), lastRun?.id ?? null, lastRun?.live ?? null],
+    queryKey: [...moveRunsKey(user?.id, moveId), lastRun?.id ?? null, lastRun?.live ?? null, lastRun?.status ?? null],
     queryFn: moveId ? ({ signal }) => listMoveRuns(moveId, signal) : skipToken,
     placeholderData: (previous, previousQuery) => previousQuery?.queryKey[2] === moveId ? previous : undefined,
     ...timing,

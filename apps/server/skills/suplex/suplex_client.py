@@ -298,8 +298,11 @@ class SuplexClient:
         return self.call("POST", "/api/agent/moves", payload)
 
     def update_move(self, move_id: str, updated_at: str, **fields) -> dict:
-        """Replace a Move. fields is the complete Move body; updated_at must be the Move's current updatedAt."""
-        return self.call("PUT", f"/api/agent/moves/{urllib.parse.quote(move_id)}", {**fields, "updatedAt": updated_at})
+        """Change only the named fields of a Move, such as update_move(move_id, move["updatedAt"], confirm=False).
+
+        Omitted fields keep their values. The Move as get_move returns it is also accepted: id, companyId, inputs,
+        lastRun, and createdAt are ignored. updated_at must be the Move's current updatedAt."""
+        return self.call("PATCH", f"/api/agent/moves/{urllib.parse.quote(move_id)}", {**fields, "updatedAt": updated_at})
 
     def delete_move(self, move_id: str, updated_at: str) -> None:
         """Delete a Move and its run records. updated_at must be the Move's current updatedAt."""
@@ -315,9 +318,26 @@ class SuplexClient:
         return self.call("GET", f"/api/agent/moves/{urllib.parse.quote(move_id)}/runs")
 
     def get_move_run(self, run_id: str) -> dict:
+        """A run with live, status, exitCode, and endedAt.
+
+        status is running, succeeded, failed, stopped, started (a task run), or unknown. unknown means no
+        recorded result and no open terminal; never read it as success. live is whether the terminal is open
+        now; a login shell can keep it open after the command ends."""
         return self.call("GET", f"/api/agent/move-runs/{urllib.parse.quote(run_id)}")
 
+    def wait_move_run(self, run_id: str, timeout: float = 600, interval: float = 2) -> dict:
+        """Read the run until its status is not running, then return it. Raises SuplexError on timeout."""
+        deadline = time.monotonic() + timeout
+        while True:
+            run = self.get_move_run(run_id)
+            if run.get("status") != "running":
+                return run
+            if time.monotonic() >= deadline:
+                raise SuplexError("The Move run is still running", 408, "move_run_running")
+            time.sleep(interval)
+
     def get_move_run_transcript(self, run_id: str) -> dict:
+        """The terminal output: live while the terminal is open, else as saved when the command or terminal ended."""
         return self.call("GET", f"/api/agent/move-runs/{urllib.parse.quote(run_id)}/transcript")
 
     def stop_move_run(self, run_id: str) -> None:
@@ -500,10 +520,13 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--no-confirm", action="store_true", help="do not ask a person in the Suplex UI before a start")
     _json_option(sub, "fields", "other request fields as a JSON object")
     sub.add_argument("--key", help="idempotency key; derived from the request when omitted")
-    sub = moves.add_parser("update", help="replace a Move with a complete body")
+    sub = moves.add_parser("update", help="change only the named fields of a Move")
     sub.add_argument("move")
-    sub.add_argument("--updated-at", required=True)
-    _json_option(sub, "fields", "the complete Move body as a JSON object")
+    sub.add_argument("--updated-at", required=True, help="the Move's current updatedAt")
+    confirm = sub.add_mutually_exclusive_group()
+    confirm.add_argument("--confirm", dest="confirm", action="store_const", const=True, help="ask a person in the Suplex UI before a start")
+    confirm.add_argument("--no-confirm", dest="confirm", action="store_const", const=False, help="start without asking")
+    _json_option(sub, "fields", "fields to change as a JSON object; the Move as moves get returns it is also accepted")
     sub = moves.add_parser("delete", help="delete a Move and its run records")
     sub.add_argument("move")
     sub.add_argument("--updated-at", required=True)
@@ -516,6 +539,9 @@ def build_parser() -> argparse.ArgumentParser:
     runs = commands.add_parser("runs", help="Move runs").add_subparsers(dest="action", metavar="ACTION", required=True, parser_class=_Parser)
     for action, help_text in (("get", "read a run"), ("transcript", "read a run transcript"), ("stop", "stop a live run"), ("archive", "archive a run")):
         runs.add_parser(action, help=help_text).add_argument("run")
+    sub = runs.add_parser("wait", help="read a run until its status is not running")
+    sub.add_argument("run")
+    sub.add_argument("--timeout", type=float, default=600, help="seconds; default 600")
     return parser
 
 
@@ -589,7 +615,9 @@ def dispatch(client: SuplexClient, args: argparse.Namespace, stdin=None):
             prompt = _read_text(args, "prompt", stdin)
             return client.create_move(args.project, args.name, prompt, args.runner, confirm=not args.no_confirm, key=args.key, **fields)
         if action == "update":
-            fields = _object(_read_json(args, "fields", stdin), "fields")
+            fields = _object(_read_json(args, "fields", stdin, {}), "fields")
+            if args.confirm is not None:
+                fields["confirm"] = args.confirm
             return client.update_move(args.move, args.updated_at, **fields)
         if action == "delete":
             return client.delete_move(args.move, args.updated_at)
@@ -598,6 +626,8 @@ def dispatch(client: SuplexClient, args: argparse.Namespace, stdin=None):
             return client.start_move(args.move, inputs=inputs, excluded_pull_requests=args.exclude_pull_request, key=args.key)
 
     if command == "runs":
+        if action == "wait":
+            return client.wait_move_run(args.run, timeout=args.timeout)
         method = {"get": client.get_move_run, "transcript": client.get_move_run_transcript,
                   "stop": client.stop_move_run, "archive": client.archive_move_run}[action]
         return method(args.run)
@@ -676,6 +706,7 @@ def _self_check() -> None:
     client.list_profiles(role="worker", project_id="p 1")
     client.update_project_agents("p/1", "2026-01-01T00:00:00.000Z", key="k", rootProfileId="r")
     client.get_system_health()
+    client.update_move("m1", "u1", confirm=False)
     assert [(method, path) for method, path, _ in seen] == [
         ("GET", "/api/agent/tasks/t%201/turns?limit=5&cursor=c"),
         ("GET", "/api/agent/tasks/t2/turns"),
@@ -683,7 +714,21 @@ def _self_check() -> None:
         ("GET", "/api/agent/profiles?includeArchived=false&role=worker&projectId=p+1"),
         ("PATCH", "/api/agent/projects/p%2F1/agents"),
         ("GET", "/api/agent/health"),
+        ("PATCH", "/api/agent/moves/m1"),
     ], seen
+    assert seen[-1][2] == {"confirm": False, "updatedAt": "u1"}, "a Move toggle sends only confirm and the revision"
+
+    # wait_move_run reads the run until its status is not running.
+    statuses = iter(["running", "running", "failed"])
+    client.call = lambda method, path, *rest, **kw: {"id": "r1", "status": next(statuses), "exitCode": 2}
+    assert client.wait_move_run("r1", interval=0)["status"] == "failed"
+    client.call = lambda method, path, *rest, **kw: {"id": "r1", "status": "running"}
+    try:
+        client.wait_move_run("r1", timeout=0, interval=0)
+        raise AssertionError("a run that keeps running must time out")
+    except SuplexError as error:
+        assert error.code == "move_run_running"
+    client.call = record
 
     # answer_human_question: questionId and exactly one of optionId or answer, with a derived key.
     seen.clear()
@@ -744,7 +789,9 @@ def _self_check() -> None:
         (["moves", "runs", "m1"], "GET", "/api/agent/moves/m1/runs", None),
         (["moves", "create", "--project", "p1", "--name", "Fix", "--prompt", "Do it", "--runner", "prompt", "--key", "k"], "POST", "/api/agent/moves",
          {"projectId": "p1", "name": "Fix", "prompt": "Do it", "runner": "prompt", "confirm": True, "idempotencyKey": "k"}),
-        (["moves", "update", "m1", "--updated-at", "u1", "--fields", '{"name": "Fix"}'], "PUT", "/api/agent/moves/m1", {"name": "Fix", "updatedAt": "u1"}),
+        (["moves", "update", "m1", "--updated-at", "u1", "--fields", '{"name": "Fix"}'], "PATCH", "/api/agent/moves/m1", {"name": "Fix", "updatedAt": "u1"}),
+        (["moves", "update", "m1", "--updated-at", "u1", "--no-confirm"], "PATCH", "/api/agent/moves/m1", {"confirm": False, "updatedAt": "u1"}),
+        (["moves", "update", "m1", "--updated-at", "u1", "--confirm"], "PATCH", "/api/agent/moves/m1", {"confirm": True, "updatedAt": "u1"}),
         (["moves", "delete", "m1", "--updated-at", "u1"], "DELETE", "/api/agent/moves/m1?updatedAt=u1", None),
         (["moves", "start", "m1", "--inputs", '{"branch": "main"}', "--key", "k"], "POST", "/api/agent/moves/m1/runs",
          {"inputs": {"branch": "main"}, "excludedPullRequests": [], "idempotencyKey": "k"}),

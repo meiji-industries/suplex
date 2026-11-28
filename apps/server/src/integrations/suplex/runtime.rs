@@ -183,9 +183,9 @@ impl SuplexMcpRuntime {
                     200,
                     json!(state.with_database(|db| moves::agent_list(
                         db,
-                        &state.host_terminals,
                         principal,
-                        &project_id
+                        &project_id,
+                        &state.host_terminals
                     ))?),
                 ))
             }
@@ -195,30 +195,34 @@ impl SuplexMcpRuntime {
                     200,
                     json!(state.with_database(|db| moves::agent_get(
                         db,
-                        &state.host_terminals,
                         principal,
-                        &id
+                        &id,
+                        &state.host_terminals
                     ))?),
                 ))
             }
             "suplex_create_move" => {
                 let (body, key) = super::move_create_arguments(args)?;
                 let (created, value) = state.with_database(|db| {
-                    moves::agent_create(db, &state.host_terminals, principal, body, &key)
+                    moves::agent_create(db, principal, body, &key, &state.host_terminals)
                 })?;
                 Ok((if created { 201 } else { 200 }, json!(value)))
             }
             "suplex_update_move" => {
-                let (id, body, updated) = super::move_update_arguments(args)?;
+                let (id, request, updated) = super::move_update_arguments(args)?;
+                let stored = state.with_database(|db| {
+                    moves::agent_get(db, principal, &id, &state.host_terminals)
+                })?;
+                let body = super::move_update_body(&stored, &request)?;
                 Ok((
                     200,
                     json!(state.with_database(|db| moves::agent_update(
                         db,
-                        &state.host_terminals,
                         principal,
                         &id,
                         body,
-                        &updated
+                        &updated,
+                        &state.host_terminals
                     ))?),
                 ))
             }
@@ -229,11 +233,9 @@ impl SuplexMcpRuntime {
             }
             "suplex_start_move" => {
                 let (id, body) = super::move_run_arguments(args)?;
-                let (created, mut run) =
+                let (created, run) =
                     moves::start(state, moves::RunActor::Agent(principal), &id, body).await?;
-                run.live = state
-                    .host_terminals
-                    .contains(&moves::shell::terminal_id(&run.id));
+                let run = moves::observed(&state.host_terminals, run);
                 Ok((if created { 201 } else { 200 }, json!(run)))
             }
             "suplex_list_move_runs" => {
@@ -242,9 +244,9 @@ impl SuplexMcpRuntime {
                     200,
                     json!(state.with_database(|db| moves::agent_runs(
                         db,
-                        &state.host_terminals,
                         principal,
-                        &id
+                        &id,
+                        &state.host_terminals
                     ))?),
                 ))
             }
@@ -254,9 +256,9 @@ impl SuplexMcpRuntime {
                     200,
                     json!(state.with_database(|db| moves::agent_run(
                         db,
-                        &state.host_terminals,
                         principal,
-                        &id
+                        &id,
+                        &state.host_terminals
                     ))?),
                 ))
             }
@@ -264,19 +266,30 @@ impl SuplexMcpRuntime {
                 let id = super::run_id_arguments(args)?;
                 Ok((
                     200,
-                    json!(state.with_database(|db| moves::agent_transcript(db, principal, &id))?),
+                    json!(state.with_database(|db| moves::agent_transcript(
+                        db,
+                        principal,
+                        &id,
+                        &state.host_terminals
+                    ))?),
                 ))
             }
             "suplex_stop_move_run" => {
                 let id = super::run_id_arguments(args)?;
                 state.with_database(|db| moves::agent_stop(db, principal, &id))?;
-                state.host_terminals.close(&moves::shell::terminal_id(&id));
+                state
+                    .host_terminals
+                    .close_and_wait(&moves::shell::terminal_id(&id))
+                    .await;
                 Ok((204, Value::Null))
             }
             "suplex_archive_move_run" => {
                 let id = super::run_id_arguments(args)?;
                 state.with_database(|db| moves::agent_archive(db, principal, &id))?;
-                state.host_terminals.close(&moves::shell::terminal_id(&id));
+                state
+                    .host_terminals
+                    .close_and_wait(&moves::shell::terminal_id(&id))
+                    .await;
                 Ok((204, Value::Null))
             }
             "suplex_list_task_turns" => {
@@ -522,12 +535,19 @@ mod tests {
                 "{result}"
             );
         }
+        // A partial update changes only the fields it names.
         let updated = rpc("tools/call", json!({"name":"suplex_update_move","arguments":{
             "moveId":oauth_move_id,"updatedAt":oauth_move["result"]["structuredContent"]["body"]["updatedAt"],
-            "projectId":"project_api","name":"OAuth move updated","prompt":"Build it","runner":"task","workflow":"standard","deliveryTarget":"local_worktree","confirm":false
+            "name":"OAuth move updated"
         }})).await;
         assert_eq!(
             updated["result"]["structuredContent"]["status"], 200,
+            "{updated}"
+        );
+        let body = &updated["result"]["structuredContent"]["body"];
+        assert_eq!(
+            (body["name"].as_str(), body["deliveryTarget"].as_str()),
+            (Some("OAuth move updated"), Some("local_worktree")),
             "{updated}"
         );
         let deleted = rpc("tools/call", json!({"name":"suplex_delete_move","arguments":{"moveId":oauth_move_id,"updatedAt":updated["result"]["structuredContent"]["body"]["updatedAt"]}})).await;

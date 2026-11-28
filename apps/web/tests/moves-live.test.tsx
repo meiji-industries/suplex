@@ -26,7 +26,7 @@ vi.mock("../features/tasks/lib/task-sync-api.js", () => ({
 }));
 
 const at = "2026-09-08T00:00:00.000Z";
-const run = (id: string, live: boolean): MoveRunResponse => ({ id, moveId: "deploy", moveName: "Deploy", runner: "script", prompt: "make deploy", inputs: {}, excludedPullRequests: [], outcomes: [], startedBy: "Agent", startedById: null, startedAt: at, live });
+const run = (id: string, live: boolean): MoveRunResponse => ({ id, moveId: "deploy", moveName: "Deploy", runner: "script", prompt: "make deploy", inputs: {}, excludedPullRequests: [], outcomes: [], startedBy: "Agent", startedById: null, startedAt: at, live, status: live ? "running" : "stopped", exitCode: null, endedAt: live ? null : at });
 const deploy = (confirm: boolean, live: boolean, name = "Deploy"): MoveResponse => ({
   id: "deploy", companyId: "company-a", projectId: "project", name, prompt: "make deploy", runner: "script", profileId: null, confirm,
   workflow: "standard", deliveryTarget: "pull_request_draft", runProjectTests: true, visualEvidence: "off", inputs: [], lastRun: run("run-2", live), createdAt: at, updatedAt: at,

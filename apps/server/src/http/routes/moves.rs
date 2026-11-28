@@ -235,19 +235,14 @@ async fn end(
     Path(run_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    respond(
+    let response = respond(
         &state,
         &headers,
         Method::DELETE,
         StatusCode::NO_CONTENT,
-        |database, user_id| {
-            moves::require_run_edit(database, user_id, &run_id)?;
-            state
-                .host_terminals
-                .close(&moves::shell::terminal_id(&run_id));
-            Ok(())
-        },
-    )
+        |database, user_id| moves::require_run_edit(database, user_id, &run_id),
+    );
+    closing(&state, &run_id, response).await
 }
 
 /// Proposed moves for a project, read by its default Worker. Nothing is saved.
@@ -288,19 +283,26 @@ async fn archive(
     Path(run_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    respond(
+    let response = respond(
         &state,
         &headers,
         Method::POST,
         StatusCode::NO_CONTENT,
-        |database, user_id| {
-            moves::archive_run(database, user_id, &run_id)?;
-            state
-                .host_terminals
-                .close(&moves::shell::terminal_id(&run_id));
-            Ok(())
-        },
-    )
+        |database, user_id| moves::archive_run(database, user_id, &run_id),
+    );
+    closing(&state, &run_id, response).await
+}
+
+/// Closes the run's terminal after an authorized stop or archive, and answers
+/// once the run's result is recorded.
+async fn closing(state: &AppState, run_id: &str, response: Response) -> Response {
+    if response.status().is_success() {
+        state
+            .host_terminals
+            .close_and_wait(&moves::shell::terminal_id(run_id))
+            .await;
+    }
+    response
 }
 
 async fn terminal(

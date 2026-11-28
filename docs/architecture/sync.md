@@ -44,7 +44,9 @@ of every subscribed company and the stored values of every open task.
 | Open task execution and timeline | Watch | Every second observer pass (2 s) | `openTask.execution`, `openTask.timeline` | `+ "execution"`, `+ "timeline"` |
 
 Each pushed value is the body of its HTTP endpoint; the route tests compare
-them.
+them. A published value keeps its allocation while it does not change, so a
+socket compares pointers to decide what to send. The feed test asserts that a
+turn committed by another connection reaches the watch within 500 ms.
 
 **Moves.** The Moves page, the shell run list, and the run view read the pushed
 `movesKey` query through `useMoves`; the page keeps no copy of its own. An agent
@@ -58,9 +60,7 @@ Before this, the page read moves, projects, and run history one time on mount
 and again only after its own commands. A change by an agent then stayed on the
 page until a reload: Start used the old `confirm`, and an ended run stayed
 live. The agent API also reported every run as not live, because it did not
-observe the terminal registry. A published value keeps its allocation while it does not change, so a
-socket compares pointers to decide what to send. The feed test asserts that a
-turn committed by another connection reaches the watch within 500 ms.
+observe the terminal registry.
 
 **Task health.** [`tasks::health`](../../apps/server/src/tasks/health.rs)
 defines each value. `retries` adds the requeues of each current session's
@@ -97,7 +97,7 @@ remaining id sends nothing.
 | [Checks](../../apps/web/features/tasks/lib/task-checks.ts) | 15 s while a run is pending or the read failed, else 60 s. Read again when the pull request number, state, or head SHA of the task changes. | The route reads GitHub at request time. |
 | [Diff summary and patch](../../apps/web/features/tasks/lib/task-queries.ts) | 5 s, or 60 s while the socket is live. Read again when a pushed task or execution changes, at most one time in 5 s. | The route reads the worktree; the feed has no worktree signal. |
 | [A move run that is not the last run](../../apps/web/features/moves/move-run.tsx) | 3 s | The feed carries only each move's last run. |
-| [Run history of the open move](../../apps/web/features/moves/lib/move-runs.ts) (`useMoveRuns`) | 3 s, or 60 s while live. 3 s while a run other than the last run is live. Read again at once when the pushed last run of the move changes its id or `live`. | The feed carries only each move's last run. |
+| [Run history of the open move](../../apps/web/features/moves/lib/move-runs.ts) (`useMoveRuns`) | 3 s, or 60 s while live. 3 s while a run other than the last run is live. Read again at once when the pushed last run of the move changes its id, `live`, or `status`. | The feed carries only each move's last run. |
 | [Archived task list](../../apps/web/features/tasks/tasks.tsx) | 3 s, or 60 s while live. Read again when a task enters or leaves the active list. | The feed publishes active tasks only. |
 | [Today](../../apps/web/features/today/today.tsx), [Analytics](../../apps/web/features/analytics/analytics.tsx), and [Timeline](../../apps/web/features/timeline/timeline.tsx) pages | 30 s, 30 s, and 60 s, with or without the socket | The feed publishes no value for these pages. |
 | [Billing summary](../../apps/web/features/settings/billing-section.tsx) on Settings > Billing | 15 s while the page shows and the tab is visible. Read again at once on window focus or when the tab becomes visible. | The route reads the plan from suplex.sh at request time. Stripe changes the plan outside Suplex. |

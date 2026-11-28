@@ -18,9 +18,49 @@ the agent currently has a grant to the Move's project. The runtime exposes list,
 read, create, update, delete, start, run inspection, transcript, stop, and
 archive routes under `/api/agent/moves` and `/api/agent/move-runs` (with the
 same `/api/hermes` aliases). Create and start use idempotency keys; update and
-delete require the current `updatedAt`. Deleting a Move deletes its run records.
+delete require the current `updatedAt`. A stale `updatedAt` returns `412`
+`revision_stale`: read the Move again and retry. Deleting a Move deletes its
+run records.
+
+To change a Move, send `PATCH /api/agent/moves/{moveId}` with `updatedAt` and
+only the fields to change. Omitted fields keep their stored values. For
+example, this request turns off the start confirmation:
+
+```json
+{"confirm": false, "updatedAt": "2026-01-01T00:00:00.000Z"}
+```
+
+`PUT /api/agent/moves/{moveId}` replaces the Move. It accepts the Move as
+`GET` returns it, with your changes. `projectId` is optional and keeps the
+Move in its project. Another omitted optional field takes its create default.
+`PUT` and `PATCH` ignore the read-only fields `id`, `companyId`, `inputs`,
+`lastRun`, and `createdAt`, and reject other unknown fields with `400`. The
+writable fields are `projectId`, `name`, `prompt`, `runner`, `profileId`,
+`confirm`, `workflow`, `deliveryTarget`, `runProjectTests`, and
+`visualEvidence`; `/api/agent/openapi.json` publishes their types. A `task`
+Move always starts without confirmation, so Suplex stores `confirm: false` for
+it.
 Prompt Moves can require a person at their interactive terminal. The Agent API
 does not expose remote terminal interaction.
+
+A Move run reports `live`, `status`, `exitCode`, and `endedAt`. `live` is
+whether the run's host terminal is open now. A prompt or script run is
+`running` until its own command ends; then it is `succeeded` (exit code `0`),
+`failed` (another exit code, or a signal), or `stopped` (Suplex closed the
+terminal first). The command writes its exit status before the login shell
+that follows it opens, so the result and `endedAt` arrive while `live` is
+still `true`. `unknown` means no recorded result and no open terminal, such
+as an older run or a run that a host restart cut off; it is never a success.
+A `task` or `pull_request_tasks` run is `started`, or `failed` when a task
+could not start, and has no exit code; each task in `outcomes` reports its
+own status.
+
+To wait for a run, poll `GET /api/agent/move-runs/{runId}` until `status` is
+not `running`, then read `exitCode` and
+`GET /api/agent/move-runs/{runId}/transcript`. The transcript is the current
+screen and scrollback while the terminal is open, and the output Suplex saved
+when the command or the terminal ended, which a host restart keeps. It uses
+the same grants as the other Move routes.
 
 An administrator turns on **Manage and run Moves** in the agent's actions on
 the Agents page. `GET /api/agent/me` reports `movesGrant`. Without the grant,

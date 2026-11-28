@@ -590,6 +590,7 @@ pub(crate) mod tests {
         let cases = [
             (reqwest::Method::GET, "/api/agent/moves/move_other".to_owned(), None, "/api/agent/moves/move_missing".to_owned()),
             (reqwest::Method::PUT, "/api/agent/moves/move_other".to_owned(), Some(update), "/api/agent/moves/move_missing".to_owned()),
+            (reqwest::Method::PATCH, "/api/agent/moves/move_other".to_owned(), Some(json!({"confirm": true, "updatedAt": ours["updatedAt"]})), "/api/agent/moves/move_missing".to_owned()),
             (reqwest::Method::DELETE, format!("/api/agent/moves/move_other?updatedAt={}", ours["updatedAt"].as_str().unwrap()), None, format!("/api/agent/moves/move_missing?updatedAt={}", ours["updatedAt"].as_str().unwrap())),
             (reqwest::Method::POST, "/api/agent/moves/move_other/runs".to_owned(), start.clone(), "/api/agent/moves/move_missing/runs".to_owned()),
             (reqwest::Method::GET, "/api/agent/moves/move_other/runs".to_owned(), None, "/api/agent/moves/move_missing/runs".to_owned()),
@@ -602,6 +603,375 @@ pub(crate) mod tests {
             assert_eq!(agent.call(method.clone(), &other, body.clone()).await, agent.call(method, &missing, body).await, "{other}");
         }
         assert_eq!(agent.call(reqwest::Method::GET, &format!("/api/agent/move-runs/{run_id}"), None).await.0, 200);
+    }
+
+    /// The writable fields of a Move response, to show what an update kept.
+    fn move_settings(value: &Value) -> Value {
+        let keys = [
+            "projectId",
+            "name",
+            "prompt",
+            "runner",
+            "profileId",
+            "workflow",
+            "deliveryTarget",
+            "runProjectTests",
+            "visualEvidence",
+        ];
+        Value::Object(
+            keys.iter()
+                .map(|key| ((*key).to_owned(), value[*key].clone()))
+                .collect(),
+        )
+    }
+
+    /// The confirm value that the browser's move list and the sync feed read.
+    fn company_confirm(agent: &Agent, move_id: &str) -> bool {
+        agent.server.state.with_database(|database| {
+            crate::moves::list_company(database, "company_api")
+                .unwrap()
+                .into_iter()
+                .find(|item| item.id == move_id)
+                .unwrap()
+                .confirm
+        })
+    }
+
+    #[tokio::test]
+    async fn an_agent_turns_off_move_confirmation_with_the_get_shape_or_a_partial_update() {
+        let agent = agent().await;
+        grant_moves(&agent);
+        let mut created = Vec::new();
+        for (name, runner, key) in [
+            (
+                "Review open pull requests",
+                "pull_request_tasks",
+                "toggle-1",
+            ),
+            ("Summarize the changes", "prompt", "toggle-2"),
+        ] {
+            let (status, value) = agent.call(reqwest::Method::POST, "/api/agent/moves", Some(json!({
+                "projectId": "project_api", "name": name, "prompt": "Check the work", "runner": runner, "confirm": true, "idempotencyKey": key
+            }))).await;
+            assert_eq!(status, 201, "{value}");
+            created.push(value);
+        }
+
+        // PUT the whole GET response back with only confirm changed.
+        let move_id = created[0]["id"].as_str().unwrap().to_owned();
+        let path = format!("/api/agent/moves/{move_id}");
+        let (_, read) = agent.call(reqwest::Method::GET, &path, None).await;
+        assert_eq!(
+            (read["confirm"].as_bool(), read["profileId"].is_null()),
+            (Some(true), true),
+            "{read}"
+        );
+        for key in [
+            "id",
+            "companyId",
+            "inputs",
+            "lastRun",
+            "createdAt",
+            "updatedAt",
+        ] {
+            assert!(read.get(key).is_some(), "{key}: {read}");
+        }
+        let mut body = read.clone();
+        body["confirm"] = json!(false);
+        let (status, replaced) = agent.call(reqwest::Method::PUT, &path, Some(body)).await;
+        assert_eq!(status, 200, "{replaced}");
+        let (_, after) = agent.call(reqwest::Method::GET, &path, None).await;
+        assert_eq!(after["confirm"], false);
+        assert_eq!(move_settings(&after), move_settings(&read));
+        assert!(!company_confirm(&agent, &move_id));
+
+        // PUT without projectId keeps the Move in its project.
+        let mut body = after.clone();
+        body.as_object_mut().unwrap().remove("projectId");
+        body["confirm"] = json!(true);
+        let (status, kept) = agent.call(reqwest::Method::PUT, &path, Some(body)).await;
+        assert_eq!(
+            (
+                status,
+                kept["projectId"].as_str(),
+                kept["confirm"].as_bool()
+            ),
+            (200, Some("project_api"), Some(true)),
+            "{kept}"
+        );
+        assert_eq!(move_settings(&kept), move_settings(&read));
+
+        // PATCH sends only confirm and the revision.
+        let prompt_id = created[1]["id"].as_str().unwrap().to_owned();
+        let prompt_path = format!("/api/agent/moves/{prompt_id}");
+        let before = created[1].clone();
+        let (status, patched) = agent
+            .call(
+                reqwest::Method::PATCH,
+                &prompt_path,
+                Some(json!({"confirm": false, "updatedAt": before["updatedAt"]})),
+            )
+            .await;
+        assert_eq!(
+            (status, patched["confirm"].as_bool()),
+            (200, Some(false)),
+            "{patched}"
+        );
+        let (_, after) = agent.call(reqwest::Method::GET, &prompt_path, None).await;
+        assert_eq!(after["confirm"], false);
+        assert_eq!(move_settings(&after), move_settings(&before));
+        assert!(!company_confirm(&agent, &prompt_id));
+        // PATCH also accepts the GET shape.
+        let mut body = after.clone();
+        body["confirm"] = json!(true);
+        let (status, patched) = agent
+            .call(reqwest::Method::PATCH, &prompt_path, Some(body))
+            .await;
+        assert_eq!(
+            (status, patched["confirm"].as_bool()),
+            (200, Some(true)),
+            "{patched}"
+        );
+        assert_eq!(move_settings(&patched), move_settings(&before));
+
+        // The revision is still required and checked, and unknown fields are rejected.
+        let current = patched["updatedAt"].clone();
+        for method in [reqwest::Method::PUT, reqwest::Method::PATCH] {
+            let mut full = patched.clone();
+            full["updatedAt"] = json!("2000-01-01T00:00:00.000Z");
+            let stale = if method == reqwest::Method::PUT {
+                full.clone()
+            } else {
+                json!({"confirm": false, "updatedAt": "2000-01-01T00:00:00.000Z"})
+            };
+            let (status, failure) = agent.call(method.clone(), &prompt_path, Some(stale)).await;
+            assert_eq!(
+                (status, failure["code"].as_str()),
+                (412, Some("revision_stale")),
+                "{method} {failure}"
+            );
+            full.as_object_mut().unwrap().remove("updatedAt");
+            let missing = if method == reqwest::Method::PUT {
+                full.clone()
+            } else {
+                json!({"confirm": false})
+            };
+            let (status, failure) = agent
+                .call(method.clone(), &prompt_path, Some(missing))
+                .await;
+            assert_eq!(
+                (status, failure["code"].as_str()),
+                (400, Some("request_invalid")),
+                "{method} {failure}"
+            );
+            let (status, failure) = agent
+                .call(
+                    method.clone(),
+                    &prompt_path,
+                    Some(json!({"confirm": false, "updatedAt": current, "schedule": "daily"})),
+                )
+                .await;
+            assert_eq!(
+                (status, failure["code"].as_str()),
+                (400, Some("request_invalid")),
+                "{method} {failure}"
+            );
+        }
+        let (_, unchanged) = agent.call(reqwest::Method::GET, &prompt_path, None).await;
+        assert_eq!(
+            (unchanged["confirm"].as_bool(), &unchanged["updatedAt"]),
+            (Some(true), &current)
+        );
+
+        // Without the project grant the Move is concealed; without the Move grant the agent learns the setting.
+        agent.server.state.with_database(|database| {
+            database.connection().execute("DELETE FROM suplex_external_agent_project_grants WHERE agent_id = ?1 AND project_id = 'project_api'", [&agent.agent_id]).unwrap();
+        });
+        let toggle = json!({"confirm": false, "updatedAt": current});
+        assert_eq!(
+            agent
+                .call(reqwest::Method::PATCH, &prompt_path, Some(toggle.clone()))
+                .await,
+            agent
+                .call(
+                    reqwest::Method::PATCH,
+                    "/api/agent/moves/move_missing",
+                    Some(toggle.clone())
+                )
+                .await
+        );
+        assert_eq!(
+            agent
+                .call(reqwest::Method::PATCH, &prompt_path, Some(toggle.clone()))
+                .await
+                .0,
+            404
+        );
+        agent.server.state.with_database(|database| {
+            database.connection().execute("INSERT INTO suplex_external_agent_project_grants (agent_id, company_id, project_id, created_at) VALUES (?1, 'company_api', 'project_api', ?2)", params![agent.agent_id, Utc::now().to_rfc3339()]).unwrap();
+            database.connection().execute("UPDATE suplex_external_agents SET moves_granted_at = NULL WHERE id = ?1", [&agent.agent_id]).unwrap();
+        });
+        for method in [reqwest::Method::PUT, reqwest::Method::PATCH] {
+            let (status, denied) = agent.call(method, &prompt_path, Some(toggle.clone())).await;
+            assert_eq!(
+                (status, denied["code"].as_str()),
+                (403, Some("moves_grant_required")),
+                "{denied}"
+            );
+        }
+        assert!(company_confirm(&agent, &prompt_id));
+    }
+
+    /// A script run of `move_id` in a real host terminal, opened the way a
+    /// start opens it, in `cwd`. A start also prepares a Git worktree, which
+    /// these tests leave out.
+    fn open_script_run(agent: &Agent, move_id: &str, run_id: &str, script: &str, cwd: &std::path::Path) {
+        let state = &agent.server.state;
+        state.with_database(|database| {
+            database.connection().execute(
+                "INSERT INTO suplex_move_runs (id, move_id, company_id, project_id, move_name, runner, prompt, inputs_json, excluded_pull_requests_json, outcomes_json, started_at, idempotency_key) VALUES (?1, ?2, 'company_api', 'project_api', 'Script', 'script', ?3, '{}', '[]', '[]', ?4, ?1)",
+                params![run_id, move_id, script, Utc::now().to_rfc3339()],
+            ).unwrap();
+        });
+        std::fs::create_dir_all(cwd).unwrap();
+        let exit_file = state.with_database(|database| {
+            crate::moves::result_file(database.connection().path().map(std::path::Path::new), run_id)
+        }).unwrap();
+        let command = crate::moves::shell::script(script, &exit_file);
+        crate::moves::open_terminal_run(state, run_id, &command, cwd.to_path_buf(), exit_file, None).unwrap();
+    }
+
+    /// Reads `path` until `done` accepts the body.
+    async fn read_until(agent: &Agent, path: &str, done: impl Fn(&Value) -> bool) -> Value {
+        for _ in 0..150 {
+            let (status, body) = agent.call(reqwest::Method::GET, path, None).await;
+            if status == 200 && done(&body) {
+                return body;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("{path} did not reach the expected state: {:?}", agent.call(reqwest::Method::GET, path, None).await);
+    }
+
+    fn script_move(name: &str, key: &str) -> Value {
+        json!({"projectId": "project_api", "name": name, "prompt": "printf done", "runner": "script", "confirm": false, "idempotencyKey": key})
+    }
+
+    #[tokio::test]
+    async fn an_agent_reads_a_script_run_live_with_its_result_and_transcript() {
+        let agent = agent().await;
+        grant_moves(&agent);
+        let (status, created) = agent.call(reqwest::Method::POST, "/api/agent/moves", Some(script_move("Print a greeting", "run-result-1"))).await;
+        assert_eq!(status, 201, "{created}");
+        let move_id = created["id"].as_str().unwrap().to_owned();
+        let cwd = std::env::temp_dir().join(format!("move-run-{}", uuid::Uuid::new_v4()));
+        let run_id = format!("moverun_{}", uuid::Uuid::new_v4().simple());
+        // The script waits for a line, changes directory, prints, and ends with 0.
+        open_script_run(&agent, &move_id, &run_id, "printf 'waiting\\n'; read line; mkdir -p inner && cd inner; printf 'hello from the script\\n'", &cwd);
+        let run_path = format!("/api/agent/move-runs/{run_id}");
+        let transcript_path = format!("{run_path}/transcript");
+
+        // While the script runs, every agent read observes the open terminal.
+        let running = read_until(&agent, &transcript_path, |body| body["output"].as_str().unwrap_or_default().contains("waiting")).await;
+        assert!(running["cols"].as_u64().is_some(), "{running}");
+        let (_, run) = agent.call(reqwest::Method::GET, &run_path, None).await;
+        assert_eq!((&run["live"], &run["status"], &run["exitCode"], &run["endedAt"]), (&json!(true), &json!("running"), &Value::Null, &Value::Null), "{run}");
+        let runs_path = format!("/api/agent/moves/{move_id}/runs");
+        let (_, runs) = agent.call(reqwest::Method::GET, &runs_path, None).await;
+        assert_eq!((&runs["runs"][0]["id"], &runs["runs"][0]["live"], &runs["runs"][0]["status"]), (&json!(run_id), &json!(true), &json!("running")), "{runs}");
+        let (_, item) = agent.call(reqwest::Method::GET, &format!("/api/agent/moves/{move_id}"), None).await;
+        assert_eq!((&item["lastRun"]["live"], &item["lastRun"]["status"]), (&json!(true), &json!("running")), "{item}");
+        let (_, listed) = agent.call(reqwest::Method::GET, "/api/agent/moves?projectId=project_api", None).await;
+        let listed = listed["moves"].as_array().unwrap().iter().find(|item| item["id"] == json!(move_id)).unwrap().clone();
+        assert_eq!(listed["lastRun"]["live"], true, "{listed}");
+
+        // The script ends; the login shell after it stays open in the directory it left.
+        let terminal = crate::moves::shell::terminal_id(&run_id);
+        agent.server.state.host_terminals.attach(&terminal).unwrap().input(b"go\n".to_vec());
+        let ended = read_until(&agent, &run_path, |body| body["status"] != json!("running")).await;
+        assert_eq!((&ended["status"], &ended["exitCode"], &ended["live"]), (&json!("succeeded"), &json!(0), &json!(true)), "{ended}");
+        assert!(ended["endedAt"].is_string(), "{ended}");
+        let saved: String = agent.server.state.with_database(|database| database.connection().query_row("SELECT transcript_json FROM suplex_move_runs WHERE id = ?1", [&run_id], |row| row.get(0)).unwrap());
+        assert!(saved.contains("hello from the script"), "{saved}");
+        let marker = format!("pwd-{}", uuid::Uuid::new_v4().simple());
+        agent.server.state.host_terminals.attach(&terminal).unwrap().input(format!("printf '%s:' {marker}; pwd\n").into_bytes());
+        let inner = cwd.join("inner").canonicalize().unwrap();
+        let shell = read_until(&agent, &transcript_path, |body| {
+            let output = body["output"].as_str().unwrap_or_default().replace(['\r', '\n'], "");
+            output.contains(&format!("{marker}:{}", inner.display()))
+        }).await;
+        assert!(shell["output"].as_str().unwrap().contains("hello from the script"));
+
+        // Without the project grant the run is concealed; without the Move grant the agent learns the setting.
+        agent.server.state.with_database(|database| {
+            database.connection().execute("DELETE FROM suplex_external_agent_project_grants WHERE agent_id = ?1 AND project_id = 'project_api'", [&agent.agent_id]).unwrap();
+        });
+        assert_eq!(agent.call(reqwest::Method::GET, &transcript_path, None).await, agent.call(reqwest::Method::GET, "/api/agent/move-runs/run_missing/transcript", None).await);
+        assert_eq!(agent.call(reqwest::Method::GET, &transcript_path, None).await.0, 404);
+        agent.server.state.with_database(|database| {
+            database.connection().execute("INSERT INTO suplex_external_agent_project_grants (agent_id, company_id, project_id, created_at) VALUES (?1, 'company_api', 'project_api', ?2)", params![agent.agent_id, Utc::now().to_rfc3339()]).unwrap();
+            database.connection().execute("UPDATE suplex_external_agents SET moves_granted_at = NULL WHERE id = ?1", [&agent.agent_id]).unwrap();
+        });
+        let (status, denied) = agent.call(reqwest::Method::GET, &transcript_path, None).await;
+        assert_eq!((status, denied["code"].as_str()), (403, Some("moves_grant_required")), "{denied}");
+        grant_moves(&agent);
+
+        // After the terminal closes, the result stays and the saved transcript answers.
+        agent.server.state.host_terminals.close(&terminal);
+        let closed = read_until(&agent, &run_path, |body| body["live"] == json!(false)).await;
+        assert_eq!((&closed["status"], &closed["exitCode"], &closed["endedAt"]), (&json!("succeeded"), &json!(0), &ended["endedAt"]), "{closed}");
+        let (_, runs) = agent.call(reqwest::Method::GET, &runs_path, None).await;
+        assert_eq!(runs["runs"][0]["live"], false);
+        let (_, item) = agent.call(reqwest::Method::GET, &format!("/api/agent/moves/{move_id}"), None).await;
+        assert_eq!(item["lastRun"]["live"], false);
+        let (status, after) = agent.call(reqwest::Method::GET, &transcript_path, None).await;
+        assert_eq!(status, 200, "{after}");
+        assert!(after["output"].as_str().unwrap().contains("hello from the script"), "{after}");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[tokio::test]
+    async fn script_run_results_come_from_the_process_and_a_missing_result_is_unknown() {
+        let agent = agent().await;
+        grant_moves(&agent);
+        let (_, created) = agent.call(reqwest::Method::POST, "/api/agent/moves", Some(script_move("Check the build", "run-result-2"))).await;
+        let move_id = created["id"].as_str().unwrap().to_owned();
+        let cwd = std::env::temp_dir().join(format!("move-run-{}", uuid::Uuid::new_v4()));
+        let run = |name: &str| format!("moverun_{name}_{}", uuid::Uuid::new_v4().simple());
+        let (last, explicit, stopped) = (run("last"), run("exit"), run("stop"));
+        // A failing last command: the login shell still opens after it.
+        open_script_run(&agent, &move_id, &last, "printf 'checking\\n'; false", &cwd);
+        // An explicit exit ends the terminal with its code.
+        open_script_run(&agent, &move_id, &explicit, "printf 'checking\\n'; exit 7", &cwd);
+        open_script_run(&agent, &move_id, &stopped, "sleep 60", &cwd);
+
+        let failed = read_until(&agent, &format!("/api/agent/move-runs/{last}"), |body| body["status"] != json!("running")).await;
+        assert_eq!((&failed["status"], &failed["exitCode"], &failed["live"]), (&json!("failed"), &json!(1), &json!(true)), "{failed}");
+        assert!(failed["endedAt"].is_string());
+        let exited = read_until(&agent, &format!("/api/agent/move-runs/{explicit}"), |body| body["live"] == json!(false)).await;
+        assert_eq!((&exited["status"], &exited["exitCode"]), (&json!("failed"), &json!(7)), "{exited}");
+        assert!(exited["endedAt"].is_string());
+        let (status, transcript) = agent.call(reqwest::Method::GET, &format!("/api/agent/move-runs/{explicit}/transcript"), None).await;
+        assert!(status == 200 && transcript["output"].as_str().unwrap().contains("checking"), "{transcript}");
+
+        let still = read_until(&agent, &format!("/api/agent/move-runs/{stopped}"), |body| body["live"] == json!(true)).await;
+        assert_eq!((&still["status"], &still["exitCode"], &still["endedAt"]), (&json!("running"), &Value::Null, &Value::Null), "{still}");
+        let (status, _) = agent.call(reqwest::Method::DELETE, &format!("/api/agent/move-runs/{stopped}/terminal"), None).await;
+        assert_eq!(status, 204);
+        let ended = read_until(&agent, &format!("/api/agent/move-runs/{stopped}"), |body| body["live"] == json!(false)).await;
+        assert_eq!((&ended["status"], &ended["exitCode"]), (&json!("stopped"), &Value::Null), "{ended}");
+        assert!(ended["endedAt"].is_string());
+        agent.server.state.host_terminals.close(&crate::moves::shell::terminal_id(&last));
+
+        // No recorded result and no open terminal, as after a host restart: unknown, never success.
+        let now = Utc::now().to_rfc3339();
+        agent.server.state.with_database(|database| {
+            database.connection().execute("INSERT INTO suplex_move_runs (id, move_id, company_id, project_id, move_name, runner, prompt, inputs_json, excluded_pull_requests_json, outcomes_json, started_at, idempotency_key) VALUES ('moverun_cut_off', ?1, 'company_api', 'project_api', 'Check the build', 'script', 'make', '{}', '[]', '[]', ?2, 'cut-off')", params![move_id, now]).unwrap();
+        });
+        let (_, unknown) = agent.call(reqwest::Method::GET, "/api/agent/move-runs/moverun_cut_off", None).await;
+        assert_eq!((&unknown["status"], &unknown["live"], &unknown["exitCode"], &unknown["endedAt"]), (&json!("unknown"), &json!(false), &Value::Null, &Value::Null), "{unknown}");
+        assert_eq!(agent.call(reqwest::Method::GET, "/api/agent/move-runs/moverun_cut_off/transcript", None).await.0, 404);
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     #[tokio::test]
@@ -653,6 +1023,8 @@ pub(crate) mod tests {
         assert_eq!(stored, ("queued".into(), "standard".into(), "remote_branch".into(), Some(agent.agent_id.clone()), Some(agent.agent_id.clone()), None));
         let (_, runs) = agent.call(reqwest::Method::GET, &format!("/api/agent/moves/{move_id}/runs"), None).await;
         assert_eq!(runs["runs"][0]["startedBy"], "AgentApi Bot");
+        // A task run reports through its outcomes: it started its task, with no exit code.
+        assert_eq!((&runs["runs"][0]["status"], &runs["runs"][0]["exitCode"], &runs["runs"][0]["endedAt"]), (&json!("started"), &Value::Null, &Value::Null));
         let direct_target = agent.call(reqwest::Method::POST, "/api/agent/tasks", Some(json!({"projectId":"project_api","title":"Explicit target","deliveryTarget":"remote_branch","queue":true,"idempotencyKey":"direct-explicit-target"}))).await;
         assert_eq!(direct_target.0, 201, "{}", direct_target.1);
         assert_eq!(direct_target.1["deliveryTarget"], "remote_branch");

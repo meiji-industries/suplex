@@ -318,9 +318,26 @@ class SuplexClient:
         return self.call("GET", f"/api/agent/moves/{urllib.parse.quote(move_id)}/runs")
 
     def get_move_run(self, run_id: str) -> dict:
+        """A run with live, status, exitCode, and endedAt.
+
+        status is running, succeeded, failed, stopped, started (a task run), or unknown. unknown means no
+        recorded result and no open terminal; never read it as success. live is whether the terminal is open
+        now; a login shell can keep it open after the command ends."""
         return self.call("GET", f"/api/agent/move-runs/{urllib.parse.quote(run_id)}")
 
+    def wait_move_run(self, run_id: str, timeout: float = 600, interval: float = 2) -> dict:
+        """Read the run until its status is not running, then return it. Raises SuplexError on timeout."""
+        deadline = time.monotonic() + timeout
+        while True:
+            run = self.get_move_run(run_id)
+            if run.get("status") != "running":
+                return run
+            if time.monotonic() >= deadline:
+                raise SuplexError("The Move run is still running", 408, "move_run_running")
+            time.sleep(interval)
+
     def get_move_run_transcript(self, run_id: str) -> dict:
+        """The terminal output: live while the terminal is open, else as saved when the command or terminal ended."""
         return self.call("GET", f"/api/agent/move-runs/{urllib.parse.quote(run_id)}/transcript")
 
     def stop_move_run(self, run_id: str) -> None:
@@ -522,6 +539,9 @@ def build_parser() -> argparse.ArgumentParser:
     runs = commands.add_parser("runs", help="Move runs").add_subparsers(dest="action", metavar="ACTION", required=True, parser_class=_Parser)
     for action, help_text in (("get", "read a run"), ("transcript", "read a run transcript"), ("stop", "stop a live run"), ("archive", "archive a run")):
         runs.add_parser(action, help=help_text).add_argument("run")
+    sub = runs.add_parser("wait", help="read a run until its status is not running")
+    sub.add_argument("run")
+    sub.add_argument("--timeout", type=float, default=600, help="seconds; default 600")
     return parser
 
 
@@ -606,6 +626,8 @@ def dispatch(client: SuplexClient, args: argparse.Namespace, stdin=None):
             return client.start_move(args.move, inputs=inputs, excluded_pull_requests=args.exclude_pull_request, key=args.key)
 
     if command == "runs":
+        if action == "wait":
+            return client.wait_move_run(args.run, timeout=args.timeout)
         method = {"get": client.get_move_run, "transcript": client.get_move_run_transcript,
                   "stop": client.stop_move_run, "archive": client.archive_move_run}[action]
         return method(args.run)
@@ -695,6 +717,18 @@ def _self_check() -> None:
         ("PATCH", "/api/agent/moves/m1"),
     ], seen
     assert seen[-1][2] == {"confirm": False, "updatedAt": "u1"}, "a Move toggle sends only confirm and the revision"
+
+    # wait_move_run reads the run until its status is not running.
+    statuses = iter(["running", "running", "failed"])
+    client.call = lambda method, path, *rest, **kw: {"id": "r1", "status": next(statuses), "exitCode": 2}
+    assert client.wait_move_run("r1", interval=0)["status"] == "failed"
+    client.call = lambda method, path, *rest, **kw: {"id": "r1", "status": "running"}
+    try:
+        client.wait_move_run("r1", timeout=0, interval=0)
+        raise AssertionError("a run that keeps running must time out")
+    except SuplexError as error:
+        assert error.code == "move_run_running"
+    client.call = record
 
     # answer_human_question: questionId and exactly one of optionId or answer, with a derived key.
     seen.clear()

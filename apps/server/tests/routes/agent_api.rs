@@ -822,6 +822,158 @@ pub(crate) mod tests {
         assert!(company_confirm(&agent, &prompt_id));
     }
 
+    /// A script run of `move_id` in a real host terminal, opened the way a
+    /// start opens it, in `cwd`. A start also prepares a Git worktree, which
+    /// these tests leave out.
+    fn open_script_run(agent: &Agent, move_id: &str, run_id: &str, script: &str, cwd: &std::path::Path) {
+        let state = &agent.server.state;
+        state.with_database(|database| {
+            database.connection().execute(
+                "INSERT INTO suplex_move_runs (id, move_id, company_id, project_id, move_name, runner, prompt, inputs_json, excluded_pull_requests_json, outcomes_json, started_at, idempotency_key) VALUES (?1, ?2, 'company_api', 'project_api', 'Script', 'script', ?3, '{}', '[]', '[]', ?4, ?1)",
+                params![run_id, move_id, script, Utc::now().to_rfc3339()],
+            ).unwrap();
+        });
+        std::fs::create_dir_all(cwd).unwrap();
+        let exit_file = state.with_database(|database| {
+            crate::moves::result_file(database.connection().path().map(std::path::Path::new), run_id)
+        }).unwrap();
+        let command = crate::moves::shell::script(script, &exit_file);
+        crate::moves::open_terminal_run(state, run_id, &command, cwd.to_path_buf(), exit_file, None).unwrap();
+    }
+
+    /// Reads `path` until `done` accepts the body.
+    async fn read_until(agent: &Agent, path: &str, done: impl Fn(&Value) -> bool) -> Value {
+        for _ in 0..150 {
+            let (status, body) = agent.call(reqwest::Method::GET, path, None).await;
+            if status == 200 && done(&body) {
+                return body;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("{path} did not reach the expected state: {:?}", agent.call(reqwest::Method::GET, path, None).await);
+    }
+
+    fn script_move(name: &str, key: &str) -> Value {
+        json!({"projectId": "project_api", "name": name, "prompt": "printf done", "runner": "script", "confirm": false, "idempotencyKey": key})
+    }
+
+    #[tokio::test]
+    async fn an_agent_reads_a_script_run_live_with_its_result_and_transcript() {
+        let agent = agent().await;
+        grant_moves(&agent);
+        let (status, created) = agent.call(reqwest::Method::POST, "/api/agent/moves", Some(script_move("Print a greeting", "run-result-1"))).await;
+        assert_eq!(status, 201, "{created}");
+        let move_id = created["id"].as_str().unwrap().to_owned();
+        let cwd = std::env::temp_dir().join(format!("move-run-{}", uuid::Uuid::new_v4()));
+        let run_id = format!("moverun_{}", uuid::Uuid::new_v4().simple());
+        // The script waits for a line, changes directory, prints, and ends with 0.
+        open_script_run(&agent, &move_id, &run_id, "printf 'waiting\\n'; read line; mkdir -p inner && cd inner; printf 'hello from the script\\n'", &cwd);
+        let run_path = format!("/api/agent/move-runs/{run_id}");
+        let transcript_path = format!("{run_path}/transcript");
+
+        // While the script runs, every agent read observes the open terminal.
+        let running = read_until(&agent, &transcript_path, |body| body["output"].as_str().unwrap_or_default().contains("waiting")).await;
+        assert!(running["cols"].as_u64().is_some(), "{running}");
+        let (_, run) = agent.call(reqwest::Method::GET, &run_path, None).await;
+        assert_eq!((&run["live"], &run["status"], &run["exitCode"], &run["endedAt"]), (&json!(true), &json!("running"), &Value::Null, &Value::Null), "{run}");
+        let runs_path = format!("/api/agent/moves/{move_id}/runs");
+        let (_, runs) = agent.call(reqwest::Method::GET, &runs_path, None).await;
+        assert_eq!((&runs["runs"][0]["id"], &runs["runs"][0]["live"], &runs["runs"][0]["status"]), (&json!(run_id), &json!(true), &json!("running")), "{runs}");
+        let (_, item) = agent.call(reqwest::Method::GET, &format!("/api/agent/moves/{move_id}"), None).await;
+        assert_eq!((&item["lastRun"]["live"], &item["lastRun"]["status"]), (&json!(true), &json!("running")), "{item}");
+        let (_, listed) = agent.call(reqwest::Method::GET, "/api/agent/moves?projectId=project_api", None).await;
+        let listed = listed["moves"].as_array().unwrap().iter().find(|item| item["id"] == json!(move_id)).unwrap().clone();
+        assert_eq!(listed["lastRun"]["live"], true, "{listed}");
+
+        // The script ends; the login shell after it stays open in the directory it left.
+        let terminal = crate::moves::shell::terminal_id(&run_id);
+        agent.server.state.host_terminals.attach(&terminal).unwrap().input(b"go\n".to_vec());
+        let ended = read_until(&agent, &run_path, |body| body["status"] != json!("running")).await;
+        assert_eq!((&ended["status"], &ended["exitCode"], &ended["live"]), (&json!("succeeded"), &json!(0), &json!(true)), "{ended}");
+        assert!(ended["endedAt"].is_string(), "{ended}");
+        let saved: String = agent.server.state.with_database(|database| database.connection().query_row("SELECT transcript_json FROM suplex_move_runs WHERE id = ?1", [&run_id], |row| row.get(0)).unwrap());
+        assert!(saved.contains("hello from the script"), "{saved}");
+        let marker = format!("pwd-{}", uuid::Uuid::new_v4().simple());
+        agent.server.state.host_terminals.attach(&terminal).unwrap().input(format!("printf '%s:' {marker}; pwd\n").into_bytes());
+        let inner = cwd.join("inner").canonicalize().unwrap();
+        let shell = read_until(&agent, &transcript_path, |body| {
+            let output = body["output"].as_str().unwrap_or_default().replace(['\r', '\n'], "");
+            output.contains(&format!("{marker}:{}", inner.display()))
+        }).await;
+        assert!(shell["output"].as_str().unwrap().contains("hello from the script"));
+
+        // Without the project grant the run is concealed; without the Move grant the agent learns the setting.
+        agent.server.state.with_database(|database| {
+            database.connection().execute("DELETE FROM suplex_external_agent_project_grants WHERE agent_id = ?1 AND project_id = 'project_api'", [&agent.agent_id]).unwrap();
+        });
+        assert_eq!(agent.call(reqwest::Method::GET, &transcript_path, None).await, agent.call(reqwest::Method::GET, "/api/agent/move-runs/run_missing/transcript", None).await);
+        assert_eq!(agent.call(reqwest::Method::GET, &transcript_path, None).await.0, 404);
+        agent.server.state.with_database(|database| {
+            database.connection().execute("INSERT INTO suplex_external_agent_project_grants (agent_id, company_id, project_id, created_at) VALUES (?1, 'company_api', 'project_api', ?2)", params![agent.agent_id, Utc::now().to_rfc3339()]).unwrap();
+            database.connection().execute("UPDATE suplex_external_agents SET moves_granted_at = NULL WHERE id = ?1", [&agent.agent_id]).unwrap();
+        });
+        let (status, denied) = agent.call(reqwest::Method::GET, &transcript_path, None).await;
+        assert_eq!((status, denied["code"].as_str()), (403, Some("moves_grant_required")), "{denied}");
+        grant_moves(&agent);
+
+        // After the terminal closes, the result stays and the saved transcript answers.
+        agent.server.state.host_terminals.close(&terminal);
+        let closed = read_until(&agent, &run_path, |body| body["live"] == json!(false)).await;
+        assert_eq!((&closed["status"], &closed["exitCode"], &closed["endedAt"]), (&json!("succeeded"), &json!(0), &ended["endedAt"]), "{closed}");
+        let (_, runs) = agent.call(reqwest::Method::GET, &runs_path, None).await;
+        assert_eq!(runs["runs"][0]["live"], false);
+        let (_, item) = agent.call(reqwest::Method::GET, &format!("/api/agent/moves/{move_id}"), None).await;
+        assert_eq!(item["lastRun"]["live"], false);
+        let (status, after) = agent.call(reqwest::Method::GET, &transcript_path, None).await;
+        assert_eq!(status, 200, "{after}");
+        assert!(after["output"].as_str().unwrap().contains("hello from the script"), "{after}");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[tokio::test]
+    async fn script_run_results_come_from_the_process_and_a_missing_result_is_unknown() {
+        let agent = agent().await;
+        grant_moves(&agent);
+        let (_, created) = agent.call(reqwest::Method::POST, "/api/agent/moves", Some(script_move("Check the build", "run-result-2"))).await;
+        let move_id = created["id"].as_str().unwrap().to_owned();
+        let cwd = std::env::temp_dir().join(format!("move-run-{}", uuid::Uuid::new_v4()));
+        let run = |name: &str| format!("moverun_{name}_{}", uuid::Uuid::new_v4().simple());
+        let (last, explicit, stopped) = (run("last"), run("exit"), run("stop"));
+        // A failing last command: the login shell still opens after it.
+        open_script_run(&agent, &move_id, &last, "printf 'checking\\n'; false", &cwd);
+        // An explicit exit ends the terminal with its code.
+        open_script_run(&agent, &move_id, &explicit, "printf 'checking\\n'; exit 7", &cwd);
+        open_script_run(&agent, &move_id, &stopped, "sleep 60", &cwd);
+
+        let failed = read_until(&agent, &format!("/api/agent/move-runs/{last}"), |body| body["status"] != json!("running")).await;
+        assert_eq!((&failed["status"], &failed["exitCode"], &failed["live"]), (&json!("failed"), &json!(1), &json!(true)), "{failed}");
+        assert!(failed["endedAt"].is_string());
+        let exited = read_until(&agent, &format!("/api/agent/move-runs/{explicit}"), |body| body["live"] == json!(false)).await;
+        assert_eq!((&exited["status"], &exited["exitCode"]), (&json!("failed"), &json!(7)), "{exited}");
+        assert!(exited["endedAt"].is_string());
+        let (status, transcript) = agent.call(reqwest::Method::GET, &format!("/api/agent/move-runs/{explicit}/transcript"), None).await;
+        assert!(status == 200 && transcript["output"].as_str().unwrap().contains("checking"), "{transcript}");
+
+        let still = read_until(&agent, &format!("/api/agent/move-runs/{stopped}"), |body| body["live"] == json!(true)).await;
+        assert_eq!((&still["status"], &still["exitCode"], &still["endedAt"]), (&json!("running"), &Value::Null, &Value::Null), "{still}");
+        let (status, _) = agent.call(reqwest::Method::DELETE, &format!("/api/agent/move-runs/{stopped}/terminal"), None).await;
+        assert_eq!(status, 204);
+        let ended = read_until(&agent, &format!("/api/agent/move-runs/{stopped}"), |body| body["live"] == json!(false)).await;
+        assert_eq!((&ended["status"], &ended["exitCode"]), (&json!("stopped"), &Value::Null), "{ended}");
+        assert!(ended["endedAt"].is_string());
+        agent.server.state.host_terminals.close(&crate::moves::shell::terminal_id(&last));
+
+        // No recorded result and no open terminal, as after a host restart: unknown, never success.
+        let now = Utc::now().to_rfc3339();
+        agent.server.state.with_database(|database| {
+            database.connection().execute("INSERT INTO suplex_move_runs (id, move_id, company_id, project_id, move_name, runner, prompt, inputs_json, excluded_pull_requests_json, outcomes_json, started_at, idempotency_key) VALUES ('moverun_cut_off', ?1, 'company_api', 'project_api', 'Check the build', 'script', 'make', '{}', '[]', '[]', ?2, 'cut-off')", params![move_id, now]).unwrap();
+        });
+        let (_, unknown) = agent.call(reqwest::Method::GET, "/api/agent/move-runs/moverun_cut_off", None).await;
+        assert_eq!((&unknown["status"], &unknown["live"], &unknown["exitCode"], &unknown["endedAt"]), (&json!("unknown"), &json!(false), &Value::Null, &Value::Null), "{unknown}");
+        assert_eq!(agent.call(reqwest::Method::GET, "/api/agent/move-runs/moverun_cut_off/transcript", None).await.0, 404);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
     #[tokio::test]
     async fn agent_move_start_is_idempotent_and_reserved() {
         let agent = agent().await;
@@ -871,6 +1023,8 @@ pub(crate) mod tests {
         assert_eq!(stored, ("queued".into(), "standard".into(), "remote_branch".into(), Some(agent.agent_id.clone()), Some(agent.agent_id.clone()), None));
         let (_, runs) = agent.call(reqwest::Method::GET, &format!("/api/agent/moves/{move_id}/runs"), None).await;
         assert_eq!(runs["runs"][0]["startedBy"], "AgentApi Bot");
+        // A task run reports through its outcomes: it started its task, with no exit code.
+        assert_eq!((&runs["runs"][0]["status"], &runs["runs"][0]["exitCode"], &runs["runs"][0]["endedAt"]), (&json!("started"), &Value::Null, &Value::Null));
         let direct_target = agent.call(reqwest::Method::POST, "/api/agent/tasks", Some(json!({"projectId":"project_api","title":"Explicit target","deliveryTarget":"remote_branch","queue":true,"idempotencyKey":"direct-explicit-target"}))).await;
         assert_eq!(direct_target.0, 201, "{}", direct_target.1);
         assert_eq!(direct_target.1["deliveryTarget"], "remote_branch");

@@ -74,6 +74,7 @@ python3 suplex_client.py tasks answer "$TASK_ID" --revision "$REVISION" --questi
 | `moves list/get/create/update/delete/start/runs` | Moves |
 | `moves update MOVE --updated-at [--confirm \| --no-confirm] [--fields JSON]` | change only the named fields of a Move |
 | `runs get/transcript/stop/archive RUN` | Move runs |
+| `runs wait RUN [--timeout SECONDS]` | read a run until its `status` is not `running` |
 
 - Long or private text, such as a description, note, answer, or Move prompt,
   can come from a file: `--description-file PATH`, `--note-file PATH`,
@@ -560,10 +561,28 @@ Routes (MCP tool, client method):
   (`suplex_stop_move_run`). `POST …/archive` archives it
   (`suplex_archive_move_run`).
 
+A run reports `live` (its terminal is open now), `status`, `exitCode`, and
+`endedAt`. A prompt or script run is `running` until its own command ends, then
+`succeeded` (exit code 0), `failed` (another code, or a signal), or `stopped`
+(the terminal was closed first). A login shell stays open after the command, so
+`live` can stay `true` after the result. `unknown` means Suplex has no result
+and no open terminal, for example an older run or a host restart: never read
+it as success. A `task` or `pull_request_tasks` run is `started` or `failed`,
+with no exit code; read each task in `outcomes`.
+
+To wait for a run, read it again every few seconds until `status` is not
+`running` (`client.wait_move_run` does this), then read `exitCode` and the
+transcript. The transcript is the current screen and scrollback while the
+terminal is open, and the saved output after the command or terminal ends. It
+contains terminal escape sequences.
+
 ```python
 move = client.get_move(move_id)
 client.update_move(move_id, move["updatedAt"], confirm=False)  # start without asking
 run = client.start_move(move_id, inputs={"branch": "main"})
+run = client.wait_move_run(run["id"])  # until status is not running
+if run["status"] != "succeeded":
+    print(run["status"], run["exitCode"])
 transcript = client.get_move_run_transcript(run["id"])
 ```
 

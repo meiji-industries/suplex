@@ -255,7 +255,13 @@ async fn list_moves(
     };
     respond(
         state.with_database(|database| {
-            moves::agent_list(database, &principal, &query.project_id).map(|value| json!(value))
+            moves::agent_list(
+                database,
+                &principal,
+                &query.project_id,
+                &state.host_terminals,
+            )
+            .map(|value| json!(value))
         }),
         StatusCode::OK,
         true,
@@ -272,7 +278,8 @@ async fn get_move(
     };
     respond(
         state.with_database(|database| {
-            moves::agent_get(database, &principal, &move_id).map(|value| json!(value))
+            moves::agent_get(database, &principal, &move_id, &state.host_terminals)
+                .map(|value| json!(value))
         }),
         StatusCode::OK,
         true,
@@ -289,7 +296,8 @@ async fn list_move_runs(
     };
     respond(
         state.with_database(|database| {
-            moves::agent_runs(database, &principal, &move_id).map(|value| json!(value))
+            moves::agent_runs(database, &principal, &move_id, &state.host_terminals)
+                .map(|value| json!(value))
         }),
         StatusCode::OK,
         true,
@@ -306,7 +314,8 @@ async fn get_move_run(
     };
     respond(
         state.with_database(|database| {
-            moves::agent_run(database, &principal, &run_id).map(|value| json!(value))
+            moves::agent_run(database, &principal, &run_id, &state.host_terminals)
+                .map(|value| json!(value))
         }),
         StatusCode::OK,
         true,
@@ -323,7 +332,8 @@ async fn get_move_run_transcript(
     };
     respond(
         state.with_database(|database| {
-            moves::agent_transcript(database, &principal, &run_id).map(|value| json!(value))
+            moves::agent_transcript(database, &principal, &run_id, &state.host_terminals)
+                .map(|value| json!(value))
         }),
         StatusCode::OK,
         true,
@@ -387,8 +397,9 @@ async fn create_move(
     if key.is_empty() {
         return agent_api_runtime::validation(vec![], true);
     }
-    let result =
-        state.with_database(|database| moves::agent_create(database, &principal, move_body, &key));
+    let result = state.with_database(|database| {
+        moves::agent_create(database, &principal, move_body, &key, &state.host_terminals)
+    });
     match result {
         Ok((created, value)) => no_store(
             if created {
@@ -441,18 +452,26 @@ async fn change_move(
         return agent_api_runtime::validation(vec![], true);
     };
     // The live grants decide what this agent can read before the body is checked.
-    let stored =
-        match state.with_database(|database| moves::agent_get(database, &principal, &move_id)) {
-            Ok(stored) => stored,
-            Err(error) => return agent_api_runtime::failure(error, true),
-        };
+    let stored = match state.with_database(|database| {
+        moves::agent_get(database, &principal, &move_id, &state.host_terminals)
+    }) {
+        Ok(stored) => stored,
+        Err(error) => return agent_api_runtime::failure(error, true),
+    };
     let move_body = attempt!(move_contract(moves::agent_update_request(
         &stored, &fields, mode
     )));
     respond(
         state.with_database(|database| {
-            moves::agent_update(database, &principal, &move_id, move_body, &updated)
-                .map(|v| json!(v))
+            moves::agent_update(
+                database,
+                &principal,
+                &move_id,
+                move_body,
+                &updated,
+                &state.host_terminals,
+            )
+            .map(|v| json!(v))
         }),
         StatusCode::OK,
         true,
@@ -525,9 +544,11 @@ async fn stop_move_run(
     let result = state.with_database(|database| moves::agent_stop(database, &principal, &run_id));
     match result {
         Ok(_) => {
+            // The response follows the recorded result of the stopped run.
             state
                 .host_terminals
-                .close(&moves::shell::terminal_id(&run_id));
+                .close_and_wait(&moves::shell::terminal_id(&run_id))
+                .await;
             StatusCode::NO_CONTENT.into_response()
         }
         Err(error) => agent_api_runtime::failure(error, true),
@@ -543,9 +564,11 @@ async fn archive_move_run(
         state.with_database(|database| moves::agent_archive(database, &principal, &run_id));
     match result {
         Ok(()) => {
+            // The response follows the recorded result of the stopped run.
             state
                 .host_terminals
-                .close(&moves::shell::terminal_id(&run_id));
+                .close_and_wait(&moves::shell::terminal_id(&run_id))
+                .await;
             StatusCode::NO_CONTENT.into_response()
         }
         Err(error) => agent_api_runtime::failure(error, true),

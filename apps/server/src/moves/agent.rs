@@ -221,7 +221,13 @@ mod tests {
                 extension.display()
             )));
             assert!(!line.contains("secret-key"));
-            let terminal = super::super::shell::command(&profile, Some(&endpoint), "main", "x");
+            let terminal = super::super::shell::command(
+                &profile,
+                Some(&endpoint),
+                "main",
+                "x",
+                Path::new("/exit"),
+            );
             assert!(terminal.ends_with("; exec env -u SUPLEX_ENDPOINT_API_KEY \"$SHELL\" -l"));
             drop(endpoint);
             assert!(!directory.exists());

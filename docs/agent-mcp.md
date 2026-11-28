@@ -51,8 +51,9 @@ Both the HTTP and stdio transports expose the same tools:
 | `suplex_get_system_health` | Read the host health snapshot: `generatedAt`, `reachableAddress`, `ready`, and `checks`, such as `disk-space` with its free and total bytes. It needs the administrator's system health grant. |
 | `suplex_list_moves`, `suplex_get_move` | List and read saved Moves in a granted project. |
 | `suplex_create_move`, `suplex_update_move`, `suplex_delete_move` | Create idempotently, revise with `updatedAt`, or delete a Move. `suplex_update_move` changes only the fields it receives, such as `{"moveId": "…", "updatedAt": "…", "confirm": false}`, and also accepts the Move as `suplex_get_move` returns it. Deleting a Move deletes its run records. |
-| `suplex_start_move`, `suplex_list_move_runs`, `suplex_get_move_run` | Start idempotently and inspect Move runs. A run has `live`, `status`, `exitCode`, and `endedAt`; poll `suplex_get_move_run` until `status` is not `running` to wait for it. |
-| `suplex_get_move_run_transcript`, `suplex_stop_move_run`, `suplex_archive_move_run` | Inspect, stop, or archive a run. |
+| `suplex_start_move`, `suplex_list_move_runs`, `suplex_get_move_run` | Start idempotently and inspect Move runs. A run has `live`, `status`, `exitCode`, `endedAt`, and `error`; poll `suplex_get_move_run` until `status` is not `running` to wait for it. |
+| `suplex_get_move_run_transcript` | Read one page of a terminal run's output as plain text, with `cursor` and `limit`. It needs the transcript grant. See [the runtime API guide](agent-api.md#move-run-output). |
+| `suplex_stop_move_run`, `suplex_archive_move_run` | Stop or archive a run. |
 
 Suplex re-reads the agent, administrator authority, company access, and project grants for each access or refresh. Revocation takes effect without restarting Suplex. Access tokens apply only to `/mcp`.
 

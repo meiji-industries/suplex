@@ -24,6 +24,11 @@ open starts a new terminal.
 - `attach(id)` attaches only to a running terminal.
 - `contains(id)` is the live check. Move runs read it to report `live`.
 - `close(id)` sends SIGHUP to the process group, and SIGKILL after one second.
+  The terminal is no longer live at once, but stays in the registry until its
+  process has ended and its transcript is saved.
+- `plain_page(id, cursor, limit, bytes)` reads the plain-text log of a terminal
+  whose spec asked for one (`with_plain_log`), also while
+  it closes. See [Moves](moves.md#output).
 
 A viewer that connects late, or falls behind, starts from a replay of the
 emulator screen and scrollback. The replay never repeats the child's terminal

@@ -325,15 +325,24 @@ async fn get_move_run_transcript(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(run_id): Path<String>,
+    RawQuery(query): RawQuery,
 ) -> Response {
-    let principal = match bearer(&state, &headers, true) {
-        Ok(value) => value,
-        Err(response) => return *response,
-    };
+    let principal = attempt!(bearer(&state, &headers, true));
+    let query = attempt!(validated(
+        typed::moves::MoveRunOutputQuery::parse(Some(&contracts::query_object(query.as_deref()))),
+        true
+    ));
     respond(
         state.with_database(|database| {
-            moves::agent_transcript(database, &principal, &run_id, &state.host_terminals)
-                .map(|value| json!(value))
+            moves::agent_output(
+                database,
+                &principal,
+                &run_id,
+                &state.host_terminals,
+                query.cursor,
+                Some(query.limit as usize),
+            )
+            .map(|value| json!(value))
         }),
         StatusCode::OK,
         true,

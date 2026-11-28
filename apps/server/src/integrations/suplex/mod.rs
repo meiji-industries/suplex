@@ -152,6 +152,11 @@ pub fn move_id_arguments(fields: &Map<String, Value>) -> Result<String, InvalidA
 pub fn run_id_arguments(fields: &Map<String, Value>) -> Result<String, InvalidArguments> {
     string_field(fields, "runId")
 }
+pub fn move_run_output_arguments(
+    fields: &Map<String, Value>,
+) -> Result<crate::http::contracts::typed::moves::MoveRunOutputTool, InvalidArguments> {
+    parsed(fields)
+}
 pub fn move_create_arguments(
     fields: &Map<String, Value>,
 ) -> Result<(MoveBody, String), InvalidArguments> {

@@ -7,6 +7,7 @@
 //! so a restart or a backend switch leads to a new terminal, not an error.
 
 pub mod host;
+pub mod plain;
 
 use std::{
     error::Error,

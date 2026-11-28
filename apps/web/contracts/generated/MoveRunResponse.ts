@@ -16,4 +16,11 @@ exitCode: number | null,
 /**
  * When a terminal run's command ended. The terminal can stay open after.
  */
-endedAt: string | null, };
+endedAt: string | null, 
+/**
+ * A short failure summary derived at read time: the exit code (or the
+ * signal) of a failed command, why a run stopped or has no result, or the
+ * failed task outcomes. A single-run agent read also adds the last output
+ * line of a failed command. None when nothing failed.
+ */
+error: string | null, };

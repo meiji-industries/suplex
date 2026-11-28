@@ -116,17 +116,17 @@ export function MovesView(): ReactElement {
         <ViewTabs value={view} options={moveViews} onChange={setView} />
       </ListToolbar>
       {visible.length ? <DataList columns={moveColumns} label="Moves" header={<><span>Move</span><span>Project</span><span>Runs</span><span>Status</span><span className="text-right">Last run</span><span /></>}>
-        {visible.map(move => <MoveRow key={move.id} move={move} project={project(move.projectId)} tasks={tasks} onStart={() => begin(move, null)} onDelete={() => setDeleting(move)} />)}
+        {visible.map(move => <MoveRow key={move.id} move={move} project={project(move.projectId)} tasks={tasks} onStart={() => begin(move, null)} onEdit={() => setEditing({ move })} onDelete={() => setDeleting(move)} />)}
       </DataList> : <EmptyState icon={Zap} title="No matching moves" description="Change the filters to find your moves." action={<Button variant="outline" onClick={() => { setQuery(""); setProjectId("all"); setView("all"); }}>Clear filters</Button>} />}
     </div> : <Empty><MovesIllustration /><EmptyHeader><h2 className="whitespace-nowrap text-center text-xl font-extralight tracking-tight sm:text-3xl">You write the move. <span className="text-primary">Suplex runs it.</span></h2></EmptyHeader><EmptyContent><NewButton disabled={!projects.length} onClick={() => setEditing({ move: null })}>New move</NewButton></EmptyContent>{companyId && recommendFor ? <div className="w-full max-w-4xl text-left"><RecommendMoves companyId={companyId} projects={projects} moves={moves} initialProjectId={recommendFor} onImported={imported} /></div> : null}</Empty>}
     {companyId && recommendFor ? <Dialog open={recommending} onOpenChange={setRecommending}><DialogContent className="sm:max-w-3xl"><DialogHeader><DialogTitle>Recommend moves</DialogTitle><DialogDescription>Your default agent reads the project and proposes moves for the commands it defines.</DialogDescription></DialogHeader>{recommending ? <RecommendMoves companyId={companyId} projects={projects} moves={moves ?? []} initialProjectId={recommendFor} onImported={imported} /> : null}</DialogContent></Dialog> : null}
-    {companyId ? <MoveDialog companyId={companyId} projects={projects} move={editing?.move ?? null} open={Boolean(editing)} onOpenChange={open => { if (!open) setEditing(null); }} onSaved={move => { setEditing(null); reload(); if (!moveId) navigate(withCompany(`/moves/${move.id}`, move.companyId)); }} onDeleted={() => { setEditing(null); navigate(withCompany("/moves", companyId)); }} /> : null}
+    {companyId ? <MoveDialog companyId={companyId} projects={projects} move={editing?.move ?? null} open={Boolean(editing)} onOpenChange={open => { if (!open) setEditing(null); }} onSaved={move => { const created = !editing?.move; setEditing(null); reload(); if (created) navigate(withCompany(`/moves/${move.id}`, move.companyId)); }} onDeleted={() => { setEditing(null); reload(); navigate(withCompany("/moves", companyId)); }} /> : null}
     <DeleteMoveDialog move={deleting} open={Boolean(deleting)} onOpenChange={open => { if (!open) setDeleting(null); }} onDeleted={reload} />
     {starting ? <StartMoveDialog move={starting.move} prefill={starting.prefill} open onOpenChange={open => { if (!open) setStarting(null); }} onStarted={started} /> : null}
   </ApplicationFrame>;
 }
 
-function MoveRow({ move, project, tasks, onStart, onDelete }: { move: MoveResponse; project: ApiProject | undefined; tasks: TaskListTask[]; onStart: () => void; onDelete: () => void }): ReactElement {
+function MoveRow({ move, project, tasks, onStart, onEdit, onDelete }: { move: MoveResponse; project: ApiProject | undefined; tasks: TaskListTask[]; onStart: () => void; onEdit: () => void; onDelete: () => void }): ReactElement {
   const lastRun = move.lastRun;
   return <DataListRow data-move-row>
     <a className="col-span-full row-start-1 grid min-w-0 grid-cols-subgrid items-center focus-visible:outline-2 focus-visible:outline-ring" href={withCompany(`/moves/${move.id}`, move.companyId)}>
@@ -140,7 +140,7 @@ function MoveRow({ move, project, tasks, onStart, onDelete }: { move: MoveRespon
     </a>
     <span className="relative z-10 col-start-2 row-start-1 flex items-center gap-1 lg:col-start-6">
       <Button variant="ghost" size="sm" onClick={onStart}><Play />Start</Button>
-      <DropdownMenu><DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label={`${move.name} actions`} title="More actions" />}><Ellipsis /></DropdownMenuTrigger><DropdownMenuContent align="end"><DropdownMenuItem variant="destructive" onClick={onDelete}><Trash2 />Delete</DropdownMenuItem></DropdownMenuContent></DropdownMenu>
+      <DropdownMenu><DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label={`${move.name} actions`} title="More actions" />}><Ellipsis /></DropdownMenuTrigger><DropdownMenuContent align="end"><DropdownMenuItem onClick={onEdit}><Pencil />Edit</DropdownMenuItem><DropdownMenuItem variant="destructive" onClick={onDelete}><Trash2 />Delete</DropdownMenuItem></DropdownMenuContent></DropdownMenu>
     </span>
   </DataListRow>;
 }

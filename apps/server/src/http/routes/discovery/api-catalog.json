@@ -115,7 +115,7 @@
     {"path":"/api/agent/moves/{moveId}","method":"PUT","authentication":"agent credential","description":"Replace a Move with its current updatedAt. It accepts the Move as GET returns it: projectId is optional, and read-only fields are ignored. A task Move always starts without confirmation."},
     {"path":"/api/agent/moves/{moveId}/runs","method":"POST","authentication":"agent credential","description":"Start a Move idempotently. Prompt terminals remain interactive locally; no remote terminal interaction is provided."},
     {"path":"/api/agent/move-runs/{runId}","method":"GET","authentication":"agent credential","description":"Read a Move run: live, status, exitCode, and endedAt. Poll it until status is not running to wait for a run. unknown is never success."},
-    {"path":"/api/agent/move-runs/{runId}/transcript","method":"GET","authentication":"agent credential","description":"Read the terminal output of a prompt or script run, live while its terminal is open, else as saved when its command or terminal ended."},
+    {"path":"/api/agent/move-runs/{runId}/transcript","method":"GET","authentication":"agent credential","description":"Read one page of a prompt or script run's terminal output as plain text, live while its terminal is open, else as saved when its command or terminal ended. Pass nextCursor as cursor for more. Needs the transcript grant."},
     {
       "path": "/api/agent/tasks",
       "method": "POST",

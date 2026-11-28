@@ -263,14 +263,16 @@ impl SuplexMcpRuntime {
                 ))
             }
             "suplex_get_move_run_transcript" => {
-                let id = super::run_id_arguments(args)?;
+                let query = super::move_run_output_arguments(args)?;
                 Ok((
                     200,
-                    json!(state.with_database(|db| moves::agent_transcript(
+                    json!(state.with_database(|db| moves::agent_output(
                         db,
                         principal,
-                        &id,
-                        &state.host_terminals
+                        &query.run_id,
+                        &state.host_terminals,
+                        query.cursor,
+                        Some(query.limit as usize),
                     ))?),
                 ))
             }
@@ -517,10 +519,11 @@ mod tests {
                 200,
             ),
             ("suplex_get_move_run", json!({"runId":oauth_run_id}), 200),
+            // Reading output needs the transcript grant, which this agent lacks.
             (
                 "suplex_get_move_run_transcript",
                 json!({"runId":oauth_run_id}),
-                404,
+                403,
             ),
             ("suplex_stop_move_run", json!({"runId":oauth_run_id}), 204),
             (

@@ -143,11 +143,7 @@ pub fn antigravity_args<'a>(model: &'a str, effort: &'a str, rest: &[&'a str]) -
 /// follows it, so the terminal ends with the script, with the status of its
 /// last command or of its own `exit`.
 pub fn script(script: &str) -> String {
-    format!(
-        "{}
-{script}",
-        user_path()
-    )
+    format!("{}\n{script}", user_path())
 }
 
 fn git(directory: &Path, args: &[&str]) -> Result<(), String> {

@@ -561,13 +561,10 @@ fn publish(
     company_id: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let tasks = repository::list_active(database, company_id)?;
-    let mut moves = moves::list_company(database, company_id)?;
-    for item in &mut moves {
-        item.last_run = item
-            .last_run
-            .take()
-            .map(|run| moves::observed(terminals, run));
-    }
+    let moves: Vec<MoveResponse> = moves::list_company(database, company_id)?
+        .into_iter()
+        .map(|item| moves::observed_move(terminals, item))
+        .collect();
     // A project that cannot be read fails `GET /api/companies/{id}/projects`
     // too. Keep the previous projects, so tasks and moves still arrive.
     let projects = projects::list_company(database, company_id)

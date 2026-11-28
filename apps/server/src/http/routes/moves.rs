@@ -112,9 +112,11 @@ async fn list(
         StatusCode::OK,
         |database, user_id| {
             let mut list = moves::list(database, user_id, &company_id)?;
-            for item in &mut list.moves {
-                item.last_run = item.last_run.take().map(|run| observed(&state, run));
-            }
+            list.moves = list
+                .moves
+                .into_iter()
+                .map(|item| moves::observed_move(&state.host_terminals, item))
+                .collect();
             Ok(list)
         },
     )
@@ -146,7 +148,10 @@ async fn update(
         &headers,
         Method::PATCH,
         StatusCode::OK,
-        |database, user_id| moves::update(database, user_id, &move_id, body),
+        |database, user_id| {
+            moves::update(database, user_id, &move_id, body)
+                .map(|item| moves::observed_move(&state.host_terminals, item))
+        },
     )
 }
 

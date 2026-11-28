@@ -183,6 +183,7 @@ impl SuplexMcpRuntime {
                     200,
                     json!(state.with_database(|db| moves::agent_list(
                         db,
+                        &state.host_terminals,
                         principal,
                         &project_id
                     ))?),
@@ -192,13 +193,19 @@ impl SuplexMcpRuntime {
                 let id = super::move_id_arguments(args)?;
                 Ok((
                     200,
-                    json!(state.with_database(|db| moves::agent_get(db, principal, &id))?),
+                    json!(state.with_database(|db| moves::agent_get(
+                        db,
+                        &state.host_terminals,
+                        principal,
+                        &id
+                    ))?),
                 ))
             }
             "suplex_create_move" => {
                 let (body, key) = super::move_create_arguments(args)?;
-                let (created, value) =
-                    state.with_database(|db| moves::agent_create(db, principal, body, &key))?;
+                let (created, value) = state.with_database(|db| {
+                    moves::agent_create(db, &state.host_terminals, principal, body, &key)
+                })?;
                 Ok((if created { 201 } else { 200 }, json!(value)))
             }
             "suplex_update_move" => {
@@ -206,7 +213,12 @@ impl SuplexMcpRuntime {
                 Ok((
                     200,
                     json!(state.with_database(|db| moves::agent_update(
-                        db, principal, &id, body, &updated
+                        db,
+                        &state.host_terminals,
+                        principal,
+                        &id,
+                        body,
+                        &updated
                     ))?),
                 ))
             }
@@ -228,14 +240,24 @@ impl SuplexMcpRuntime {
                 let id = super::move_id_arguments(args)?;
                 Ok((
                     200,
-                    json!(state.with_database(|db| moves::agent_runs(db, principal, &id))?),
+                    json!(state.with_database(|db| moves::agent_runs(
+                        db,
+                        &state.host_terminals,
+                        principal,
+                        &id
+                    ))?),
                 ))
             }
             "suplex_get_move_run" => {
                 let id = super::run_id_arguments(args)?;
                 Ok((
                     200,
-                    json!(state.with_database(|db| moves::agent_run(db, principal, &id))?),
+                    json!(state.with_database(|db| moves::agent_run(
+                        db,
+                        &state.host_terminals,
+                        principal,
+                        &id
+                    ))?),
                 ))
             }
             "suplex_get_move_run_transcript" => {

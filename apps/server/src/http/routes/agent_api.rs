@@ -251,7 +251,13 @@ async fn list_moves(
     };
     respond(
         state.with_database(|database| {
-            moves::agent_list(database, &principal, &query.project_id).map(|value| json!(value))
+            moves::agent_list(
+                database,
+                &state.host_terminals,
+                &principal,
+                &query.project_id,
+            )
+            .map(|value| json!(value))
         }),
         StatusCode::OK,
         true,
@@ -268,7 +274,8 @@ async fn get_move(
     };
     respond(
         state.with_database(|database| {
-            moves::agent_get(database, &principal, &move_id).map(|value| json!(value))
+            moves::agent_get(database, &state.host_terminals, &principal, &move_id)
+                .map(|value| json!(value))
         }),
         StatusCode::OK,
         true,
@@ -285,7 +292,8 @@ async fn list_move_runs(
     };
     respond(
         state.with_database(|database| {
-            moves::agent_runs(database, &principal, &move_id).map(|value| json!(value))
+            moves::agent_runs(database, &state.host_terminals, &principal, &move_id)
+                .map(|value| json!(value))
         }),
         StatusCode::OK,
         true,
@@ -302,7 +310,8 @@ async fn get_move_run(
     };
     respond(
         state.with_database(|database| {
-            moves::agent_run(database, &principal, &run_id).map(|value| json!(value))
+            moves::agent_run(database, &state.host_terminals, &principal, &run_id)
+                .map(|value| json!(value))
         }),
         StatusCode::OK,
         true,
@@ -368,8 +377,9 @@ async fn create_move(
     if key.is_empty() {
         return agent_api_runtime::validation(vec![], true);
     }
-    let result =
-        state.with_database(|database| moves::agent_create(database, &principal, move_body, &key));
+    let result = state.with_database(|database| {
+        moves::agent_create(database, &state.host_terminals, &principal, move_body, &key)
+    });
     match result {
         Ok((created, value)) => no_store(
             if created {
@@ -400,8 +410,15 @@ async fn update_move(
     };
     respond(
         state.with_database(|database| {
-            moves::agent_update(database, &principal, &move_id, move_body, &updated)
-                .map(|v| json!(v))
+            moves::agent_update(
+                database,
+                &state.host_terminals,
+                &principal,
+                &move_id,
+                move_body,
+                &updated,
+            )
+            .map(|v| json!(v))
         }),
         StatusCode::OK,
         true,

@@ -147,6 +147,7 @@ fn agent_stored(
 
 pub fn agent_list(
     database: &SuplexDatabase,
+    terminals: &HostTerminals,
     principal: &Principal,
     project_id: &str,
 ) -> Result<MovesResponse, Box<dyn Error + Send + Sync>> {
@@ -160,23 +161,26 @@ pub fn agent_list(
     Ok(MovesResponse {
         moves: rows
             .into_iter()
-            .map(|row| response(database, row))
+            .map(|row| response(database, row).map(|item| observed_move(terminals, item)))
             .collect::<Result<_, _>>()?,
     })
 }
 
 pub fn agent_get(
     database: &SuplexDatabase,
+    terminals: &HostTerminals,
     principal: &Principal,
     move_id: &str,
 ) -> Result<MoveResponse, Box<dyn Error + Send + Sync>> {
     response(database, agent_stored(database, principal, move_id)?)
+        .map(|item| observed_move(terminals, item))
 }
 
 /// Agent creation is idempotent per agent.  The hash includes the agent, so a
 /// key cannot be replayed by another principal.
 pub fn agent_create(
     database: &mut SuplexDatabase,
+    terminals: &HostTerminals,
     principal: &Principal,
     body: MoveBody,
     idempotency_key: &str,
@@ -207,11 +211,15 @@ pub fn agent_create(
         Ok(None)
     })?;
     let move_id = replay.clone().unwrap_or(id);
-    Ok((replay.is_none(), agent_get(database, principal, &move_id)?))
+    Ok((
+        replay.is_none(),
+        agent_get(database, terminals, principal, &move_id)?,
+    ))
 }
 
 pub fn agent_update(
     database: &mut SuplexDatabase,
+    terminals: &HostTerminals,
     principal: &Principal,
     move_id: &str,
     body: MoveBody,
@@ -229,7 +237,7 @@ pub fn agent_update(
         if changed == 0 { return Err(agent_failure(412, "revision_stale", "Move revision is stale")); }
         Ok(())
     })?;
-    agent_get(database, principal, move_id)
+    agent_get(database, terminals, principal, move_id)
 }
 
 pub fn agent_delete(
@@ -257,15 +265,28 @@ pub fn agent_delete(
 }
 pub fn agent_runs(
     database: &SuplexDatabase,
+    terminals: &HostTerminals,
     principal: &Principal,
     move_id: &str,
 ) -> Result<MoveRunsResponse, Box<dyn Error + Send + Sync>> {
     agent_stored(database, principal, move_id)?;
     Ok(MoveRunsResponse {
-        runs: runs_of(database, move_id, 50)?,
+        runs: runs_of(database, move_id, 50)?
+            .into_iter()
+            .map(|run| observed(terminals, run))
+            .collect(),
     })
 }
 pub fn agent_run(
+    database: &SuplexDatabase,
+    terminals: &HostTerminals,
+    principal: &Principal,
+    run_id: &str,
+) -> Result<MoveRunResponse, Box<dyn Error + Send + Sync>> {
+    agent_stored_run(database, principal, run_id).map(|run| observed(terminals, run))
+}
+/// One run the agent may read. Its `live` is not observed.
+fn agent_stored_run(
     database: &SuplexDatabase,
     principal: &Principal,
     run_id: &str,
@@ -286,7 +307,7 @@ pub fn agent_transcript(
     principal: &Principal,
     run_id: &str,
 ) -> Result<MoveRunTranscript, Box<dyn Error + Send + Sync>> {
-    agent_run(database, principal, run_id)?;
+    agent_stored_run(database, principal, run_id)?;
     let stored: Option<String> = database.connection().query_row(
         "SELECT transcript_json FROM suplex_move_runs WHERE id = ?1",
         [run_id],
@@ -302,7 +323,7 @@ pub fn agent_stop(
     principal: &Principal,
     run_id: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    agent_run(database, principal, run_id).map(|_| ())
+    agent_stored_run(database, principal, run_id).map(|_| ())
 }
 
 /// Archive one run once. The caller closes its terminal only after this live
@@ -312,7 +333,7 @@ pub fn agent_archive(
     principal: &Principal,
     run_id: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    agent_run(database, principal, run_id)?;
+    agent_stored_run(database, principal, run_id)?;
     database.connection().execute(
         "UPDATE suplex_move_runs SET archived_at = ?1 WHERE id = ?2 AND archived_at IS NULL",
         params![now_millis_rfc3339(), run_id],
@@ -732,6 +753,12 @@ pub(crate) fn list_company(
 pub fn observed(terminals: &HostTerminals, mut run: MoveRunResponse) -> MoveRunResponse {
     run.live = terminals.contains(&shell::terminal_id(&run.id));
     run
+}
+
+/// The move with its last run observed. Every reader of a move shows the same `live`.
+pub fn observed_move(terminals: &HostTerminals, mut item: MoveResponse) -> MoveResponse {
+    item.last_run = item.last_run.take().map(|run| observed(terminals, run));
+    item
 }
 
 pub fn create(

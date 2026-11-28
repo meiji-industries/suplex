@@ -333,10 +333,16 @@ mod tests {
                 "{shell}"
             );
             let home_path = home.0.display();
+            // A shared directory that exists on this host is added too.
+            let shared = SHARED_TOOL_DIRECTORIES
+                .iter()
+                .filter(|directory| Path::new(directory).is_dir())
+                .map(|directory| format!(":{directory}"))
+                .collect::<String>();
             assert_eq!(
                 lines[4],
                 format!(
-                    "{path}:{home_path}/.local/share/mise/shims:{home_path}/.cargo/bin:{home_path}/.fly/bin|{}",
+                    "{path}:{home_path}/.local/share/mise/shims:{home_path}/.cargo/bin:{home_path}/.fly/bin{shared}|{}",
                     home.0.canonicalize().unwrap().display()
                 ),
                 "{shell}: existing PATH order kept, no duplicate, no missing directory"

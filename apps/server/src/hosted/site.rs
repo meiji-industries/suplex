@@ -78,11 +78,11 @@ async fn download(
     }
     let channel = match release_channel(query.channel.as_deref()) {
         Ok(channel) => channel,
-        Err(response) => return response,
+        Err(failure) => return failure.into_response(),
     };
     let (base, text) = match live_manifest(&accounts, channel, directory, manifest).await {
         Ok(found) => found,
-        Err(response) => return response,
+        Err(failure) => return failure.into_response(),
     };
     let file = regex::Regex::new(&format!(r"url:\s*(\S+\.{})", regex::escape(format)))
         .ok()
@@ -137,12 +137,15 @@ async fn download(
     response
 }
 
+/// A plain-text failure from a release feed route.
+type Failure = (StatusCode, &'static str);
+
 /// `stable` when no channel is given; an unknown channel is a 404.
-fn release_channel(channel: Option<&str>) -> Result<UpdateChannel, Response> {
+fn release_channel(channel: Option<&str>) -> Result<UpdateChannel, Failure> {
     match channel.map(UpdateChannel::parse) {
         None => Ok(UpdateChannel::Stable),
         Some(Some(channel)) => Ok(channel),
-        Some(None) => Err((StatusCode::NOT_FOUND, "Unknown channel.").into_response()),
+        Some(None) => Err((StatusCode::NOT_FOUND, "Unknown channel.")),
     }
 }
 
@@ -153,7 +156,7 @@ async fn live_manifest(
     channel: UpdateChannel,
     directory: &str,
     manifest: &str,
-) -> Result<(String, String), Response> {
+) -> Result<(String, String), Failure> {
     let base = format!("{}/{channel}/{directory}/", accounts.endpoints.downloads);
     let text = match accounts.http.get(format!("{base}{manifest}")).send().await {
         Ok(response) if response.status().is_success() => response.text().await.ok(),
@@ -161,7 +164,7 @@ async fn live_manifest(
     };
     match text {
         Some(text) => Ok((base, text)),
-        None => Err((StatusCode::BAD_GATEWAY, "No release is published.").into_response()),
+        None => Err((StatusCode::BAD_GATEWAY, "No release is published.")),
     }
 }
 
@@ -207,11 +210,11 @@ async fn release_version(accounts: &Accounts, query: &VersionQuery) -> Response 
     };
     let channel = match release_channel(query.channel.as_deref()) {
         Ok(channel) => channel,
-        Err(response) => return response,
+        Err(failure) => return failure.into_response(),
     };
     let text = match live_manifest(accounts, channel, directory, manifest).await {
         Ok((_, text)) => text,
-        Err(response) => return response,
+        Err(failure) => return failure.into_response(),
     };
     let Some(version) = manifest_version(&text) else {
         return (StatusCode::BAD_GATEWAY, "No version in the latest release.").into_response();

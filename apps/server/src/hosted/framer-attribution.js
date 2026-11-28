@@ -17,8 +17,10 @@
     defaults: "2026-05-30",
     consentStorageKey: "suplex.analytics.consent.v1",
     attributionStorageKey: "suplex.analytics.attribution.v1",
+    // The release version for download events. The download host has no version source that
+    // a browser on the website can read (docs/posthog.md), so set it here or on the link.
     downloadVersion: "unknown",
-    enableDataLayer: false,
+    enableDataLayer: true,
   };
   var config = Object.assign({}, defaults, window.SUPLEX_POSTHOG_CONFIG || {});
   var allowedUtm = ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term"];
@@ -28,9 +30,15 @@
   var maxClickIdLength = 256;
   var siteOrigin = "https://suplex.sh";
   var allowedCtas = ["pricing", "get", "product", "download", "hero-download", "start-free", "start-trial"];
-  var allowedPlatforms = ["macos-arm64", "macos-x64", "linux-x64", "linux-arm64"];
+  // The platforms that https://suplex.sh/download serves for the desktop app.
+  var allowedPlatforms = ["macos-arm64", "macos-x64", "linux-x64", "linux-arm64", "linux-desktop-x64", "windows-x64"];
+  var sdkUrlProperties = ["$current_url", "$initial_current_url", "$session_entry_url"];
+  var sdkReferrerProperties = ["$referrer", "$initial_referrer", "$session_entry_referrer"];
   var posthog;
   var started = false;
+  // The path and query of the last recorded $pageview. One page view records one $pageview,
+  // also when the SDK loads, the visitor accepts, or Framer writes the same URL to history.
+  var lastPageview = null;
 
   function bounded(value) {
     return typeof value === "string" ? value.trim().slice(0, maxValueLength) : "";
@@ -74,10 +82,10 @@
 
   function scrubSdkProperties(properties) {
     var safe = Object.assign({}, properties || {});
-    ["$current_url", "$initial_current_url"].forEach(function (key) {
+    sdkUrlProperties.forEach(function (key) {
       if (safe[key]) safe[key] = urlWithoutSecrets(safe[key], false);
     });
-    ["$referrer", "$initial_referrer"].forEach(function (key) {
+    sdkReferrerProperties.forEach(function (key) {
       if (safe[key]) safe[key] = urlWithoutSecrets(safe[key], true);
     });
     if (safe.$set) safe.$set = scrubSdkProperties(safe.$set);
@@ -175,8 +183,58 @@
   }
 
   function capturePageview() {
-    if (!posthog || consent() !== "granted") return;
+    if (!posthog || !allowed()) return;
+    var page = window.location.pathname + window.location.search;
+    if (page === lastPageview) return;
+    lastPageview = page;
     posthog.capture("$pageview", safePageProperties());
+  }
+
+  function platformFrom(url) {
+    var platform = bounded(url.searchParams.get("platform"));
+    return allowedPlatforms.indexOf(platform) >= 0 ? platform : "";
+  }
+
+  // The same-site page that starts a download, such as /welcome?platform=windows-x64.
+  function isWelcome(url) {
+    return url.origin === window.location.origin && url.pathname.replace(/\/+$/, "") === "/welcome";
+  }
+
+  // A release version: the given value, else the configured one, else "unknown".
+  function downloadVersion(value) {
+    var candidates = [bounded(value), bounded(config.downloadVersion)];
+    for (var index = 0; index < candidates.length; index++) {
+      if (/^[A-Za-z0-9._-]+$/.test(candidates[index])) return candidates[index];
+    }
+    return "unknown";
+  }
+
+  // The platform of the /welcome page that this page load opened, until the visitor leaves it.
+  var welcomePlatform = "";
+  var downloadStarted = false;
+
+  function followWelcome() {
+    var here;
+    try { here = new URL(window.location.href); } catch (_) { return; }
+    if (!isWelcome(here)) welcomePlatform = "";
+    else if (platformFrom(here)) welcomePlatform = platformFrom(here);
+  }
+
+  // website_download_started, at most once per page load, after consent.
+  function captureDownloadStarted() {
+    if (downloadStarted || !welcomePlatform || !posthog || !allowed()) return;
+    downloadStarted = true;
+    var properties = Object.assign(safePageProperties(), {
+      platform: welcomePlatform,
+      version: downloadVersion(""),
+    });
+    posthog.capture("website_download_started", properties);
+    signalConversion("website_download_started", properties);
+  }
+
+  function capturePage() {
+    capturePageview();
+    captureDownloadStarted();
   }
 
   function signalConversion(eventName, properties) {
@@ -198,10 +256,14 @@
     var isDownload = element.hasAttribute("data-suplex-download");
     var approvedDownloadOrigin = href.origin === window.location.origin || href.origin === "https://suplex.sh";
     if (approvedDownloadOrigin && href.pathname === "/download") {
-      var queryPlatform = bounded(href.searchParams.get("platform"));
-      platform = allowedPlatforms.indexOf(queryPlatform) >= 0 ? queryPlatform : platform;
+      platform = platformFrom(href) || platform;
       isDownload = Boolean(platform);
       cta = cta || "download";
+    } else if (isWelcome(href)) {
+      // Only a known platform makes a /welcome link a download.
+      platform = platformFrom(href);
+      isDownload = Boolean(platform);
+      if (isDownload) cta = cta || "download";
     }
     if (!cta && href.origin === "https://suplex.sh" && href.pathname === "/start") cta = href.searchParams.get("plan") === "pro" ? "start-trial" : "start-free";
     if (!cta && href.origin === window.location.origin && href.pathname === "/" && href.hash === "#pricing") cta = "pricing";
@@ -213,7 +275,7 @@
 
   function captureAnnotatedClick(target) {
     var element = target && target.closest ? target.closest("a,[data-suplex-cta],[data-suplex-download]") : null;
-    if (!element || consent() !== "granted") return;
+    if (!element || !posthog || !allowed()) return;
     var link = classifiedLink(element);
     if (!link) return;
     var eventName = link.isDownload ? "website_download_clicked" : "website_cta_clicked";
@@ -223,8 +285,7 @@
     });
     if (link.isDownload) {
       properties.platform = link.platform;
-      var version = bounded(element.getAttribute("data-suplex-version")) || bounded(config.downloadVersion);
-      properties.version = /^[A-Za-z0-9._-]+$/.test(version) ? version : "unknown";
+      properties.version = downloadVersion(element.getAttribute("data-suplex-version"));
     }
     posthog.capture(eventName, properties);
     signalConversion(eventName, properties);
@@ -303,16 +364,20 @@
     decorate(event.type === "submit" ? target.closest("form") : target.closest("a[href],area[href]"));
   }
 
+  // Framer calls replaceState for the URL it already shows, so a history call is not always a
+  // new page. capturePageview records a path and query once in a row.
   function installSpaPageviews() {
     ["pushState", "replaceState"].forEach(function (method) {
       var original = window.history[method];
+      if (typeof original !== "function") return;
       window.history[method] = function () {
         var result = original.apply(this, arguments);
-        window.setTimeout(capturePageview, 0);
+        followWelcome();
+        window.setTimeout(capturePage, 0);
         return result;
       };
     });
-    window.addEventListener("popstate", capturePageview);
+    listen(window, "popstate", function () { followWelcome(); capturePage(); }, false);
   }
 
   function loadSdk() {
@@ -336,7 +401,7 @@
       defaults: config.defaults,
       respect_dnt: true,
       disable_capture_url_hashes: true,
-      property_denylist: ["$current_url", "$initial_current_url", "$referrer", "$initial_referrer"],
+      property_denylist: sdkUrlProperties.concat(sdkReferrerProperties),
       opt_out_capturing_by_default: true,
       capture_pageview: false,
       capture_pageleave: false,
@@ -357,7 +422,7 @@
         if (consent() === "granted" && !privacySignal()) {
           client.opt_in_capturing();
           updateAttribution();
-          capturePageview();
+          capturePage();
           // The client knows `visitor` only now.
           decorateAll();
         } else {
@@ -365,8 +430,6 @@
         }
       },
     });
-    installSpaPageviews();
-    document.addEventListener("click", function (event) { captureAnnotatedClick(event.target); });
   }
 
   // The banner, its settings button, the `consent` URL parameter, and the links to suplex.sh
@@ -379,11 +442,13 @@
       if (privacySignal()) return;
       updateAttribution();
       if (!started) loadSdk();
-      else if (posthog) { posthog.opt_in_capturing(); capturePageview(); }
+      else if (posthog) { posthog.opt_in_capturing(); capturePage(); }
       decorateAll();
       return;
     }
     storageRemove(config.attributionStorageKey);
+    // A later grant records the page that is open then.
+    lastPageview = null;
     if (posthog) { posthog.opt_out_capturing(); }
     decorateAll();
   }
@@ -424,6 +489,11 @@
   ["click", "auxclick", "contextmenu", "submit"].forEach(function (type) {
     listen(window, type, decorateEvent, true);
   });
+  // CTA and download clicks, registered once. The listener captures nothing without consent.
+  listen(window, "click", function (event) { captureAnnotatedClick(event.target); }, true);
+
+  followWelcome();
+  installSpaPageviews();
 
   // A stored choice is not replayed by the consent script, so a returning visitor starts here.
   if (allowed()) followConsent("granted");

@@ -44,6 +44,14 @@ keeps the last fetched base, and the agent or script can fetch again. The
 prompt gets a short preamble that names the worktree and tells the agent to
 publish with `git push HEAD:<base branch>`.
 
+The agent and the script run in a non-interactive login shell, so the login
+profile applies but `.bashrc` and `.zshrc` do not. Many tool installers add
+their directory to PATH only in such an rc file. Before the agent or script,
+the command line appends each well-known per-user tool directory (for example
+`~/.local/bin`, `~/.cargo/bin`, `~/.fly/bin`, and the mise shims; the list is
+`USER_TOOL_DIRECTORIES` in `shell.rs`) that exists and is not on PATH yet. It
+sources no rc file, so no alias or shell function reaches the run.
+
 The `pull_request_tasks` runner reads open pull requests from GitHub when the
 run starts, through the same discovery as the task source picker. Pull requests
 that open after the start dialog loads are included unless you exclude them.

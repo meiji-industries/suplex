@@ -18,8 +18,9 @@ exitCode: number | null,
  */
 endedAt: string | null, 
 /**
- * A short failure summary: the exit code and the last output line of a
- * failed command, why a run stopped or has no result, or the failed task
- * outcomes. None when nothing failed.
+ * A short failure summary derived at read time: the exit code (or the
+ * signal) of a failed command, why a run stopped or has no result, or the
+ * failed task outcomes. A single-run agent read also adds the last output
+ * line of a failed command. None when nothing failed.
  */
 error: string | null, };

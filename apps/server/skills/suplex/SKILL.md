@@ -571,8 +571,9 @@ after the command, so `live` can stay `true` after the result. `unknown` means
 Suplex has no result and no open terminal, for example an older run or a host
 restart: never read it as success. A `task` or `pull_request_tasks` run is
 `started` or `failed`, with no exit code; read each task in `outcomes`. `error`
-is a short failure summary, such as the exit code and the last output line, or
-`null` when nothing failed.
+is a short failure summary, such as the exit code, or `null` when nothing
+failed; reading one run (`client.get_move_run`) also adds the last output
+line of a failed command.
 
 To wait for a run, read it again every few seconds until `status` is not
 `running` (`client.wait_move_run` does this), then read `exitCode` and the

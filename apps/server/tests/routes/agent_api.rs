@@ -1036,6 +1036,10 @@ pub(crate) mod tests {
         assert_eq!((&failed["status"], &failed["exitCode"], &failed["live"]), (&json!("failed"), &json!(1), &json!(true)), "{failed}");
         assert!(failed["endedAt"].is_string());
         assert_eq!(failed["error"], "The command exited with code 1. Last output line: checking", "{failed}");
+        // A list derives the summary without reading output.
+        let (_, runs) = agent.call(reqwest::Method::GET, &format!("/api/agent/moves/{move_id}/runs"), None).await;
+        let listed = runs["runs"].as_array().unwrap().iter().find(|run| run["id"] == json!(last)).unwrap();
+        assert_eq!(listed["error"], "The command exited with code 1", "{listed}");
         let exited = read_until(&agent, &format!("/api/agent/move-runs/{explicit}"), |body| body["live"] == json!(false)).await;
         assert_eq!((&exited["status"], &exited["exitCode"]), (&json!("failed"), &json!(7)), "{exited}");
         assert_eq!(exited["error"], "The command exited with code 7. Last output line: checking", "{exited}");
@@ -1288,6 +1292,38 @@ pub(crate) mod tests {
             assert_eq!((status, body["code"].as_str()), (400, Some("request_invalid")), "{invalid} {body}");
         }
         agent.server.state.host_terminals.close_all().await;
+    }
+
+    #[tokio::test]
+    async fn a_cursor_taken_live_continues_in_the_saved_output() {
+        let agent = agent().await;
+        grant_moves(&agent);
+        grant_transcripts(&agent);
+        let started = start_script(&agent, "Long", "echo first-part; while [ ! -f .release ]; do sleep 0.05; done; seq 1 2500; echo done-part").await;
+        let run_id = started["id"].as_str().unwrap();
+        let (_, live) = output_until(&agent, run_id, None, |line| line == "first-part").await;
+        assert_eq!(live["source"], "terminal", "{live}");
+        let cursor = live["nextCursor"].as_u64().unwrap();
+        std::fs::write(agent.root.join("worktrees").join(format!("move-{run_id}")).join(".release"), "").unwrap();
+        run_until(&agent, run_id, |run| run["status"] == "succeeded").await;
+        // Stop answers after the terminal's output is saved.
+        let (status, _) = agent.call(reqwest::Method::DELETE, &format!("/api/agent/move-runs/{run_id}/terminal"), None).await;
+        assert_eq!(status, 204);
+        let path = format!("/api/agent/move-runs/{run_id}/transcript?cursor={cursor}&limit=1000");
+        let (status, first) = agent.call(reqwest::Method::GET, &path, None).await;
+        assert_eq!((status, &first["source"], &first["live"]), (200, &json!("saved"), &json!(false)), "{first}");
+        // More lines were printed than are kept: the gap is reported, not hidden.
+        let dropped = first["droppedLines"].as_u64().unwrap();
+        assert!(dropped > 0 && first["cursor"].as_u64().unwrap() == cursor + dropped, "{first}");
+        let (lines, last) = output_from(&agent, run_id, first["cursor"].as_u64(), Some(1000)).await;
+        assert_eq!(last["nextCursor"].as_u64().unwrap(), cursor + dropped + lines.len() as u64, "{last}");
+        assert!(!lines.iter().any(|line| line == "first-part"), "{lines:?}");
+        let numbers = lines.iter().filter_map(|line| line.parse::<u32>().ok()).collect::<Vec<_>>();
+        let kept = numbers.first().copied().unwrap();
+        assert_eq!(u64::from(kept), dropped + 1, "the first kept number follows the dropped lines");
+        assert_eq!(numbers, (kept..=2500).collect::<Vec<_>>());
+        let done = lines.iter().position(|line| line == "done-part").unwrap();
+        assert_eq!(lines[done - 1], "2500");
     }
 
     #[tokio::test]

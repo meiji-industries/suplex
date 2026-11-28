@@ -340,7 +340,27 @@ pub fn agent_run(
     run_id: &str,
     terminals: &HostTerminals,
 ) -> Result<MoveRunResponse, Box<dyn Error + Send + Sync>> {
-    agent_run_record(database, principal, run_id).map(|run| observed(terminals, run))
+    let run = observed(terminals, agent_run_record(database, principal, run_id)?);
+    with_last_line(database, run)
+}
+
+/// A failed terminal run's `error` with the last complete output line saved
+/// in its transcript. Only a single-run read adds it; lists state the exit
+/// code alone.
+fn with_last_line(
+    database: &SuplexDatabase,
+    mut run: MoveRunResponse,
+) -> Result<MoveRunResponse, Box<dyn Error + Send + Sync>> {
+    if run.status != MoveRunStatus::Failed || !in_terminal(run.runner) {
+        return Ok(run);
+    }
+    let line = saved_output(database, &run.id)?
+        .as_ref()
+        .and_then(|plain| plain.last_line().map(summary_line));
+    if let (Some(error), Some(line)) = (run.error.as_mut(), line) {
+        error.push_str(&format!(". Last output line: {line}"));
+    }
+    Ok(run)
 }
 
 /// One run as stored, after the live grant checks.
@@ -483,29 +503,37 @@ pub fn agent_output(
     })
 }
 
-/// The plain text saved when the command or the terminal ended. A run saved
-/// before the plain-text log reads its terminal replay instead.
+/// The plain text saved in the run's transcript when the command or the
+/// terminal ended. A transcript saved without it, by an older version, reads
+/// as plain text from its terminal replay.
 fn saved_output(
     database: &SuplexDatabase,
     run_id: &str,
 ) -> Result<Option<crate::terminals::plain::PlainText>, Box<dyn Error + Send + Sync>> {
-    let (output, transcript): (Option<String>, Option<String>) = database.connection().query_row(
-        "SELECT output_json, transcript_json FROM suplex_move_runs WHERE id = ?1",
+    let stored: Option<String> = database.connection().query_row(
+        "SELECT transcript_json FROM suplex_move_runs WHERE id = ?1",
         [run_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| row.get(0),
     )?;
-    if let Some(output) = output {
-        return Ok(Some(serde_json::from_str(&output)?));
-    }
-    let Some(transcript) = transcript else {
+    let Some(stored) = stored else {
         return Ok(None);
     };
-    let transcript: MoveRunTranscript = serde_json::from_str(&transcript)?;
-    Ok(Some(crate::terminals::plain::from_replay(
-        transcript.cols,
-        transcript.rows,
-        transcript.output.as_bytes(),
-    )))
+    let stored: StoredTranscript = serde_json::from_str(&stored)?;
+    Ok(Some(stored.plain.unwrap_or_else(|| {
+        crate::terminals::plain::from_replay(stored.cols, stored.rows, stored.output.as_bytes())
+    })))
+}
+
+/// The `transcript_json` document: the browser's `MoveRunTranscript` and, for
+/// agents, the plain-text log under `plain`. The browser route reads only the
+/// first three keys.
+#[derive(Serialize, Deserialize)]
+struct StoredTranscript {
+    cols: u16,
+    rows: u16,
+    output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plain: Option<crate::terminals::plain::PlainText>,
 }
 
 /// Whether a runner opens a host terminal.
@@ -612,9 +640,10 @@ pub struct MoveRunResponse {
     pub exit_code: Option<i32>,
     /// When a terminal run's command ended. The terminal can stay open after.
     pub ended_at: Option<String>,
-    /// A short failure summary: the exit code and the last output line of a
-    /// failed command, why a run stopped or has no result, or the failed task
-    /// outcomes. None when nothing failed.
+    /// A short failure summary derived at read time: the exit code (or the
+    /// signal) of a failed command, why a run stopped or has no result, or the
+    /// failed task outcomes. A single-run agent read also adds the last output
+    /// line of a failed command. None when nothing failed.
     pub error: Option<String>,
 }
 
@@ -702,7 +731,7 @@ fn stored_move(row: &Row<'_>) -> rusqlite::Result<StoredMove> {
     })
 }
 
-const RUN_COLUMNS: &str = "SELECT r.id, r.move_id, r.move_name, r.runner, r.prompt, r.inputs_json, r.excluded_pull_requests_json, r.outcomes_json, COALESCE(u.display_name, a.name), COALESCE(r.started_by_user_id, r.started_by_external_agent_id), r.started_at, r.ended_at, r.exit_code, r.result, r.error FROM suplex_move_runs r LEFT JOIN suplex_users u ON u.id = r.started_by_user_id LEFT JOIN suplex_agents a ON a.id = r.started_by_external_agent_id";
+const RUN_COLUMNS: &str = "SELECT r.id, r.move_id, r.move_name, r.runner, r.prompt, r.inputs_json, r.excluded_pull_requests_json, r.outcomes_json, COALESCE(u.display_name, a.name), COALESCE(r.started_by_user_id, r.started_by_external_agent_id), r.started_at, r.ended_at, r.exit_code, r.result FROM suplex_move_runs r LEFT JOIN suplex_users u ON u.id = r.started_by_user_id LEFT JOIN suplex_agents a ON a.id = r.started_by_external_agent_id";
 
 type RunRow = (
     String,
@@ -719,7 +748,6 @@ type RunRow = (
     Option<String>,
     Option<i32>,
     Option<MoveRunStatus>,
-    Option<String>,
 );
 
 fn run_row(row: &Row<'_>) -> rusqlite::Result<RunRow> {
@@ -738,7 +766,6 @@ fn run_row(row: &Row<'_>) -> rusqlite::Result<RunRow> {
         row.get(11)?,
         row.get(12)?,
         row.get(13)?,
-        row.get(14)?,
     ))
 }
 
@@ -758,7 +785,6 @@ fn run_response(
         ended_at,
         exit_code,
         result,
-        stored_error,
     ): RunRow,
 ) -> Result<MoveRunResponse, Box<dyn Error + Send + Sync>> {
     let outcomes: Vec<MoveOutcome> = serde_json::from_str(&outcomes)?;
@@ -788,7 +814,7 @@ fn run_response(
         started_by_id,
         started_at,
         live: false,
-        error: run_error(status, stored_error, &outcomes),
+        error: run_error(runner, status, exit_code, &outcomes),
         outcomes,
         status,
         exit_code,
@@ -808,12 +834,16 @@ fn summary_line(line: &str) -> String {
     format!("{kept}…")
 }
 
-/// The failure summary of a run as stored, before `observed`. A terminal run
-/// keeps the summary recorded with its result; one without a result has its
-/// reason. A task runner summarizes its failed outcomes.
+/// The failure summary of a run, derived from its stored result, before
+/// `observed`. A failed command names its exit code or the signal, a stopped
+/// run says Suplex closed the terminal, an unknown run that nothing recorded a
+/// result, and a failed task run counts its failed outcomes. None when
+/// nothing failed. A single-run read adds the last output line
+/// ([`with_last_line`]).
 fn run_error(
+    runner: MoveRunner,
     status: MoveRunStatus,
-    stored: Option<String>,
+    exit_code: Option<i32>,
     outcomes: &[MoveOutcome],
 ) -> Option<String> {
     match status {
@@ -821,7 +851,13 @@ fn run_error(
             "No result was recorded and the terminal is gone. Suplex may have restarted while the command ran"
                 .to_owned(),
         ),
-        MoveRunStatus::Failed if outcomes.is_empty() => stored,
+        MoveRunStatus::Stopped => {
+            Some("Suplex closed the terminal before the command ended".to_owned())
+        }
+        MoveRunStatus::Failed if in_terminal(runner) => Some(match exit_code {
+            Some(code) => format!("The command exited with code {code}"),
+            None => "A signal ended the command".to_owned(),
+        }),
         MoveRunStatus::Failed => {
             let failed = outcomes
                 .iter()
@@ -838,31 +874,7 @@ fn run_error(
                 summary_line(reason)
             ))
         }
-        MoveRunStatus::Stopped => stored,
         MoveRunStatus::Running | MoveRunStatus::Succeeded | MoveRunStatus::Started => None,
-    }
-}
-
-/// The summary recorded with a terminal run's result. A failure names its
-/// exit code and the last output line.
-fn result_error(
-    result: MoveRunStatus,
-    code: Option<i32>,
-    plain: Option<&crate::terminals::plain::PlainText>,
-) -> Option<String> {
-    let last = plain
-        .and_then(crate::terminals::plain::PlainText::last_line)
-        .map(|line| format!(". Last output line: {}", summary_line(line)))
-        .unwrap_or_default();
-    match (result, code) {
-        (MoveRunStatus::Stopped, _) => {
-            Some("Suplex closed the terminal before the command ended".to_owned())
-        }
-        (MoveRunStatus::Failed, Some(code)) => {
-            Some(format!("The command exited with code {code}{last}"))
-        }
-        (MoveRunStatus::Failed, None) => Some(format!("A signal ended the command{last}")),
-        _ => None,
     }
 }
 
@@ -1099,11 +1111,10 @@ pub(crate) fn record_end(
     run_id: &str,
     result: MoveRunStatus,
     exit_code: Option<i32>,
-    error: Option<String>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     database.connection().execute(
-        "UPDATE suplex_move_runs SET ended_at = ?1, exit_code = ?2, result = ?3, error = ?4 WHERE id = ?5 AND result IS NULL",
-        params![now_millis_rfc3339(), exit_code, result, error, run_id],
+        "UPDATE suplex_move_runs SET ended_at = ?1, exit_code = ?2, result = ?3 WHERE id = ?4 AND result IS NULL",
+        params![now_millis_rfc3339(), exit_code, result, run_id],
     )?;
     Ok(())
 }
@@ -1586,10 +1597,8 @@ pub(crate) fn open_terminal_run(
         .with_plain_log()
         .with_command_exit(exit_file, move |code, transcript| {
             // The login shell stays open; the run's own command ended.
-            let result = command_result(code);
-            let error = result_error(result, Some(code), transcript.plain.as_ref());
             if let Err(error) = ending.with_database(|database| {
-                record_end(database, &ended_run, result, Some(code), error)?;
+                record_end(database, &ended_run, command_result(code), Some(code))?;
                 save_transcript(database, &ended_run, transcript)
             }) {
                 eprintln!("Suplex could not record the move run result: {error}");
@@ -1603,9 +1612,8 @@ pub(crate) fn open_terminal_run(
                 Some(code) => command_result(code),
                 None => MoveRunStatus::Failed,
             };
-            let error = result_error(result, exit.code, exit.transcript.plain.as_ref());
             if let Err(error) = saving.with_database(|database| {
-                record_end(database, &saved_run, result, exit.code, error)?;
+                record_end(database, &saved_run, result, exit.code)?;
                 save_transcript(database, &saved_run, exit.transcript)
             }) {
                 eprintln!("Suplex could not save the move run transcript: {error}");
@@ -1638,31 +1646,25 @@ pub(crate) fn result_file(
     Ok(directory.join(format!("{run_id}.exit")))
 }
 
+/// Saves the terminal's replay and its plain-text log in `transcript_json`.
+/// The log keeps its line numbers, so a cursor taken while the terminal was
+/// open continues in the saved text.
 pub(crate) fn save_transcript(
     database: &SuplexDatabase,
     run_id: &str,
     transcript: crate::terminals::host::Transcript,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let plain = transcript
-        .plain
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()?;
-    let stored = stored_transcript(transcript);
-    // A run without a plain-text log keeps the output it saved before.
-    database.connection().execute(
-        "UPDATE suplex_move_runs SET transcript_json = ?1, output_json = COALESCE(?2, output_json) WHERE id = ?3",
-        params![serde_json::to_string(&stored)?, plain, run_id],
-    )?;
-    Ok(())
-}
-
-fn stored_transcript(transcript: crate::terminals::host::Transcript) -> MoveRunTranscript {
-    MoveRunTranscript {
+    let stored = StoredTranscript {
         cols: transcript.cols,
         rows: transcript.rows,
         output: String::from_utf8_lossy(&transcript.output).into_owned(),
-    }
+        plain: transcript.plain,
+    };
+    database.connection().execute(
+        "UPDATE suplex_move_runs SET transcript_json = ?1 WHERE id = ?2",
+        params![serde_json::to_string(&stored)?, run_id],
+    )?;
+    Ok(())
 }
 
 /// The saved terminal of a run whose command or terminal ended. A browser

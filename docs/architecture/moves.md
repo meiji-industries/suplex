@@ -206,19 +206,23 @@ private file, `runtime/move-results/<run>.exit` next to the database
 (`moves::result_file`), before the login shell after it starts
 (`shell::script`, `shell::command`). The host terminal looks for the file every
 200 ms and once more when the process ends (`Spec::with_command_exit`), with or
-without a viewer, and removes it. `record_end` stores `ended_at`, `exit_code`,
-`result`, and `error` once; a later end keeps the first result. When the
+without a viewer, and removes it. `record_end` stores `ended_at`, `exit_code`, and
+`result` once; a later end keeps the first result. When the
 terminal ends first, `with_exit` records the process exit: `stopped` when
 Suplex closed it, else the exit code. A script that runs `exit N` ends the
 terminal with that code. The login shell after a command keeps the directory
 and variables the command left. Stop and archive answer after the result is
 recorded (`HostTerminals::close_and_wait`).
 
-**Error.** `error` is recorded with the result: for a failed command its exit
-code (or the signal) and its last complete output line from the plain-text
-log, and for a stopped run that Suplex closed the terminal first. An `unknown`
-run says that no result was recorded, and a failed task run counts its failed
-outcomes and gives the first reason. A `running` run has none.
+**Error.** `error` is not stored. `run_error` derives it at read time from the
+result and the exit code: a failed command names its exit code (or the
+signal), a stopped run says that Suplex closed the terminal first, an
+`unknown` run says that no result was recorded, and a failed task run counts
+its failed outcomes and gives the first reason. A `running`, `succeeded`, or
+`started` run has none. A single-run read (`GET /api/agent/move-runs/{id}`,
+`moves::agent_run`) adds the last complete output line from the saved plain
+text (`with_last_line`); lists, `lastRun`, the start response, and the browser
+routes state the exit code alone.
 
 ### Output
 
@@ -236,9 +240,11 @@ cut at 4,000 characters, numbered from the start of the output.
   `live`, `status`, and `source`. Pages have up to `limit` lines (default 200,
   at most 1,000) and about 60,000 bytes. While the terminal is in the registry,
   also while it closes, the page comes from the live log
-  (`HostTerminals::plain_page`); after that from `output_json`, saved when the
-  command ends and again when the terminal ends. A run saved
-  before the log reads its replay through `plain::from_replay`. A `task` or
+  (`HostTerminals::plain_page`); after that from the `plain` key of
+  `transcript_json`, saved when the command ends and again when the terminal
+  ends. The saved log keeps its line numbers, so a cursor taken while the run
+  was live continues in the saved text. A transcript saved without the key
+  reads its replay through `plain::from_replay`, numbered from 0. A `task` or
   `pull_request_tasks` run, or a terminal run with no saved output, returns 404.
 - **Browser.** Unchanged: the run view shows the live terminal or the saved
   replay.
@@ -249,8 +255,9 @@ cut at 4,000 characters, numbered from the start of the output.
 - **Transcript.** When the command ends, and again when the terminal process
   ends for any reason, the host gives the screen and scrollback (up to 2,000
   lines) to the run. Suplex stores it in `transcript_json` as
-  `{cols, rows, output}`, and the plain-text log in `output_json` as
-  `{first, lines, partial}`. `HostTerminals::close` keeps the closing terminal
+  `{cols, rows, output, plain}`, where `plain` is the plain-text log
+  `{first, lines, partial}`. The browser reads only `cols`, `rows`, and
+  `output`. `HostTerminals::close` keeps the closing terminal
   in the registry, not live, until its exit is saved, so its output stays
   readable in between.
   `GET /api/move-runs/{id}/transcript` returns it, or 404 when there is none.
@@ -288,7 +295,7 @@ the move. Browser types come from `apps/web/contracts/generated`
 | Table | Columns | Migrations |
 | --- | --- | --- |
 | `suplex_moves` | `id`, `company_id`, `project_id`, `name`, `prompt`, `runner` (`prompt`, `script`, `pull_request_tasks`, `task`), `profile_id` (null on profile delete), `confirm`, `workflow`, `delivery_target`, `run_project_tests`, `visual_evidence`, `created_by_user_id`, timestamps. Unique `(project_id, name)`. | `20261001003021651_add_moves`, `20261001014053320_run_moves_in_a_shell`, `20261001030651655_move_run_types_and_providers`, `20261005000102976_task_moves` |
-| `suplex_move_runs` | `id`, `move_id`, `company_id`, `project_id`, `move_name`, `runner`, `prompt`, `inputs_json`, `excluded_pull_requests_json`, `outcomes_json`, `started_by_user_id`, `started_at`, `idempotency_key`, `archived_at`, `transcript_json`, `ended_at`, `exit_code`, `result` (`succeeded`, `failed`, `stopped`), `error`, `output_json`. Unique `(move_id, idempotency_key)`. | `20261001003021651_add_moves`, `20261001021153679_archive_move_runs`, `20261001021832268_save_move_run_transcripts`, `20261128160410478_record_move_run_results`, `20261128174814099_move_run_output` |
+| `suplex_move_runs` | `id`, `move_id`, `company_id`, `project_id`, `move_name`, `runner`, `prompt`, `inputs_json`, `excluded_pull_requests_json`, `outcomes_json`, `started_by_user_id`, `started_at`, `idempotency_key`, `archived_at`, `transcript_json`, `ended_at`, `exit_code`, `result` (`succeeded`, `failed`, `stopped`). Unique `(move_id, idempotency_key)`. | `20261001003021651_add_moves`, `20261001021153679_archive_move_runs`, `20261001021832268_save_move_run_transcripts`, `20261128160410478_record_move_run_results` |
 
 `20261001030651655` rebuilds `suplex_moves` to change its runner CHECK. It
 renames the `shell` runner to `prompt` in moves and in run history. Migrations

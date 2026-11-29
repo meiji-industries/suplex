@@ -283,6 +283,18 @@ class SuplexClient:
         """The host health snapshot. Needs the administrator's system health grant."""
         return self.call("GET", "/api/agent/health")
 
+    def update_status(self, check: bool = False) -> dict:
+        """The host update state, whether this agent can apply it, and the tasks a restart affects.
+        check=True asks for the latest version now; Suplex ignores it while an update applies."""
+        return self.call("GET", "/api/agent/update?check=true" if check else "/api/agent/update")
+
+    def apply_update(self, key: str | None = None, allow_active_tasks: bool = False) -> dict:
+        """Apply the pending host update. Needs the administrator's apply update grant. A new key asks for a new
+        update; the same key returns the same result with the current progress. Ask the person you work for
+        before allow_active_tasks=True: the restart interrupts active tasks."""
+        payload = {"idempotencyKey": key or f"update-{os.urandom(12).hex()}", "allowActiveTasks": allow_active_tasks}
+        return self.call("POST", "/api/agent/update", payload, expect=(200, 202))
+
     # Moves. Served only when an administrator granted this agent Move access.
 
     def list_moves(self, project_id: str) -> dict:
@@ -438,6 +450,12 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("projects", help="granted projects with their defaults (the projects of whoami)")
     commands.add_parser("capabilities", help="commands and records this agent can use")
     commands.add_parser("health", help="the host health snapshot; needs the system health grant")
+    updates = commands.add_parser("update", help="read or apply the host update").add_subparsers(dest="action", metavar="ACTION", required=True, parser_class=_Parser)
+    sub = updates.add_parser("status", help="the host update state and the tasks a restart affects")
+    sub.add_argument("--check", action="store_true", help="ask for the latest version now")
+    sub = updates.add_parser("apply", help="apply the pending host update; needs the apply update grant")
+    sub.add_argument("--allow-active-tasks", action="store_true", help="restart while tasks are active; only when the person asked")
+    sub.add_argument("--key", help="idempotency key; send it again to read the same result; new when omitted")
     for name in ("workflows", "templates"):
         sub = commands.add_parser(name, help=f"list {name} for a project")
         sub.add_argument("--project", required=True)
@@ -565,6 +583,10 @@ def dispatch(client: SuplexClient, args: argparse.Namespace, stdin=None):
         return client.capabilities()
     if command == "health":
         return client.get_system_health()
+    if command == "update":
+        if action == "status":
+            return client.update_status(check=args.check)
+        return client.apply_update(key=args.key, allow_active_tasks=args.allow_active_tasks)
     if command == "workflows":
         return client.list_workflows(args.project)
     if command == "templates":
@@ -715,6 +737,9 @@ def _self_check() -> None:
     client.list_profiles(role="worker", project_id="p 1")
     client.update_project_agents("p/1", "2026-01-01T00:00:00.000Z", key="k", rootProfileId="r")
     client.get_system_health()
+    client.update_status()
+    client.update_status(check=True)
+    client.apply_update(key="u-1")
     client.update_move("m1", "u1", confirm=False)
     assert [(method, path) for method, path, _ in seen] == [
         ("GET", "/api/agent/tasks/t%201/turns?limit=5&cursor=c"),
@@ -723,8 +748,12 @@ def _self_check() -> None:
         ("GET", "/api/agent/profiles?includeArchived=false&role=worker&projectId=p+1"),
         ("PATCH", "/api/agent/projects/p%2F1/agents"),
         ("GET", "/api/agent/health"),
+        ("GET", "/api/agent/update"),
+        ("GET", "/api/agent/update?check=true"),
+        ("POST", "/api/agent/update"),
         ("PATCH", "/api/agent/moves/m1"),
     ], seen
+    assert seen[-2][2] == {"idempotencyKey": "u-1", "allowActiveTasks": False}, "an apply sends its key and allowActiveTasks"
     assert seen[-1][2] == {"confirm": False, "updatedAt": "u1"}, "a Move toggle sends only confirm and the revision"
 
     # wait_move_run reads the run until its status is not running.
@@ -771,6 +800,9 @@ def _self_check() -> None:
         (["me"], "GET", "/api/agent/me", None),
         (["capabilities"], "GET", "/api/agent/capabilities", None),
         (["health"], "GET", "/api/agent/health", None),
+        (["update", "status"], "GET", "/api/agent/update", None),
+        (["update", "status", "--check"], "GET", "/api/agent/update?check=true", None),
+        (["update", "apply", "--allow-active-tasks", "--key", "k"], "POST", "/api/agent/update", {"idempotencyKey": "k", "allowActiveTasks": True}),
         (["workflows", "--project", "p1"], "GET", "/api/agent/workflows?projectId=p1", None),
         (["templates", "--project", "p1"], "GET", "/api/agent/templates?projectId=p1", None),
         (["profiles", "--role", "root"], "GET", "/api/agent/profiles?includeArchived=false&role=root", None),

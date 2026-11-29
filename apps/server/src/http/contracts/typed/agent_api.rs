@@ -270,6 +270,23 @@ pub struct ProjectAgentsBody {
     pub alt_profile_id: Option<String>,
 }
 
+/// `GET /api/agent/update`: `check` asks the owning system for the latest
+/// version now. Suplex ignores it while an update is applying.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentUpdateQuery {
+    pub check: bool,
+}
+
+/// `POST /api/agent/update`: apply the pending host update once per key.
+/// `allowActiveTasks` lets the restart interrupt active tasks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentUpdateApplyBody {
+    pub idempotency_key: String,
+    pub allow_active_tasks: bool,
+}
+
 /// A tool call's `projectId` with the arguments of the matching HTTP body.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -593,6 +610,23 @@ impl Contract for ProfileListQuery {
             .opt("role", choice::<SessionKind>)
             .or("includeArchived", json!(false), query_flag)
             .opt("projectId", text(1, 128))
+            .strict()
+    }
+}
+
+impl Contract for AgentUpdateQuery {
+    fn schema(input: Option<&Value>) -> ContractResult<Value> {
+        Fields::new(input)?
+            .or("check", json!(false), query_flag)
+            .strict()
+    }
+}
+
+impl Contract for AgentUpdateApplyBody {
+    fn schema(input: Option<&Value>) -> ContractResult<Value> {
+        Fields::new(input)?
+            .req("idempotencyKey", trimmed(1, 128))
+            .or("allowActiveTasks", json!(false), flag)
             .strict()
     }
 }

@@ -1,3 +1,4 @@
+pub mod agent_update;
 pub mod app_update;
 pub mod archive_update;
 pub mod artifacts;

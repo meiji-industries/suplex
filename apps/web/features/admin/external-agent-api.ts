@@ -32,6 +32,11 @@ export function setExternalAgentSystemHealthGrant(agentId: string, granted: bool
   return readJsonUnchecked<ExternalAgentResult>(`${agentPath(agentId)}/system-health-grant`, { method: "PUT", body: JSON.stringify({ granted }) });
 }
 
+/** Let the agent apply Suplex updates to this host, or stop it. */
+export function setExternalAgentApplyUpdateGrant(agentId: string, granted: boolean): Promise<ExternalAgentResult> {
+  return readJsonUnchecked<ExternalAgentResult>(`${agentPath(agentId)}/apply-update-grant`, { method: "PUT", body: JSON.stringify({ granted }) });
+}
+
 /** Revocation answers 204 with no body. */
 export async function revokeExternalAgent(agentId: string): Promise<void> {
   await readJson(`${agentPath(agentId)}/revoke`, { method: "POST", body: "{}" });

@@ -222,6 +222,569 @@
         }
       }
     },
+    "/api/agent/update": {
+      "get": {
+        "operationId": "getAgentApiUpdateStatus",
+        "summary": "Read the host update state",
+        "description": "Returns the version that runs now, the latest version or revision, whether an update is pending, whether this agent can apply it and why not, the progress or outcome of the update, and the tasks a restart affects. Every paired agent can read it. check=true asks the owning system (the Git remote or the release feed) now; Suplex ignores it while an update applies, so a check never changes an update in progress. cannotApplyReason is no_installation, packaged (the desktop app updates this host), not_supervised, or grant_required (the administrator grant Apply Suplex updates is off). The response has Cache-Control: private, no-store.",
+        "security": [
+          {
+            "AgentApiBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "check",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The host update state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "currentVersion": {
+                      "type": "string"
+                    },
+                    "currentRevision": {
+                      "type": "string",
+                      "nullable": true
+                    },
+                    "latestVersion": {
+                      "type": "string",
+                      "nullable": true,
+                      "description": "The latest published version, for a host that installs releases."
+                    },
+                    "latestRevision": {
+                      "type": "string",
+                      "nullable": true,
+                      "description": "The latest remote revision, for a host that runs a checkout."
+                    },
+                    "updatePending": {
+                      "type": "boolean"
+                    },
+                    "canApply": {
+                      "type": "boolean",
+                      "description": "True when this agent can apply an update to this host now."
+                    },
+                    "cannotApplyReason": {
+                      "type": "string",
+                      "nullable": true,
+                      "enum": [
+                        "no_installation",
+                        "packaged",
+                        "not_supervised",
+                        "grant_required",
+                        null
+                      ]
+                    },
+                    "cannotApplyMessage": {
+                      "type": "string",
+                      "nullable": true
+                    },
+                    "checkError": {
+                      "type": "string",
+                      "nullable": true,
+                      "description": "Why the last check for an update failed."
+                    },
+                    "progress": {
+                      "type": "object",
+                      "description": "The progress of the update that applies now, or the outcome of the last update that an agent started. failed has the reason in error.",
+                      "properties": {
+                        "phase": {
+                          "type": "string",
+                          "enum": [
+                            "idle",
+                            "started",
+                            "restarting",
+                            "done",
+                            "failed"
+                          ]
+                        },
+                        "step": {
+                          "type": "string",
+                          "nullable": true,
+                          "description": "The update step while it applies, such as fetch, merge, install, build, stop, start, or restart."
+                        },
+                        "message": {
+                          "type": "string",
+                          "nullable": true
+                        },
+                        "error": {
+                          "type": "string",
+                          "nullable": true,
+                          "description": "Why the update failed."
+                        },
+                        "targetVersion": {
+                          "type": "string",
+                          "nullable": true
+                        },
+                        "targetRevision": {
+                          "type": "string",
+                          "nullable": true
+                        },
+                        "requestedAt": {
+                          "type": "string",
+                          "nullable": true,
+                          "description": "When an agent started the update that this progress describes."
+                        }
+                      },
+                      "required": [
+                        "phase",
+                        "step",
+                        "message",
+                        "error",
+                        "targetVersion",
+                        "targetRevision",
+                        "requestedAt"
+                      ]
+                    },
+                    "activeTasks": {
+                      "type": "object",
+                      "description": "Active and waiting tasks on the host, read from the task store now. A restart interrupts them. Only tasks in the agent's granted projects have details; otherCount counts the others.",
+                      "properties": {
+                        "tasks": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "title": {
+                                "type": "string"
+                              },
+                              "status": {
+                                "type": "string",
+                                "enum": [
+                                  "active",
+                                  "waiting_human"
+                                ]
+                              },
+                              "projectId": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "title",
+                              "status",
+                              "projectId"
+                            ]
+                          }
+                        },
+                        "otherCount": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "total": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      },
+                      "required": [
+                        "tasks",
+                        "otherCount",
+                        "total"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "currentVersion",
+                    "currentRevision",
+                    "latestVersion",
+                    "latestRevision",
+                    "updatePending",
+                    "canApply",
+                    "cannotApplyReason",
+                    "cannotApplyMessage",
+                    "checkError",
+                    "progress",
+                    "activeTasks"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication failed"
+          }
+        }
+      },
+      "post": {
+        "operationId": "applyAgentApiUpdate",
+        "summary": "Apply the pending host update",
+        "description": "Applies the pending Suplex update to this host through the same update path as the Suplex settings page. Needs the administrator grant Apply Suplex updates, read on each request; GET /api/agent/me reports it as applyUpdateGrant. Suplex checks for an update first: with no pending update the response is 200 with outcome no_update, and nothing restarts. While an update applies, the response is 200 with outcome already_applying and its progress; Suplex does not start a second update. A restart interrupts active tasks: when there are any and allowActiveTasks is not true, the response is 409 active_tasks_running with activeTasks, and nothing starts. Otherwise the response is 202 with outcome started, the target version or revision, and the active tasks. A repeated idempotencyKey returns the stored result with the current progress and never starts a second update, also after the host restarted. Read GET /api/agent/update for the progress: started, restarting, done, or failed with the reason.",
+        "security": [
+          {
+            "AgentApiBearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "idempotencyKey": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "allowActiveTasks": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Apply the update and restart the host while tasks are active."
+                  }
+                },
+                "required": [
+                  "idempotencyKey"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "outcome no_update or already_applying; nothing new started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "outcome": {
+                      "type": "string",
+                      "enum": [
+                        "started",
+                        "no_update",
+                        "already_applying"
+                      ]
+                    },
+                    "idempotencyKey": {
+                      "type": "string"
+                    },
+                    "requestedAt": {
+                      "type": "string"
+                    },
+                    "fromVersion": {
+                      "type": "string"
+                    },
+                    "fromRevision": {
+                      "type": "string",
+                      "nullable": true
+                    },
+                    "targetVersion": {
+                      "type": "string",
+                      "nullable": true
+                    },
+                    "targetRevision": {
+                      "type": "string",
+                      "nullable": true
+                    },
+                    "progress": {
+                      "type": "object",
+                      "description": "The progress of the update that applies now, or the outcome of the last update that an agent started. failed has the reason in error.",
+                      "properties": {
+                        "phase": {
+                          "type": "string",
+                          "enum": [
+                            "idle",
+                            "started",
+                            "restarting",
+                            "done",
+                            "failed"
+                          ]
+                        },
+                        "step": {
+                          "type": "string",
+                          "nullable": true,
+                          "description": "The update step while it applies, such as fetch, merge, install, build, stop, start, or restart."
+                        },
+                        "message": {
+                          "type": "string",
+                          "nullable": true
+                        },
+                        "error": {
+                          "type": "string",
+                          "nullable": true,
+                          "description": "Why the update failed."
+                        },
+                        "targetVersion": {
+                          "type": "string",
+                          "nullable": true
+                        },
+                        "targetRevision": {
+                          "type": "string",
+                          "nullable": true
+                        },
+                        "requestedAt": {
+                          "type": "string",
+                          "nullable": true,
+                          "description": "When an agent started the update that this progress describes."
+                        }
+                      },
+                      "required": [
+                        "phase",
+                        "step",
+                        "message",
+                        "error",
+                        "targetVersion",
+                        "targetRevision",
+                        "requestedAt"
+                      ]
+                    },
+                    "activeTasks": {
+                      "type": "object",
+                      "description": "Active and waiting tasks on the host, read from the task store now. A restart interrupts them. Only tasks in the agent's granted projects have details; otherCount counts the others.",
+                      "properties": {
+                        "tasks": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "title": {
+                                "type": "string"
+                              },
+                              "status": {
+                                "type": "string",
+                                "enum": [
+                                  "active",
+                                  "waiting_human"
+                                ]
+                              },
+                              "projectId": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "title",
+                              "status",
+                              "projectId"
+                            ]
+                          }
+                        },
+                        "otherCount": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "total": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      },
+                      "required": [
+                        "tasks",
+                        "otherCount",
+                        "total"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "outcome",
+                    "idempotencyKey",
+                    "requestedAt",
+                    "fromVersion",
+                    "fromRevision",
+                    "targetVersion",
+                    "targetRevision",
+                    "progress",
+                    "activeTasks"
+                  ]
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "outcome started: the update started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "outcome": {
+                      "type": "string",
+                      "enum": [
+                        "started",
+                        "no_update",
+                        "already_applying"
+                      ]
+                    },
+                    "idempotencyKey": {
+                      "type": "string"
+                    },
+                    "requestedAt": {
+                      "type": "string"
+                    },
+                    "fromVersion": {
+                      "type": "string"
+                    },
+                    "fromRevision": {
+                      "type": "string",
+                      "nullable": true
+                    },
+                    "targetVersion": {
+                      "type": "string",
+                      "nullable": true
+                    },
+                    "targetRevision": {
+                      "type": "string",
+                      "nullable": true
+                    },
+                    "progress": {
+                      "type": "object",
+                      "description": "The progress of the update that applies now, or the outcome of the last update that an agent started. failed has the reason in error.",
+                      "properties": {
+                        "phase": {
+                          "type": "string",
+                          "enum": [
+                            "idle",
+                            "started",
+                            "restarting",
+                            "done",
+                            "failed"
+                          ]
+                        },
+                        "step": {
+                          "type": "string",
+                          "nullable": true,
+                          "description": "The update step while it applies, such as fetch, merge, install, build, stop, start, or restart."
+                        },
+                        "message": {
+                          "type": "string",
+                          "nullable": true
+                        },
+                        "error": {
+                          "type": "string",
+                          "nullable": true,
+                          "description": "Why the update failed."
+                        },
+                        "targetVersion": {
+                          "type": "string",
+                          "nullable": true
+                        },
+                        "targetRevision": {
+                          "type": "string",
+                          "nullable": true
+                        },
+                        "requestedAt": {
+                          "type": "string",
+                          "nullable": true,
+                          "description": "When an agent started the update that this progress describes."
+                        }
+                      },
+                      "required": [
+                        "phase",
+                        "step",
+                        "message",
+                        "error",
+                        "targetVersion",
+                        "targetRevision",
+                        "requestedAt"
+                      ]
+                    },
+                    "activeTasks": {
+                      "type": "object",
+                      "description": "Active and waiting tasks on the host, read from the task store now. A restart interrupts them. Only tasks in the agent's granted projects have details; otherCount counts the others.",
+                      "properties": {
+                        "tasks": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "title": {
+                                "type": "string"
+                              },
+                              "status": {
+                                "type": "string",
+                                "enum": [
+                                  "active",
+                                  "waiting_human"
+                                ]
+                              },
+                              "projectId": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "title",
+                              "status",
+                              "projectId"
+                            ]
+                          }
+                        },
+                        "otherCount": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "total": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      },
+                      "required": [
+                        "tasks",
+                        "otherCount",
+                        "total"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "outcome",
+                    "idempotencyKey",
+                    "requestedAt",
+                    "fromVersion",
+                    "fromRevision",
+                    "targetVersion",
+                    "targetRevision",
+                    "progress",
+                    "activeTasks"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "request_invalid"
+          },
+          "401": {
+            "description": "Authentication failed"
+          },
+          "403": {
+            "description": "apply_update_grant_required: an administrator must turn on Apply Suplex updates for this agent"
+          },
+          "409": {
+            "description": "active_tasks_running with activeTasks; update_apply_unavailable with reason no_installation, packaged, or not_supervised; or idempotency_conflict"
+          },
+          "502": {
+            "description": "update_check_failed with checkError: Suplex could not check for an update"
+          },
+          "503": {
+            "description": "update_apply_failed: Suplex could not start the update"
+          }
+        }
+      }
+    },
     "/api/agent/capabilities": {
       "get": {
         "operationId": "getAgentApiCapabilities",
@@ -243,7 +806,12 @@
                       "type": "string",
                       "enum": [
                         "v1"
-                      ]
+                      ],
+                      "description": "The Agent API version of this document."
+                    },
+                    "serverVersion": {
+                      "type": "string",
+                      "description": "The Suplex version that runs on this host."
                     },
                     "capabilities": {
                       "type": "object",
@@ -348,6 +916,10 @@
                         "projectAgents": {
                           "type": "boolean",
                           "description": "True when an administrator lets this agent change the default agents of its projects."
+                        },
+                        "applyUpdate": {
+                          "type": "boolean",
+                          "description": "True when an administrator lets this agent apply Suplex updates to this host."
                         }
                       },
                       "required": [
@@ -357,7 +929,8 @@
                         "delivery",
                         "merge",
                         "humanDecisions",
-                        "projectAgents"
+                        "projectAgents",
+                        "applyUpdate"
                       ],
                       "additionalProperties": false
                     },
@@ -370,6 +943,7 @@
                           "create_queued_task",
                           "update_task",
                           "list_profiles",
+                          "get_update_status",
                           "start_task",
                           "move_to_front",
                           "force_start",
@@ -400,7 +974,9 @@
                           "stop_move_run",
                           "archive_move_run",
                           "get_task_session_history",
-                          "update_project_agents"
+                          "update_project_agents",
+                          "get_system_health",
+                          "apply_update"
                         ]
                       },
                       "description": "autonomousCommands lists every command available through the runtime API. unavailableCommands lists commands this deployment does not accept. taskCommands from suplex_whoami is the lifecycle subset exposed by suplex_command_task."
@@ -452,6 +1028,7 @@
                   },
                   "required": [
                     "apiVersion",
+                    "serverVersion",
                     "capabilities",
                     "autonomousCommands",
                     "humanOnlyRecords",

@@ -128,6 +128,18 @@ pub fn project_agents_arguments(
         .map(|tool| (tool.project_id, tool.body))
 }
 
+pub fn update_status_arguments(
+    fields: &Map<String, Value>,
+) -> Result<agent_api::AgentUpdateQuery, InvalidArguments> {
+    parsed(fields)
+}
+
+pub fn apply_update_arguments(
+    fields: &Map<String, Value>,
+) -> Result<agent_api::AgentUpdateApplyBody, InvalidArguments> {
+    parsed(fields)
+}
+
 pub fn create_arguments(
     fields: &Map<String, Value>,
 ) -> Result<agent_api::TaskCreateBody, InvalidArguments> {
@@ -246,7 +258,9 @@ mod tests {
                 "suplex_archive_move_run",
                 "suplex_list_task_turns",
                 "suplex_get_task_session_history",
-                "suplex_get_system_health"
+                "suplex_get_system_health",
+                "suplex_update_status",
+                "suplex_apply_update"
             ]
         );
         let command = tool("suplex_command_task").unwrap();

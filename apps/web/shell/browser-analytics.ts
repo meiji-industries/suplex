@@ -17,7 +17,7 @@ export type BrowserAnalyticsContext = {
  * checks this list against that table. Anything else is an identifier.
  */
 const staticSegments = new Set([
-  "access", "account", "activity", "admin", "agent", "agents", "analytics", "answer", "answer-grant", "api",
+  "access", "account", "activity", "admin", "agent", "agents", "analytics", "answer", "answer-grant", "api", "apply-update-grant",
   "api-mcp", "approvals", "approve", "apps", "archive", "artifacts", "audit", "auth", "avatars", "backlog",
   "backups", "billing", "board", "cancel", "capabilities", "change", "check", "checkout", "checks",
   "client-lifecycle", "commands", "companies", "company_invite", "consent", "continue-delivery", "decision",

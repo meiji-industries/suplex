@@ -199,6 +199,63 @@ request. Without the grant, the route returns `403` with the code
 `external_agent_system_health_grant_updated` records each change. The MCP tool
 is `suplex_get_system_health`.
 
+## Host update
+
+`GET /api/agent/update` returns the host update state. Every paired agent can
+read it; it needs no grant. Suplex reads it from the same update path as the
+Suplex settings page (`GET /api/update`). `?check=true` asks the owning system
+now: the Git remote for a host that runs a checkout, or the release feed for a
+host that installs releases. Suplex ignores `check` while an update applies, so
+a check never changes an update in progress. The response has
+`Cache-Control: private, no-store`.
+
+| Field | Meaning |
+| --- | --- |
+| `currentVersion`, `currentRevision` | The version that runs now. `currentRevision` is `null` when the build has no revision. |
+| `latestVersion`, `latestRevision` | The latest release version, or the latest remote revision for a checkout. `null` when Suplex did not find one. |
+| `updatePending` | `true` when the latest version or revision is not the one that runs. |
+| `canApply`, `cannotApplyReason`, `cannotApplyMessage` | Whether this agent can apply an update now. The reason is `no_installation`, `packaged` (the desktop app updates this host), `not_supervised` (the host does not run under the Suplex supervisor), or `grant_required`. |
+| `checkError` | Why the last check failed. |
+| `progress` | `phase` is `idle`, `started`, `restarting`, `done`, or `failed`. While an update applies, `step` and `message` come from the update status; a failed update has the reason in `error`. `targetVersion`, `targetRevision`, and `requestedAt` describe the last update that an agent started. |
+| `activeTasks` | The active and waiting tasks that a restart interrupts, read from the task store now. `tasks` has `id`, `title`, `status`, and `projectId` for tasks in the agent's granted projects; `otherCount` counts the others, and `total` counts all of them. |
+
+`POST /api/agent/update` applies the pending update and restarts the host,
+through the same `update-apply` process as **Restart Suplex**. The body has a
+required `idempotencyKey` and an optional `allowActiveTasks` (default `false`).
+
+| Response | When |
+| --- | --- |
+| `403` `apply_update_grant_required` | The administrator grant is off. Nothing starts. |
+| `409` `update_apply_unavailable` with `reason` | The host cannot apply updates: `no_installation`, `packaged`, or `not_supervised`. Nothing starts. |
+| `200` `outcome: "already_applying"` | An update applies now. Suplex returns its progress and starts no second update. It does not check while the update applies. |
+| `502` `update_check_failed` with `checkError` | Suplex could not check for an update. Nothing starts. |
+| `200` `outcome: "no_update"` | A fresh check found no pending update. Nothing builds or restarts. |
+| `409` `active_tasks_running` with `activeTasks` | Tasks are active and `allowActiveTasks` is not `true`. Nothing starts. |
+| `202` `outcome: "started"` | Suplex started the update. The response has `targetVersion` or `targetRevision` and the active tasks. |
+| `503` `update_apply_failed` | Suplex could not start the update process. |
+| `409` `idempotency_conflict` | The key belongs to a request with another `allowActiveTasks`. |
+
+Suplex keeps each `200` and `202` result. A repeated `idempotencyKey` returns
+that result with the current `progress` and never starts a second update, also
+after the host restarted. After the restart, `progress.phase` is `done` when
+the host runs a new version, or `failed` with the reason from the update
+status. The audit event `external_agent_update_apply_requested` records each
+started update with the agent as the actor.
+
+The command is off by default. An administrator turns on **Apply Suplex
+updates** in the agent's actions on the Agents page, with
+`PUT /api/admin/external-agents/:agentId/apply-update-grant` and
+`{"granted": true}` or `{"granted": false}`. Suplex reads the grant on each
+request. The audit event `external_agent_apply_update_grant_updated` records
+each change.
+
+`GET /api/agent/me` reports `capabilities.applyUpdate` and `applyUpdateGrant`.
+`GET /api/agent/capabilities` reports `apiVersion` (the version of this
+contract in `openapi.json`), `serverVersion` (the Suplex version that runs),
+and `capabilities.applyUpdate`. Its `autonomousCommands` always includes
+`get_update_status`, and includes `apply_update` when the grant is on. The MCP
+tools are `suplex_update_status` and `suplex_apply_update`.
+
 ## Compatibility paths
 
 The canonical paths are `/api/agent/*` and `/api/admin/external-agents/*`.

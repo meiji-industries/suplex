@@ -106,6 +106,8 @@ pub struct AppState {
     pub oauth_registrations: OAuthRegistrations,
     pub billing: Option<crate::billing::BillingClient>,
     pub accounts: Option<crate::accounts::AccountClient>,
+    /// The host update operations of the agent update routes.
+    pub host_update: Arc<dyn crate::platform::agent_update::HostUpdate>,
 }
 
 pub type OAuthRegistrations =
@@ -136,6 +138,7 @@ impl AppState {
             oauth_registrations: OAuthRegistrations::default(),
             billing: None,
             accounts: None,
+            host_update: crate::platform::agent_update::native(),
         }
     }
 
@@ -538,6 +541,7 @@ mod tests {
             oauth_registrations: OAuthRegistrations::default(),
             billing: None,
             accounts: None,
+            host_update: crate::platform::agent_update::native(),
         };
         let observed = Arc::new(AtomicBool::new(false));
         let callback_state = state.clone();

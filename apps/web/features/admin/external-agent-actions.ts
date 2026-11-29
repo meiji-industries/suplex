@@ -2,7 +2,7 @@ import { readJsonUnchecked } from "../../lib/api.js";
 import { copyToClipboard } from "../../lib/clipboard.js";
 import type { ApiExternalAgent } from "../../shell/view-shared.js";
 import { externalAgentSetupInstructions } from "./external-agent-setup-instructions.js";
-import { replaceExternalAgentProjects, revokeExternalAgent as revokeAgent, setExternalAgentAnswerGrant, setExternalAgentMovesGrant, setExternalAgentProjectAgentsGrant, setExternalAgentSystemHealthGrant, setExternalAgentTranscriptsGrant } from "./external-agent-api.js";
+import { replaceExternalAgentProjects, revokeExternalAgent as revokeAgent, setExternalAgentAnswerGrant, setExternalAgentApplyUpdateGrant, setExternalAgentMovesGrant, setExternalAgentProjectAgentsGrant, setExternalAgentSystemHealthGrant, setExternalAgentTranscriptsGrant } from "./external-agent-api.js";
 import type { Dispatch, SetStateAction } from "react";
 
 type PairingCode = {
@@ -205,6 +205,14 @@ export function createExternalAgentActions({
       setError("Unable to update system health permission");
     }
   };
+  const setApplyUpdateGrant = async (agent: ApiExternalAgent, granted: boolean): Promise<void> => {
+    try {
+      await setExternalAgentApplyUpdateGrant(agent.id, granted);
+      await reload();
+    } catch {
+      setError("Unable to update the permission to apply Suplex updates");
+    }
+  };
   const copyPairingCode = async (): Promise<void> => {
     if (!pairingCodeData?.code) return;
     if (await copyToClipboard(pairingCodeData.code, "Copied the pairing code to clipboard")) {
@@ -239,6 +247,7 @@ export function createExternalAgentActions({
     setTranscriptsGrant,
     setProjectAgentsGrant,
     setSystemHealthGrant,
+    setApplyUpdateGrant,
     copyPairingCode,
     copyExternalAgentSetupInstructions,
   };

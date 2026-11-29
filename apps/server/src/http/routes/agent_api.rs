@@ -25,6 +25,7 @@ use crate::{
     },
     identity::external_agents::{self, Principal},
     moves,
+    platform::agent_update,
     shared::js_json,
     tasks::{
         agent_api, agent_profiles, agent_transcript, agent_turns, images::MAX_TASK_REQUEST_BYTES,
@@ -42,6 +43,14 @@ const DELIVERY_COMMANDS: [&str; 6] = [
     "request_merge_approval",
     "merge_pull_request",
 ];
+
+/// The Agent API version that `openapi.json` publishes.
+static API_VERSION: LazyLock<String> = LazyLock::new(|| {
+    serde_json::from_str::<Value>(include_str!("agent_api_openapi.json"))
+        .ok()
+        .and_then(|document| document["info"]["version"].as_str().map(str::to_owned))
+        .expect("generated OpenAPI has a version")
+});
 
 static OPENAPI: LazyLock<String> = LazyLock::new(|| {
     js_json::stringify(
@@ -75,12 +84,14 @@ pub fn capabilities(
     transcripts_grant: bool,
     project_agents_grant: bool,
     system_health_grant: bool,
+    apply_update_grant: bool,
 ) -> Value {
     let mut autonomous = vec![
         "create_backlog_task",
         "create_queued_task",
         "update_task",
         "list_profiles",
+        "get_update_status",
     ];
     autonomous.extend(agent_api::task_commands(answers));
     if agent_delivery {
@@ -111,6 +122,9 @@ pub fn capabilities(
     if system_health_grant {
         autonomous.push("get_system_health");
     }
+    if apply_update_grant {
+        autonomous.push("apply_update");
+    }
     let mut unavailable = Vec::new();
     if !answers {
         unavailable.push(contracts::ANSWER_HUMAN_QUESTION);
@@ -125,10 +139,12 @@ pub fn capabilities(
         vec!["task_human_answer"]
     };
     json!({
-        "apiVersion": "v1",
+        "apiVersion": API_VERSION.as_str(),
+        "serverVersion": env!("CARGO_PKG_VERSION"),
         "capabilities": {
             "read": {"task": true, "workflows": true, "templates": true, "moves": moves_grant, "transcripts": transcripts_grant, "profiles": true, "systemHealth": system_health_grant},
             "projectAgents": project_agents_grant,
+            "applyUpdate": apply_update_grant,
             "create": {"backlogTask": true, "queuedTask": true, "deliveryTargets": ["local_worktree", "remote_branch", "pull_request_draft", "pull_request_ready", "merged"]},
             "taskControl": true, "delivery": agent_delivery, "merge": agent_delivery, "humanDecisions": answers,
         },
@@ -147,6 +163,10 @@ pub fn router() -> Router<AppState> {
             .route(&format!("{prefix}/openapi.json"), get(openapi))
             .route(&format!("{prefix}/capabilities"), get(capabilities_route))
             .route(&format!("{prefix}/health"), get(system_health))
+            .route(
+                &format!("{prefix}/update"),
+                get(update_status).post(apply_update),
+            )
             .route(&format!("{prefix}/workflows"), get(workflows))
             .route(&format!("{prefix}/templates"), get(templates))
             .route(&format!("{prefix}/profiles"), get(profiles))
@@ -712,6 +732,7 @@ async fn capabilities_route(State(state): State<AppState>, headers: HeaderMap) -
             principal.transcripts_grant,
             principal.project_agents_grant,
             principal.system_health_grant,
+            principal.apply_update_grant,
         ),
     )
 }
@@ -737,6 +758,71 @@ pub(crate) async fn agent_system_health(
         external_agents::require_system_health_grant(database, principal)
     })?;
     Ok(crate::platform::health::snapshot(state, Vec::new(), None).await)
+}
+
+/// The host update state, the agent's permission to apply it, and the tasks a
+/// restart affects. Every paired agent can read it.
+async fn update_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let principal = attempt!(bearer(&state, &headers, true));
+    let query = attempt!(validated(
+        contracts::AgentUpdateQuery::parse(Some(&contracts::query_object(query.as_deref()))),
+        true
+    ));
+    respond(
+        agent_update_status(&state, &principal, &query).await,
+        StatusCode::OK,
+        true,
+    )
+}
+
+/// The update status read shared by the route and the in-process MCP tool.
+pub(crate) async fn agent_update_status(
+    state: &AppState,
+    principal: &Principal,
+    query: &contracts::AgentUpdateQuery,
+) -> Result<Value, Box<dyn Error + Send + Sync>> {
+    Ok(serde_json::to_value(
+        agent_update::status(state, principal, query).await?,
+    )?)
+}
+
+/// Apply the pending host update with the administrator's apply update grant.
+async fn apply_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let body = attempt!(parsed_body(&headers, body, true));
+    let principal = attempt!(bearer(&state, &headers, true));
+    let request = attempt!(validated(
+        contracts::AgentUpdateApplyBody::parse(body.as_ref()),
+        true
+    ));
+    match agent_apply_update(&state, &principal, &request).await {
+        Ok((status, body)) => no_store(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+            &body,
+        ),
+        Err(error) => agent_api_runtime::failure(error, true),
+    }
+}
+
+/// The apply command shared by the route and the in-process MCP tool: its
+/// HTTP status and result.
+pub(crate) async fn agent_apply_update(
+    state: &AppState,
+    principal: &Principal,
+    request: &contracts::AgentUpdateApplyBody,
+) -> Result<(u16, Value), Box<dyn Error + Send + Sync>> {
+    let result = agent_update::apply(state, principal, request).await?;
+    Ok((
+        agent_update::apply_status(&result),
+        serde_json::to_value(result)?,
+    ))
 }
 
 async fn workflows(
@@ -1250,3 +1336,6 @@ async fn delivery_provenance(
 
 #[cfg(test)]
 include!("../../../tests/routes/agent_api.rs");
+
+#[cfg(test)]
+include!("../../../tests/routes/agent_update.rs");

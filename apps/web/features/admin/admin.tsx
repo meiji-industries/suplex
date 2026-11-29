@@ -186,6 +186,7 @@ export function AdminView(): ReactElement {
     setTranscriptsGrant,
     setProjectAgentsGrant,
     setSystemHealthGrant,
+    setApplyUpdateGrant,
     copyPairingCode,
     copyExternalAgentSetupInstructions,
   } = createExternalAgentActions({
@@ -365,6 +366,7 @@ export function AdminView(): ReactElement {
               onSetTranscriptsGrant={setTranscriptsGrant}
               onSetProjectAgentsGrant={setProjectAgentsGrant}
               onSetSystemHealthGrant={setSystemHealthGrant}
+              onSetApplyUpdateGrant={setApplyUpdateGrant}
               onRevokeAgent={revokeExternalAgent}
               onClearPendingAction={() => setPendingAction("")}
             />

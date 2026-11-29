@@ -6,6 +6,10 @@
  * With granted consent and no privacy signal, links and forms to https://suplex.sh carry the
  * stored campaign touch (click IDs and UTM values), the Conversion Linker `_gl`, and the
  * PostHog `visitor` on load and when they are opened, so the signup on suplex.sh keeps them.
+ *
+ * suplex.sh serves this file at /analytics.js for its own pages, with a configuration that
+ * records only `$pageview` with `surface: "suplex.sh"`, starts PostHog with the consented
+ * `visitor` of the URL as its identity, and changes no link (docs/posthog.md).
  */
 (function suplexWebsiteAnalytics(window, document) {
   "use strict";
@@ -22,6 +26,17 @@
     downloadVersion: "",
     versionUrl: "https://suplex.sh/download/version",
     enableDataLayer: true,
+    // "website" on getsuplex.ai; "suplex.sh" on the pages that suplex.sh serves.
+    surface: "website",
+    // Start PostHog with a valid `visitor` URL parameter as its distinct ID.
+    bootstrapVisitor: false,
+    // Add the campaign, `_gl`, and `visitor` to links to suplex.sh.
+    decorateLinks: true,
+    // Record CTA and download clicks, and website_download_started.
+    captureClicks: true,
+    // The SDK persistence. suplex.sh uses "localStorage", so no SDK cookie for .suplex.sh holds
+    // a page URL and goes to the ingestion host. Empty keeps the SDK default.
+    persistence: "",
   };
   var config = Object.assign({}, defaults, window.SUPLEX_POSTHOG_CONFIG || {});
   var allowedUtm = ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term"];
@@ -31,8 +46,12 @@
   var maxClickIdLength = 256;
   var siteOrigin = "https://suplex.sh";
   var allowedCtas = ["pricing", "get", "product", "download", "hero-download", "start-free", "start-trial"];
-  // The platforms that https://suplex.sh/download serves for the desktop app.
-  var allowedPlatforms = ["macos-arm64", "macos-x64", "linux-x64", "linux-arm64", "linux-desktop-x64", "windows-x64"];
+  // The platforms that https://suplex.sh/download serves, except the bootstrap wizard: the
+  // desktop app (macos-*, linux-desktop-*, windows-*) and the Linux archive (linux-*). A
+  // test checks this list against the server's release feed.
+  var allowedPlatforms = ["macos-arm64", "macos-x64", "linux-desktop-x64", "linux-desktop-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64"];
+  var surfaces = ["website", "suplex.sh"];
+  var visitorPattern = /^[A-Za-z0-9._:-]{8,64}$/;
   var sdkUrlProperties = ["$current_url", "$initial_current_url", "$session_entry_url"];
   var sdkReferrerProperties = ["$referrer", "$initial_referrer", "$session_entry_referrer"];
   var posthog;
@@ -180,7 +199,7 @@
 
   function safePageProperties() {
     return Object.assign({
-      surface: "website",
+      surface: surfaces.indexOf(config.surface) >= 0 ? config.surface : "website",
       page_path: bounded(window.location.pathname),
       page_title: bounded(document.title),
     }, attributionProperties());
@@ -272,6 +291,7 @@
   var downloadStartPending = false;
 
   function captureDownloadStarted() {
+    if (!config.captureClicks) return;
     if (downloadStarted || downloadStartPending || !welcomePlatform || !posthog || !allowed()) return;
     downloadStartPending = true;
     var platform = welcomePlatform;
@@ -297,7 +317,7 @@
   // Starts the version requests that this page can use: the /welcome platform and the
   // download links without their own version. A click never waits for them.
   function prefetchVersions() {
-    if (!allowed() || configuredVersion()) return;
+    if (!config.captureClicks || !allowed() || configuredVersion()) return;
     if (welcomePlatform) requestVersion(welcomePlatform);
     if (!document.querySelectorAll) return;
     Array.prototype.forEach.call(document.querySelectorAll("a[href]"), function (element) {
@@ -349,7 +369,7 @@
 
   function captureAnnotatedClick(target) {
     var element = target && target.closest ? target.closest("a,[data-suplex-cta],[data-suplex-download]") : null;
-    if (!element || !posthog || !allowed()) return;
+    if (!config.captureClicks || !element || !posthog || !allowed()) return;
     var link = classifiedLink(element);
     if (!link) return;
     var eventName = link.isDownload ? "website_download_clicked" : "website_cta_clicked";
@@ -392,7 +412,7 @@
     });
     if (linker) params.push(["_gl", linker]);
     var visitor = posthog && typeof posthog.get_distinct_id === "function" ? posthog.get_distinct_id() : "";
-    if (typeof visitor === "string" && /^[A-Za-z0-9._:-]{8,64}$/.test(visitor)) params.push(["visitor", visitor]);
+    if (typeof visitor === "string" && visitorPattern.test(visitor)) params.push(["visitor", visitor]);
     return params;
   }
 
@@ -402,7 +422,7 @@
   // Adds the consented parameters to a link or form to suplex.sh. A parameter the link already
   // has is kept. Without consent, the parameters this file added before are removed.
   function decorate(element) {
-    if (!element || !element.getAttribute) return;
+    if (!config.decorateLinks || !element || !element.getAttribute) return;
     var attribute = element.tagName === "FORM" ? "action" : "href";
     var raw = element.getAttribute(attribute);
     if (!raw) return;
@@ -454,6 +474,15 @@
     listen(window, "popstate", function () { followWelcome(); capturePage(); }, false);
   }
 
+  // The website visitor that a consented link to suplex.sh carried, so the pages of
+  // suplex.sh record under the same PostHog person as getsuplex.ai.
+  function urlVisitor() {
+    if (!config.bootstrapVisitor) return "";
+    var visitor = "";
+    try { visitor = new URL(window.location.href).searchParams.get("visitor") || ""; } catch (_) { return ""; }
+    return visitorPattern.test(visitor) ? visitor : "";
+  }
+
   function loadSdk() {
     if (started) return;
     started = true;
@@ -469,7 +498,11 @@
       }, e.__SV = 1);
     }(document, window.posthog || []));
     posthog = window.posthog;
-    posthog.init(config.apiKey, {
+    var visitor = urlVisitor();
+    var extra = {};
+    if (visitor) extra.bootstrap = { distinctID: visitor };
+    if (config.persistence === "localStorage") extra.persistence = "localStorage";
+    posthog.init(config.apiKey, Object.assign(extra, {
       api_host: config.apiHost,
       ui_host: config.uiHost,
       defaults: config.defaults,
@@ -504,7 +537,7 @@
           client.opt_out_capturing();
         }
       },
-    });
+    }));
   }
 
   // The banner, its settings button, the `consent` URL parameter, and the links to suplex.sh
@@ -565,7 +598,8 @@
   ["click", "auxclick", "contextmenu", "submit"].forEach(function (type) {
     listen(window, type, decorateEvent, true);
   });
-  // CTA and download clicks, registered once. The listener captures nothing without consent.
+  // CTA and download clicks, registered once. The listener captures nothing without consent
+  // or when this page records page views only.
   listen(window, "click", function (event) { captureAnnotatedClick(event.target); }, true);
 
   followWelcome();

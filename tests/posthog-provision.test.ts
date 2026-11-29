@@ -61,7 +61,7 @@ test("provisioning reuses its tagged resources on repeated runs", async () => {
   stores.feature_flags.forEach(flag => { flag.active = true; flag.filters = { groups: [{ rollout_percentage: 25 }] }; });
   const second = await provision(config, fetchStub);
   const insightCount = DASHBOARDS.reduce((count, dashboard) => count + dashboard.insights.length, 0);
-  expect(insightCount).toBe(27);
+  expect(insightCount).toBe(28);
   expect(first.filter(line => line.startsWith("created dashboard"))).toHaveLength(DASHBOARDS.length);
   expect(first.filter(line => line.startsWith("created insight"))).toHaveLength(insightCount);
   expect(first.filter(line => line.startsWith("created feature flag"))).toHaveLength(FEATURE_FLAGS.length);
@@ -121,4 +121,17 @@ test("the product health dashboard tracks exceptions on every surface without me
   expect(crashes).toContain('"value":["fatal"]');
   expect(crashes).toContain('"property":"app_version"');
   expect(JSON.stringify([surface, crashes]).toLowerCase()).not.toMatch(/\$exception_message|exception_values|\$exception_list/);
+});
+
+test("the acquisition funnel runs from a website CTA to a subscription with events that Suplex sends", () => {
+  const insights = Object.fromEntries(DASHBOARDS.flatMap(dashboard => dashboard.insights.map(insight => [insight.key, insight])));
+  const source = insights["acquisition-funnel"]?.query.source as { kind: string; series: { event: string; properties: { key: string; value: string[] }[] }[] };
+  expect(source.kind).toBe("FunnelsQuery");
+  expect(source.series.map(step => [step.event, ...step.properties.map(property => `${property.key}=${property.value.join(",")}`)].join(" "))).toEqual([
+    "website_cta_clicked surface=website",
+    "website_download_started surface=website",
+    "signup_complete",
+    "subscribe",
+  ]);
+  expect(insights["acquisition-funnel"]?.description).toContain("host group");
 });

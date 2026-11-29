@@ -1,5 +1,5 @@
 //! suplex.sh: `/download`, `/download/version`, `/install.sh`, `/install.ps1`, `/bootstrap.sh`, `/terms`, `/privacy`, `/support`,
-//! `/consent.js`, and a redirect to the website at getsuplex.ai, a Framer
+//! `/consent.js`, `/analytics.js`, and a redirect to the website at getsuplex.ai, a Framer
 //! site, with the request query for every other path. The pages are
 //! compiled in; nothing is read from disk.
 
@@ -27,6 +27,21 @@ const SUPPORT_PAGE: &str = include_str!("legal/support.html");
 /// The analytics consent banner and its cross-site `consent` parameter, for
 /// suplex.sh and getsuplex.ai both (docs/posthog.md).
 const CONSENT_SCRIPT: &str = include_str!("consent.js");
+/// The website PostHog snippet, which suplex.sh pages load as `/analytics.js`
+/// after `analytics-config.js` (docs/posthog.md).
+const ANALYTICS_SCRIPT: &str = include_str!("framer-attribution.js");
+const ANALYTICS_CONFIG: &str = include_str!("analytics-config.js");
+
+fn javascript(text: String) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=300"),
+        ],
+        text,
+    )
+        .into_response()
+}
 
 /// The release feed directory, its manifest, and its formats. The first
 /// format is the default download.
@@ -338,6 +353,10 @@ pub fn router(accounts: Accounts) -> Router {
                 )
                     .into_response()
             }),
+        )
+        .route(
+            "/analytics.js",
+            get(|| async { javascript(format!("{ANALYTICS_CONFIG}{ANALYTICS_SCRIPT}")) }),
         )
         .fallback(website)
         .with_state(accounts)

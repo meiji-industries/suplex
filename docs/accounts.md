@@ -19,7 +19,9 @@ it builds (Stripe return pages, OAuth callbacks, magic links) uses
 | `www.suplex.sh` | 301 to `BILLING_PUBLIC_ORIGIN` with the same path and query. |
 
 The site serves `/download`, `/download/version`, `/install.sh`, `/install.ps1`,
-`/bootstrap.sh`, `/terms`, `/privacy`, `/support`, and a 302 to `https://getsuplex.ai/` for every other
+`/bootstrap.sh`, `/terms`, `/privacy`, `/support`, `/consent.js`,
+`/analytics.js` (consented PostHog page views, see
+[PostHog](posthog.md#posthog-on-suplexsh)), and a 302 to `https://getsuplex.ai/` for every other
 path. The 302 keeps the request query unchanged, so ad click ids, `utm_*`,
 `visitor`, and `_gl` reach the website; it removes only a `consent` parameter
 that is not valid (docs/posthog.md). Its pages are compiled into the binary

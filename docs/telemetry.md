@@ -407,6 +407,12 @@ The integration prepares a local conversion event and an optional data-layer
 handoff. It installs no advertising pixel. See the
 [Framer setup](posthog.md#install-on-framer) for the supported consent interface.
 
+The suplex.sh pages (`/start`, login, done, billing return, and legal pages)
+load the same snippet and record only a consented `$pageview` with
+`surface=suplex.sh`, under the same rules. A valid `visitor` URL parameter is
+its PostHog identity, so these page views join the website visitor. No query
+or fragment is sent. See [PostHog on suplex.sh](posthog.md#posthog-on-suplexsh).
+
 The `suplex.sh/download` route ([`apps/server/src/hosted/site.rs`](../apps/server/src/hosted/site.rs)) sends `download_started` for download
 requests from the install script and website. Properties are `platform`
 (the requested platform, such as `macos-arm64`, `linux-x64`, or `bootstrap-macos-arm64`), `source`

@@ -61,7 +61,7 @@ test("provisioning reuses its tagged resources on repeated runs", async () => {
   stores.feature_flags.forEach(flag => { flag.active = true; flag.filters = { groups: [{ rollout_percentage: 25 }] }; });
   const second = await provision(config, fetchStub);
   const insightCount = DASHBOARDS.reduce((count, dashboard) => count + dashboard.insights.length, 0);
-  expect(insightCount).toBe(27);
+  expect(insightCount).toBe(29);
   expect(first.filter(line => line.startsWith("created dashboard"))).toHaveLength(DASHBOARDS.length);
   expect(first.filter(line => line.startsWith("created insight"))).toHaveLength(insightCount);
   expect(first.filter(line => line.startsWith("created feature flag"))).toHaveLength(FEATURE_FLAGS.length);

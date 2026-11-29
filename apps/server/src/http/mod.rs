@@ -150,16 +150,6 @@ impl AppState {
         self
     }
 
-    /// Replaces the host update operations, so a test runs no fetch, build, or restart.
-    #[cfg(test)]
-    pub fn with_host_update(
-        mut self,
-        host_update: Arc<dyn crate::platform::agent_update::HostUpdate>,
-    ) -> Self {
-        self.host_update = host_update;
-        self
-    }
-
     pub fn with_installation(mut self, installation: Installation) -> Self {
         self.installation = Some(installation);
         self

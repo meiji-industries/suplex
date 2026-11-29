@@ -100,7 +100,12 @@ mod update_tests {
     async fn fixture() -> (Agent, FakeUpdate) {
         let fake = FakeUpdate::new();
         let host_update = fake.clone();
-        let agent = agent_using(move |state| state.with_host_update(Arc::new(host_update))).await;
+        // The fake replaces the host update operations, so no test fetches, builds, or restarts.
+        let agent = agent_using(move |mut state| {
+            state.host_update = Arc::new(host_update);
+            state
+        })
+        .await;
         (agent, fake)
     }
 

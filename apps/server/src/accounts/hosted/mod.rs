@@ -210,6 +210,14 @@ impl Accounts {
         store::enqueue_posthog(db, event, distinct_id, &self.hosted.now_iso(), &properties)
     }
 
+    /// `track` inside a login transaction. A failed enqueue is logged and
+    /// never stops the login: SQLite undoes only the failed statement.
+    fn track_in_login(&self, db: &Connection, event: &str, distinct_id: &str, properties: Value) {
+        if self.track(db, event, distinct_id, properties).is_err() {
+            eprintln!("accounts: {event} enqueue failed");
+        }
+    }
+
     fn redirect_uri(&self, provider: AuthProvider) -> String {
         format!("{}/auth/callback/{provider}", self.hosted.config.origin)
     }
@@ -452,9 +460,9 @@ impl Accounts {
             if created && let Value::Object(properties) = &mut properties {
                 properties.extend(attribution.properties());
             }
-            self.track(db, event, &account.id, properties)?;
+            self.track_in_login(db, event, &account.id, properties);
             if let Some(visitor) = visitor {
-                self.track(
+                self.track_in_login(
                     db,
                     "$identify",
                     &account.id,
@@ -463,9 +471,40 @@ impl Accounts {
                         "$anon_distinct_id": visitor,
                         "$set": {"email": email},
                     }),
-                )?;
+                );
             }
             let deleting = attempt.installation_id == delete::DELETE_INSTALLATION;
+            // The funnel step, in the transaction that creates the account, so
+            // it does not depend on the done page or on GTM. The account-delete
+            // login is not a signup, as for the done page marker.
+            if created && !deleting && self.hosted.config.telemetry.is_some() {
+                let mut properties = json!({
+                    "$lib": "suplex-hosted",
+                    "method": provider,
+                    "$groups": {"host": attempt.installation_id},
+                });
+                // A new account has no subscription. A `/start` login starts
+                // its Pro trial on the done page after this, so its plan is
+                // not known here.
+                if attempt.installation_id != start::SITE_INSTALLATION {
+                    properties["plan"] = json!(Plan::Free);
+                }
+                if let Value::Object(properties) = &mut properties {
+                    properties.extend(attribution.properties());
+                }
+                if store::enqueue_posthog_once(
+                    db,
+                    &format!("signup_complete:{}", account.id),
+                    "signup_complete",
+                    &account.id,
+                    &now,
+                    &properties,
+                )
+                .is_err()
+                {
+                    eprintln!("accounts: signup_complete enqueue failed");
+                }
+            }
             let signup = if created && !deleting {
                 store::insert_signup_conversion(
                     db,

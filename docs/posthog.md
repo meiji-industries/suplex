@@ -112,6 +112,13 @@ requests from `$lib=suplex-web`, in total and by platform. The download server a
 new identity to each request, so these counts cannot be joined to a Framer
 visitor or native installation. They are independent of the consented
 `website_download_clicked` click count and do not change financial metrics.
+The AARRR dashboard has the funnel **Acquisition — website CTA to subscription
+by person**: a consented `website_cta_clicked` and `website_download_started`
+on the website (`surface=website`), then the server-side `signup_complete` and
+`subscribe`. The website visitor becomes the account person through the login
+`$identify`, so all four steps can share one person. `host_started` is not a
+step: it belongs to the `<installation>:host` person, which never merges into a
+user. Join hosts to accounts through the `host` group.
 The duration insight uses a `HogQLQuery`; the remaining
 managed definitions use `InsightVizNode` with real `TrendsQuery`, `FunnelsQuery`,
 and `RetentionQuery` sources.
@@ -171,9 +178,38 @@ styles into Framer.
   Privacy Control is off. When a `granted` choice is withdrawn, `consent.js`
   sends a denied Consent Mode update.
 
-suplex.sh has no PostHog browser SDK. Its signup pages only keep the incoming
-query, including `consent` and `visitor`, in each link
-([Suplex accounts](accounts.md#suplexsh-signup-pages)).
+### PostHog on suplex.sh
+
+suplex.sh serves the same snippet as `https://suplex.sh/analytics.js`:
+`apps/server/src/hosted/analytics-config.js`, then `framer-attribution.js`
+unchanged. Every page made with `shared/page.html` (`/start`, login, done,
+invitation errors, and billing return pages) and the legal pages load it after
+`consent.js`. The rules are the same as on getsuplex.ai: PostHog loads only
+with a stored `granted` choice and no Do Not Track or Global Privacy Control
+signal, with the same project token, ingestion host, `property_denylist`, and
+`before_send` scrubbing, and with autocapture, session replay, and console
+capture off. The configuration changes only this:
+
+- Each page records one `$pageview` with `surface` set to `suplex.sh`,
+  `page_path` (the path only), `page_title`, and the bounded attribution
+  fields. It records no CTA or download click, no `website_download_started`,
+  and no `dataLayer` push.
+- A valid `visitor` URL parameter (`^[A-Za-z0-9._:-]{8,64}$`), which a
+  consented getsuplex.ai link adds, is the PostHog `bootstrap.distinctID`. The
+  suplex.sh page views then belong to the getsuplex.ai person. Later pages
+  without `visitor` keep the stored identity.
+- The SDK keeps its state in `localStorage` only, so no `.suplex.sh` cookie
+  holds a page URL or goes to `meta.suplex.sh`.
+- The script changes no link or form. The signup pages keep the incoming query,
+  including `consent` and `visitor`, on the server
+  ([Suplex accounts](accounts.md#suplexsh-signup-pages)).
+
+A page URL can hold a secret: the magic link `token`, the `signup` marker,
+`attempt`, or the Checkout `session_id`. No event sends the query or fragment:
+`page_path` is the path, and the SDK URL properties are reduced to origin and
+path. `/download` answers with a 302 and has no page, so it records no
+`$pageview`; the server sends its own `download_started`. The invitation page
+does not load `consent.js` or `analytics.js`.
 
 ### PostHog on getsuplex.ai
 
@@ -215,8 +251,13 @@ Annotate CTA and download links in Framer:
 
 The live `/download?platform=` links and same-site `/welcome?platform=` links
 are also recognized without annotations for the allowlisted values
-`macos-arm64`, `macos-x64`, `linux-x64`, `linux-arm64`, `linux-desktop-x64`, and
-`windows-x64`. A click sends `website_download_clicked` with `cta=download`
+`macos-arm64`, `macos-x64`, `linux-desktop-x64`, `linux-desktop-arm64`,
+`linux-x64`, `linux-arm64`, `windows-x64`, and `windows-arm64`: every platform
+that `/download` serves except the bootstrap wizard. A test checks the list
+against the server's release feed. A Linux app download is always
+`linux-desktop-<arch>` (the `.deb` or `.rpm`), on the website, the suplex.sh
+`/start` pages, and the invitation page. `linux-<arch>` is the command line
+archive that `install.sh` downloads. A click sends `website_download_clicked` with `cta=download`
 (unless the link has a `data-suplex-cta` key), the platform, and the version.
 `/download` includes exact HTTPS links from `getsuplex.ai` to
 `suplex.sh/download`; matching paths on other hosts are ignored. A `/welcome`
@@ -321,8 +362,9 @@ suplex.sh keeps these values for the signup and stores them on a new account
 `/start` pages keep `visitor` in a first-party `suplex_visitor` cookie. A later
 Suplex account login in the same browser sends `$identify`, which joins this
 visitor to the account. See
-[Suplex accounts](accounts.md#posthog-identity-bridge). Click IDs are not
-PostHog event properties on suplex.sh.
+[Suplex accounts](accounts.md#posthog-identity-bridge). The server-side events
+of suplex.sh carry no click IDs. The consented suplex.sh page views carry the
+same bounded attribution fields as the website ones.
 
 Only the CTA label, destination hostname, platform, version, safe page fields,
 and bounded attribution fields are sent. Destination and referrer query strings

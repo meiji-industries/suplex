@@ -347,9 +347,17 @@ impl Hosted {
         Ok(())
     }
 
-    /// One processor pass; passes never overlap.
+    /// One processor pass; passes never overlap. The telemetry outbox is sent
+    /// after the billing work whatever its outcome, so a billing failure
+    /// never holds back account, site, or billing events.
     pub async fn run_processor_pass(&self) -> HostedResult<()> {
         let _serial = self.processing.lock().await;
+        let processed = self.process_billing_events().await;
+        self.run_telemetry_pass().await;
+        processed
+    }
+
+    async fn process_billing_events(&self) -> HostedResult<()> {
         let now = self.now_iso();
         let due = self.query(|db| store::list_due_events(db, &now, EVENT_PROCESS_LIMIT))?;
         for event in due {
@@ -388,9 +396,6 @@ impl Hosted {
         }
         let cutoff = iso(self.now_ms() - EVENT_RETENTION_MS);
         self.query(|db| store::delete_processed_events_before(db, &cutoff))?;
-        // Delivery is isolated: it has its own bounded queue and cannot
-        // change the outcome of billing event processing.
-        self.run_telemetry_pass().await;
         Ok(())
     }
 }

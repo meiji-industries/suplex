@@ -320,6 +320,274 @@ mod tests {
         );
     }
 
+    /// Delivers a signed Stripe event to `hosted` directly.
+    fn ingest(f: &Fixture, hosted: &crate::billing::hosted::Hosted, event: &Value) {
+        let raw = event.to_string();
+        let timestamp = f.now_ms() / 1000;
+        let signature = format!(
+            "t={timestamp},v1={}",
+            crate::billing::hosted::stripe::webhook_signature(
+                raw.as_bytes(),
+                "whsec_fake",
+                timestamp
+            )
+        );
+        hosted
+            .ingest_stripe_webhook(raw.as_bytes(), Some(&signature))
+            .unwrap();
+    }
+
+    /// `(event_name, distinct_id, properties)` of every queued telemetry row.
+    fn queued(f: &Fixture) -> Vec<(String, String, Value)> {
+        f.sql(|db| {
+            db.prepare("SELECT event_name, distinct_id, properties_json FROM billing_telemetry_events ORDER BY rowid")?
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        serde_json::from_str(&row.get::<_, String>(2)?).unwrap(),
+                    ))
+                })?
+                .collect()
+        })
+    }
+
+    fn checkout_completed(id: &str, session: &str, payment_status: &str, metadata: Value) -> Value {
+        let mut event = stripe_event(
+            id,
+            "checkout.session.completed",
+            json!({
+                "id": session,
+                "object": "checkout.session",
+                "status": "complete",
+                "payment_status": payment_status,
+                "amount_total": 6000,
+                "currency": "usd",
+                "customer": "cus_private_1",
+                "customer_email": "private@example.test",
+                "metadata": metadata,
+            }),
+        );
+        event["created"] = json!(1_796_083_200);
+        event
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_checkout_queues_one_subscribe_for_the_suplex_account() {
+        let f = Fixture::new().await;
+        let posthog = stub(|_| (200, json!({}))).await;
+        let hosted = Fixture::hosted_with_telemetry(
+            &f.path,
+            BillingEnvironment::Sandbox,
+            &f.stripe.url,
+            &f.revenuecat.url,
+            &f.clock,
+            &posthog.url,
+        );
+        // A Suplex account's billing account: no installation or company.
+        let user = "user_0190a1b2-0000-7000-8000-000000000001";
+        f.sql(|db| {
+            db.execute(
+                "INSERT INTO accounts (id, email, created_at, updated_at) VALUES (?1, 'private@example.test', 'now', 'now')",
+                [user],
+            )
+        });
+        let billing = hosted.billing_for_user(user).unwrap();
+        f.sql(|db| {
+            db.execute(
+                "INSERT INTO billing_operations (id, account_id, idempotency_key, kind, input_json, input_hash, state, created_at, updated_at) VALUES ('op_team', ?1, 'key-1', 'checkout', '{\"quantity\":3,\"plan\":\"team\"}', 'hash', 'provider_pending', 'now', 'now')",
+                [&billing.id],
+            )
+        });
+        let metadata = json!({
+            "app_user_id": billing.revenuecat_app_user_id,
+            "suplex_operation_id": "op_team",
+        });
+        let event = checkout_completed("evt_checkout_1", "cs_test_team1", "paid", metadata.clone());
+        ingest(&f, &hosted, &event);
+        // A repeated webhook, and another event about the same session, add no subscribe.
+        ingest(&f, &hosted, &event);
+        ingest(
+            &f,
+            &hosted,
+            &checkout_completed("evt_checkout_2", "cs_test_team1", "paid", metadata.clone()),
+        );
+        let rows = queued(&f);
+        let subscribes = rows
+            .iter()
+            .filter(|row| row.0 == "subscribe")
+            .collect::<Vec<_>>();
+        assert_eq!(subscribes.len(), 1);
+        let (_, person, properties) = subscribes[0];
+        assert_eq!(person, user);
+        let insert_id = properties["$insert_id"].clone();
+        assert_eq!(
+            properties,
+            &json!({
+                "value": 60,
+                "currency": "USD",
+                "transaction_id": "cs_test_team1",
+                "plan": "team",
+                "$lib": "suplex-billing",
+                "billing_environment": "sandbox",
+                "$groups": {},
+                "$insert_id": insert_id,
+            })
+        );
+        // The billing events of this account use the Suplex account too; none
+        // has an empty person.
+        assert!(rows.iter().all(|row| row.1 == user), "{rows:?}");
+        let all = serde_json::to_string(&rows).unwrap();
+        assert!(!all.contains("private") && !all.contains("cus_"), "{all}");
+
+        // An unpaid session is not a subscription.
+        ingest(
+            &f,
+            &hosted,
+            &checkout_completed("evt_checkout_3", "cs_test_unpaid", "unpaid", metadata),
+        );
+        assert_eq!(
+            f.count("SELECT COUNT(*) FROM billing_telemetry_events WHERE event_name = 'subscribe'"),
+            1
+        );
+
+        hosted.run_processor_pass().await.unwrap();
+        let batch = posthog.calls()[0].json();
+        let sent = batch["batch"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["event"] == "subscribe")
+            .unwrap()
+            .clone();
+        assert_eq!(sent["distinct_id"], user);
+        assert_eq!(sent["uuid"], insert_id);
+    }
+
+    #[tokio::test]
+    async fn a_registered_installation_checkout_subscribes_as_that_installation() {
+        let f = Fixture::new().await;
+        let p = f.provisioned(1).await;
+        assert_eq!(f.state(&p.account.credential).await["active"], true);
+        let posthog = stub(|_| (200, json!({}))).await;
+        let hosted = Fixture::hosted_with_telemetry(
+            &f.path,
+            BillingEnvironment::Sandbox,
+            &f.stripe.url,
+            &f.revenuecat.url,
+            &f.clock,
+            &posthog.url,
+        );
+        let mut event = checkout_completed(
+            "evt_checkout_host",
+            "cs_test_host1",
+            "paid",
+            json!({"suplex_operation_id": "op_unknown"}),
+        );
+        event["data"]["object"]["customer"] = json!(p.customer);
+        ingest(&f, &hosted, &event);
+        let rows = queued(&f);
+        let subscribe = rows.iter().find(|row| row.0 == "subscribe").unwrap();
+        assert_eq!(subscribe.1, "install-test01");
+        assert_eq!(subscribe.2["$groups"]["host"], "install-test01");
+        assert_eq!(subscribe.2["value"], 60);
+        // Without its checkout operation the plan is not known.
+        assert!(subscribe.2.get("plan").is_none());
+
+        // A session that this service did not create is no subscribe.
+        let mut foreign = checkout_completed("evt_checkout_foreign", "cs_test_foreign", "paid", json!({}));
+        foreign["data"]["object"]["customer"] = json!(p.customer);
+        ingest(&f, &hosted, &foreign);
+        assert_eq!(
+            f.count("SELECT COUNT(*) FROM billing_telemetry_events WHERE event_name = 'subscribe'"),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn the_outbox_is_delivered_when_billing_processing_fails() {
+        let f = Fixture::new().await;
+        let posthog = stub(|_| (200, json!({}))).await;
+        let hosted = Fixture::hosted_with_telemetry(
+            &f.path,
+            BillingEnvironment::Sandbox,
+            &f.stripe.url,
+            &f.revenuecat.url,
+            &f.clock,
+            &posthog.url,
+        );
+        f.sql(|db| {
+            crate::accounts::hosted::store::enqueue_posthog(
+                db,
+                "download_started",
+                "visitor-12345",
+                "2026-12-01T00:00:00.000Z",
+                &json!({"$lib": "suplex-web"}),
+            )
+        });
+        // The billing event queue cannot be read.
+        f.sql(|db| db.execute_batch("DROP TABLE billing_events"));
+        assert!(hosted.run_processor_pass().await.is_err());
+        assert_eq!(posthog.calls().len(), 1);
+        assert_eq!(
+            f.count("SELECT COUNT(*) FROM billing_telemetry_events WHERE sent_at IS NOT NULL"),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn one_event_that_posthog_refuses_does_not_drop_the_batch() {
+        let f = Fixture::new().await;
+        // PostHog refuses a whole request that has one invalid event.
+        let posthog = stub(|request| {
+            if request.json().to_string().contains("\"distinct_id\":\"refused\"") {
+                (400, json!({"error": "invalid"}))
+            } else {
+                (200, json!({}))
+            }
+        })
+        .await;
+        let hosted = Fixture::hosted_with_telemetry(
+            &f.path,
+            BillingEnvironment::Sandbox,
+            &f.stripe.url,
+            &f.revenuecat.url,
+            &f.clock,
+            &posthog.url,
+        );
+        for person in ["visitor-1", "refused", "", "visitor-2"] {
+            f.sql(|db| {
+                crate::accounts::hosted::store::enqueue_posthog(
+                    db,
+                    "download_started",
+                    person,
+                    "2026-12-01T00:00:00.000Z",
+                    &json!({}),
+                )
+            });
+        }
+        hosted.run_telemetry_pass().await;
+        let state = |person: &str| {
+            f.sql(|db| {
+                db.query_row(
+                    "SELECT sent_at IS NOT NULL, last_error FROM billing_telemetry_events WHERE distinct_id = ?1",
+                    [person],
+                    |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+            })
+        };
+        assert_eq!(state("visitor-1"), (true, None));
+        assert_eq!(state("visitor-2"), (true, None));
+        assert_eq!(state("refused"), (false, Some("rejected".into())));
+        assert_eq!(state(""), (false, Some("rejected".into())));
+        // The empty person was never sent; the refused one was not retried as a batch.
+        let calls = posthog.calls();
+        assert!(calls.iter().all(|call| !call.json().to_string().contains("\"distinct_id\":\"\"")));
+        assert_eq!(calls.len(), 4);
+        hosted.run_telemetry_pass().await;
+        assert_eq!(posthog.calls().len(), 4);
+    }
+
     #[tokio::test]
     async fn authenticated_revenuecat_lifecycle_events_enqueue_without_aliases_or_money() {
         let f = Fixture::new().await;

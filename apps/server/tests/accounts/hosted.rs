@@ -94,7 +94,7 @@ mod tests {
         assert_eq!(f.poll(&attempt, &verifier).await.0, 404);
 
         let events = f.events();
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 3);
         assert_eq!(
             (events[0].0.as_str(), events[0].1.as_str()),
             ("account_signed_up", id)
@@ -113,6 +113,20 @@ mod tests {
             ("$identify", id)
         );
         assert_eq!(events[1].2["$anon_distinct_id"], "visitor-12345");
+        // The funnel step, queued with the account, before any done page renders.
+        assert_eq!(
+            (events[2].0.as_str(), events[2].1.as_str()),
+            ("signup_complete", id)
+        );
+        assert_eq!(
+            events[2].2,
+            json!({
+                "$lib": "suplex-hosted",
+                "method": "google",
+                "plan": "free",
+                "$groups": {"host": INSTALLATION},
+            })
+        );
     }
 
     #[tokio::test]
@@ -171,6 +185,93 @@ mod tests {
         assert_eq!(other.count("SELECT COUNT(*) FROM account_signup_conversions"), 0);
     }
 
+    /// `signup_complete` reaches PostHog from the server once per new
+    /// account, whether or not a done page renders.
+    #[tokio::test]
+    async fn a_new_account_queues_one_posthog_signup_complete() {
+        let signups = |f: &Fixture| {
+            f.events()
+                .into_iter()
+                .filter(|event| event.0 == "signup_complete")
+                .collect::<Vec<_>>()
+        };
+        let f = Fixture::new().await;
+        let first = f.login("google").await;
+        let id = first["account"]["id"].as_str().unwrap().to_owned();
+        // Returning logins, through either provider, queue none.
+        f.login("google").await;
+        f.login("github").await;
+        let queued = signups(&f);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].1, id);
+        assert_eq!(queued[0].2["method"], "google");
+        assert_eq!(queued[0].2["$groups"]["host"], INSTALLATION);
+        assert!(!queued[0].2.to_string().contains("ada@example.com"));
+        // The done page still pushes its own dataLayer event.
+        assert_eq!(
+            f.count("SELECT COUNT(*) FROM account_signup_conversions"),
+            1
+        );
+
+        // An email signup names its method.
+        let email = Fixture::new().await;
+        let (attempt, _) = email.attempt().await;
+        let (status, _) = email
+            .post("/v1/auth/email", &json!({"attemptId": attempt, "email": "bo@example.com"}))
+            .await;
+        assert_eq!(status, 204);
+        let sent = email.calls("/emails")[0].json();
+        let link = sent["template"]["variables"]["ACTION_URL"].as_str().unwrap();
+        let token = link
+            .strip_prefix(&format!("{ORIGIN}/auth/email/verify?token="))
+            .unwrap();
+        let verified = email.post_form("/auth/email/verify", &[("token", token)]).await;
+        assert_eq!(verified.status(), 303);
+        let queued = signups(&email);
+        assert_eq!(queued.len(), 1, "{:?}", email.events());
+        assert_eq!(queued[0].2["method"], "email");
+
+        // A signup through the `/start` page starts its trial later, so the
+        // plan is not known when the account is created.
+        let site = Fixture::new().await;
+        let html = site.get("/start?plan=pro", &[]).await.text().await.unwrap();
+        let start = html.find("attempt=").unwrap() + "attempt=".len();
+        let attempt: String = html[start..].chars().take_while(|c| *c != '&' && *c != '"').collect();
+        assert_eq!(site.sign_in(&attempt, "google", None).await.status(), 303);
+        let queued = signups(&site);
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].2.get("plan").is_none(), "{}", queued[0].2);
+        assert_eq!(queued[0].2["$groups"]["host"], "suplex.sh");
+
+        // Delivery sends it once.
+        f.answer("POST /batch/", 200, "{}");
+        f.accounts.hosted.run_processor_pass().await.unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&f.calls("/batch/")[0].body).unwrap();
+        let sent = body["batch"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["event"] == "signup_complete")
+            .collect::<Vec<_>>();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["distinct_id"], id.as_str());
+        assert!(uuid::Uuid::parse_str(sent[0]["uuid"].as_str().unwrap()).is_ok());
+    }
+
+    /// A telemetry enqueue failure never stops a login.
+    #[tokio::test]
+    async fn a_login_completes_when_the_outbox_cannot_take_events() {
+        let f = Fixture::new().await;
+        f.accounts
+            .hosted
+            .query(|db| db.execute_batch("DROP TABLE billing_telemetry_events"))
+            .unwrap();
+        let body = f.login("google").await;
+        assert_eq!(body["status"], "complete");
+        assert_eq!(f.count("SELECT COUNT(*) FROM accounts"), 1);
+    }
+
     #[tokio::test]
     async fn a_web_signup_pushes_before_the_tab_closes() {
         let f = Fixture::new().await;
@@ -193,8 +294,8 @@ mod tests {
         assert_eq!(second["account"]["email"], "ada@example.com");
         assert_eq!(f.count("SELECT COUNT(*) FROM accounts"), 1);
         let events = f.events();
-        assert_eq!(events[1].0, "account_logged_in");
-        assert_eq!(events[1].2["provider"], "github");
+        assert_eq!(events[2].0, "account_logged_in");
+        assert_eq!(events[2].2["provider"], "github");
 
         let exchange = &f.calls("/login/oauth/access_token")[0];
         assert_eq!(exchange.header("accept"), Some("application/json"));
@@ -591,7 +692,7 @@ mod tests {
         let (attempt, _) = f.attempt().await;
         let other = "suplex_attribution=utm_source=other&gclid=other-1";
         assert_eq!(f.sign_in(&attempt, "github", Some(other)).await.status(), 303);
-        assert_eq!(f.events()[1].0, "account_logged_in");
+        assert_eq!(f.events()[2].0, "account_logged_in");
         assert_eq!(f.account_attribution("ada@example.com").as_deref(), Some(kept));
         assert_eq!(f.count("SELECT COUNT(*) FROM account_attribution"), 1);
     }
@@ -659,7 +760,7 @@ mod tests {
         let events = f.events();
         assert_eq!(
             events.iter().map(|event| event.0.as_str()).collect::<Vec<_>>(),
-            ["account_signed_up", "account_logged_in"]
+            ["account_signed_up", "signup_complete", "account_logged_in"]
         );
         assert_eq!(
             events[0].2,
@@ -675,7 +776,22 @@ mod tests {
                 "referring_domain": "news.example.com",
             })
         );
-        assert!(events[1].2.get("utm_source").is_none());
+        // `signup_complete` carries the same campaign; a returning login none.
+        assert_eq!(
+            events[1].2,
+            json!({
+                "$lib": "suplex-hosted",
+                "method": "google",
+                "plan": "free",
+                "$groups": {"host": INSTALLATION},
+                "utm_source": "newsletter",
+                "utm_medium": "email",
+                "utm_campaign": "launch",
+                "utm_term": "ai agents",
+                "referring_domain": "news.example.com",
+            })
+        );
+        assert!(events[2].2.get("utm_source").is_none());
         // Without `consent=granted` the click ID was not kept.
         assert_eq!(
             f.account_attribution("ada@example.com").as_deref(),
@@ -697,6 +813,7 @@ mod tests {
         assert_eq!(signed_up["properties"]["utm_source"], "newsletter");
         assert_eq!(signed_up["properties"]["$groups"]["host"], INSTALLATION);
         assert!(sent.iter().any(|event| event["event"] == "account_logged_in"));
+        assert!(sent.iter().any(|event| event["event"] == "signup_complete"));
         assert_eq!(
             f.count("SELECT COUNT(*) FROM billing_telemetry_events WHERE sent_at IS NULL"),
             0

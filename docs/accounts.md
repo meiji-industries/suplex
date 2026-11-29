@@ -19,7 +19,9 @@ it builds (Stripe return pages, OAuth callbacks, magic links) uses
 | `www.suplex.sh` | 301 to `BILLING_PUBLIC_ORIGIN` with the same path and query. |
 
 The site serves `/download`, `/download/version`, `/install.sh`, `/install.ps1`,
-`/bootstrap.sh`, `/terms`, `/privacy`, `/support`, and a 302 to `https://getsuplex.ai/` for every other
+`/bootstrap.sh`, `/terms`, `/privacy`, `/support`, `/consent.js`,
+`/analytics.js` (consented PostHog page views, see
+[PostHog](posthog.md#posthog-on-suplexsh)), and a 302 to `https://getsuplex.ai/` for every other
 path. The 302 keeps the request query unchanged, so ad click ids, `utm_*`,
 `visitor`, and `_gl` reach the website; it removes only a `consent` parameter
 that is not valid (docs/posthog.md). Its pages are compiled into the binary
@@ -278,8 +280,21 @@ when `BILLING_TELEMETRY=true` and `BILLING_POSTHOG_KEY` are set.
   year, unless the request sends `DNT: 1`. When the login callback sees that
   cookie, it also queues `$identify` with
   `$anon_distinct_id` = visitor, which joins the website visitor to the account.
+- A login that creates an account also queues `signup_complete` with
+  `distinct_id` = account ID, `method`, `$groups.host`, the signup campaign,
+  and `plan` when the login came from an app. The login that confirms an
+  account deletion queues none.
 - `/download` queues an anonymous `download_started` (`$lib=suplex-web`,
   `platform`, `source`) with a new random ID, unless the request sends `DNT: 1`.
+- A verified Stripe `checkout.session.completed` for a paid session queues
+  `subscribe` once per session, with `distinct_id` = the Suplex account of the
+  billing account, else its registering installation.
+
+The joins are structural. The website visitor, the signup, and the
+subscription are one PostHog person through `$identify`. Host events such as
+`host_started` use the `<installation>:host` person, which never merges into a
+user, so join a host to its account through the `host` group. See
+[Telemetry](telemetry.md#identity) for every event and property.
 
 ### suplex.sh signup pages
 
@@ -359,6 +374,11 @@ The server encodes each value for an inline script.
   before its backup `window.close()`.
 - `subscribe`, `{value, currency, transaction_id, plan, gclid?, gbraid?, wbraid?}`: on
   `/checkout/return?session_id=<id>` (see [billing](billing.md)).
+
+These pushes feed Google Tag Manager. PostHog gets its own `signup_complete`
+and `subscribe` from the server: the first in the transaction that creates the
+account, the second from the verified Stripe webhook. They do not depend on a
+page that renders or on GTM ([PostHog identity bridge](#posthog-identity-bridge)).
 
 The server adds the SHA-256 hex of the trimmed, lowercase account email as a
 script argument. The browser adds it to the event as
@@ -457,7 +477,9 @@ GitHub, Resend, Stripe, RevenueCat, 1Password, and Framer.
 3. Change the Stripe webhook destination to `https://suplex.sh/webhooks/stripe`
    and the RevenueCat webhook to `https://suplex.sh/webhooks/revenuecat`.
 4. To keep `download_started`, set `BILLING_TELEMETRY=true` and
-   `BILLING_POSTHOG_KEY` as Fly secrets, if they are not set.
+   `BILLING_POSTHOG_KEY` as Fly secrets, if they are not set. Account events,
+   `signup_complete`, `subscribe`, billing events, and hosted exceptions need
+   them too. Check with `fly secrets list`.
 5. Create the Google OAuth client, the two GitHub OAuth apps, and the Resend
    domain and API key as described in Provider setup. Do the Resend product
    update email steps too: the webhook, the event, and the Automation with its

@@ -91,8 +91,8 @@ fn downloads(query: &str) -> String {
         "<div class=\"stack\"><a class=\"button primary\" href=\"{}\">Download for macOS</a><a class=\"button outline\" href=\"{}\">Download for macOS Intel</a><a class=\"button outline\" href=\"{}\">Download for Linux x64</a><a class=\"button outline\" href=\"{}\">Download for Linux Arm64</a></div>",
         link("/download?platform=macos-arm64", query),
         link("/download?platform=macos-x64", query),
-        link("/download?platform=linux-x64", query),
-        link("/download?platform=linux-arm64", query),
+        link("/download?platform=linux-desktop-x64", query),
+        link("/download?platform=linux-desktop-arm64", query),
     )
 }
 

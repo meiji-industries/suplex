@@ -371,6 +371,30 @@ pub fn delete_token(db: &Connection, token_hash: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Queues one PostHog event under `key` once: a second call with the same key
+/// queues nothing, and the event ID is derived from the key.
+pub fn enqueue_posthog_once(
+    db: &Connection,
+    key: &str,
+    event_name: &str,
+    distinct_id: &str,
+    timestamp: &str,
+    properties: &Value,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT OR IGNORE INTO billing_telemetry_events (source_event_id, event_name, distinct_id, company_id, insert_id, timestamp, properties_json) VALUES (?1, ?2, ?3, '', ?4, ?5, ?6)",
+        params![
+            format!("hosted:{key}"),
+            event_name,
+            distinct_id,
+            suplex_exception::event_uuid(&format!("hosted:{key}")),
+            timestamp,
+            properties.to_string()
+        ],
+    )?;
+    Ok(())
+}
+
 /// Queues one PostHog event for the hosted telemetry outbox.
 // Account and site events share billing_telemetry_events with
 // company_id = ''; give them their own outbox if the billing columns diverge.

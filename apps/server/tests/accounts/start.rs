@@ -400,14 +400,46 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
             assert_eq!(&html[head..head + GTM_HEAD.len()], GTM_HEAD, "{path}");
             assert_eq!(html.matches("GTM-N739QG5C").count(), 2, "{path}");
             assert!(
-                html[head + GTM_HEAD.len()..]
-                    .starts_with("    <script src=\"/consent.js\" defer></script>\n"),
+                html[head + GTM_HEAD.len()..].starts_with(
+                    "    <script src=\"/consent.js\" defer></script>\n    <script src=\"/analytics.js\" defer></script>\n"
+                ),
                 "{path}"
             );
             let body = html.find("<body>\n").unwrap() + "<body>\n".len();
             assert_eq!(&html[body..body + GTM_BODY.len()], GTM_BODY, "{path}");
             assert!(head + GTM_HEAD.len() < html.find("<title>").unwrap());
         }
+    }
+
+    /// suplex.sh pages load the website PostHog snippet with the suplex.sh
+    /// configuration first. The script itself loads PostHog only with consent.
+    #[tokio::test]
+    async fn suplex_sh_pages_load_the_consented_page_view_script() {
+        let f = Fixture::new().await;
+        let script = f.get("/analytics.js", &[]).await;
+        assert_eq!(script.status(), 200);
+        assert_eq!(
+            script.headers()["content-type"],
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(script.headers()["cache-control"], "public, max-age=300");
+        assert!(script.headers().get("set-cookie").is_none());
+        let text = script.text().await.unwrap();
+        let config = include_str!("../../src/hosted/analytics-config.js");
+        let snippet = include_str!("../../src/hosted/framer-attribution.js");
+        assert_eq!(text, format!("{config}{snippet}"));
+        assert!(text.contains("surface: \"suplex.sh\""));
+        for path in ["/terms", "/privacy", "/support"] {
+            let html = f.get(path, &[]).await.text().await.unwrap();
+            let consent = html.find("<script src=\"/consent.js\" defer></script>").unwrap();
+            let analytics = html.find("<script src=\"/analytics.js\" defer></script>").unwrap();
+            assert!(consent < analytics, "{path}");
+        }
+        // The download page offers the Linux desktop app, as the website and invitations do.
+        let html = f.get("/start", &[]).await.text().await.unwrap();
+        assert!(html.contains("/download?platform=linux-desktop-x64"));
+        assert!(html.contains("/download?platform=linux-desktop-arm64"));
+        assert!(!html.contains("platform=linux-x64") && !html.contains("platform=linux-arm64"));
     }
 
     fn attempt_in(html: &str) -> String {

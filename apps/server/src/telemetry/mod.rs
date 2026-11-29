@@ -142,13 +142,26 @@ fn state(database: &SuplexDatabase) -> DatabaseResult<Option<State>> {
         .optional()?)
 }
 
-/// Records that an administrator saw the notice.
+/// Records that an administrator saw the notice, and starts the send position
+/// at the rows that exist now. The send loop runs once a minute; a later
+/// baseline would also swallow what happens right after the notice, such as
+/// the first project that onboarding creates.
 pub fn acknowledge(database: &mut SuplexDatabase, now: DateTime<Utc>) -> DatabaseResult<()> {
-    database.connection().execute(
-        "INSERT INTO suplex_telemetry (id, notice_at) VALUES ('host', ?1) ON CONFLICT(id) DO UPDATE SET notice_at = COALESCE(notice_at, excluded.notice_at)",
-        [rfc3339_millis(now)],
-    )?;
-    Ok(())
+    database.transaction(true, |database| {
+        database.connection().execute(
+            "INSERT INTO suplex_telemetry (id, notice_at) VALUES ('host', ?1) ON CONFLICT(id) DO UPDATE SET notice_at = COALESCE(notice_at, excluded.notice_at)",
+            [rfc3339_millis(now)],
+        )?;
+        let unset: bool = database.connection().query_row(
+            "SELECT audit_cursor IS NULL OR lifecycle_cursor IS NULL FROM suplex_telemetry WHERE id = 'host'",
+            [],
+            |row| row.get(0),
+        )?;
+        if unset {
+            baseline(database)?;
+        }
+        Ok(())
+    })
 }
 
 /// Forgets the send position, so rows written while telemetry is off are
@@ -1763,6 +1776,31 @@ pub(crate) mod tests {
         );
         let sent = serde_json::to_string(&collected.events).unwrap();
         assert!(!sent.contains("p_early") && !sent.contains("ACME") && !sent.contains("secret"));
+    }
+
+    #[test]
+    fn a_project_created_right_after_the_notice_and_before_the_next_send_is_sent() {
+        let mut database = database();
+        let now = Utc::now();
+        // History before the notice stays unsent.
+        audit(&database, "project_created", r#"{"projectId":"p_before"}"#);
+        // Onboarding: the administrator accepts the notice, then creates the
+        // first project within the same minute, before the send loop runs.
+        acknowledge(&mut database, now).unwrap();
+        audit(&database, "project_created", r#"{"projectId":"p_first"}"#);
+        let projects = |collected: Collected| {
+            collected
+                .events
+                .iter()
+                .filter(|event| event["event"] == "project_created")
+                .map(|event| event["properties"]["project_id"].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(projects(send(&mut database, now)), [json!("p_first")]);
+        // A second answer to the notice does not move the send position.
+        audit(&database, "project_created", r#"{"projectId":"p_second"}"#);
+        acknowledge(&mut database, now).unwrap();
+        assert_eq!(projects(send(&mut database, now)), [json!("p_second")]);
     }
 
     #[test]

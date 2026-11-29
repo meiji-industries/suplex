@@ -18,7 +18,10 @@ The host sends only when all of these are true:
 - An administrator answered the notice that the application shows on first use.
 
 Rows written before the notice, or while telemetry is off, are never sent. The
-next send starts from the rows that exist then.
+answer to the notice sets the send position to the rows that exist at that
+moment, so a row written after the answer is sent, even when it comes before
+the next send. When telemetry turns on again, the next send starts from the
+rows that exist then.
 
 The notice shows in the application frame and in the onboarding wizard, at the
 top of every onboarding screen. Onboarding runs outside the application frame,
@@ -58,6 +61,13 @@ user action.
   The hosted service sends an `$identify` when the login browser carried
   a `suplex_visitor` cookie from `suplex.sh/download`. That merges the website
   visitor into the account person.
+- Hosted events use these persons too: `signup_complete` uses the account,
+  and `subscribe` uses the account of the billing account. So the website
+  visitor, the signup, and the subscription join in one person.
+  `host_started` and the other host events use `<installation ID>:host`, which
+  never merges into that person. Join a host to an account through the `host`
+  group: `account_signed_up` and `signup_complete` carry the installation ID
+  that started the login.
 - Browser and host events also join through the `host` and `company` groups.
   Browser properties include the user role and company plan, without names.
 - Hosts that sent an email through the retired telemetry notice keep that
@@ -306,8 +316,31 @@ the account ID. Properties are `provider` (`google`, `github`, or `email`),
 `$lib` (`suplex-hosted`), `$groups.host` (the installation ID), and `$set.email`.
 These events use the hosted outbox and need `BILLING_TELEMETRY` and
 `BILLING_POSTHOG_KEY` on the hosted service. Without both, the service queues
-and sends nothing, so a deployment without them shows no signups. The billing
-processor pass drains the outbox.
+and sends nothing, so a deployment without them shows no signups.
+
+A login that creates an account also sends `signup_complete`, the funnel event,
+in the same transaction. `distinct_id` is the account ID. Properties are
+`method` (`google`, `github`, or `email`), `$lib` (`suplex-hosted`),
+`$groups.host`, the same UTM values and `referring_domain` as
+`account_signed_up`, and `plan` (`free`) when the login came from an app. A
+`/start` login starts its Pro trial after the account exists, so its event has
+no `plan`. The event ID comes from the account ID, so the event is queued once.
+A returning login and the login that confirms an account deletion send no
+`signup_complete`. The done page `dataLayer` push of the same name does not
+change ([conversion events](accounts.md#conversion-events)).
+
+A failure to queue an account or billing event never changes a login or a
+webhook response.
+
+### Hosted outbox delivery
+
+The hosted service sends its outbox every 30 seconds, after the billing
+processor pass, also when that pass fails. One request holds at most 100
+events. PostHog refuses a whole request for one invalid event, so after a
+refusal (400 or 413) the service sends each event alone. An event that PostHog
+refuses alone, or that has no `distinct_id`, is dropped with `last_error =
+'rejected'`. Other failures retry after 30 seconds, 2, 8, and 32 minutes, and
+the event is dropped after the fifth failure (`last_error = 'delivery_failed'`).
 
 `account_signed_up` also carries first-touch attribution when the browser has
 it: `utm_source`, `utm_medium`, `utm_campaign`, `utm_content`, `utm_term`, and
@@ -331,8 +364,12 @@ independent of an installation's usage setting. The optional
 Stripe or RevenueCat provider secrets.
 
 Only authenticated, environment-matched provider webhooks produce billing
-events. They use installation/company groups, `$lib=suplex-billing`, and
-`billing_environment` (`sandbox` or `production`). Provider customer IDs, payment
+events. They use `$lib=suplex-billing` and `billing_environment` (`sandbox` or
+`production`). The person is the Suplex account ID when the billing account
+belongs to a Suplex account (`billing_accounts.registration_id` is an
+`accounts.id`), else the installation ID that registered it. The `host` and
+`company` groups are the registering installation and company; a Suplex
+account's billing account has neither. Provider customer IDs, payment
 details, emails, and raw webhook bodies are excluded. Delivery uses a durable
 queue with bounded retries; analytics failure does not stop billing work.
 
@@ -343,6 +380,11 @@ queue with bounded retries; analytics failure does not stop billing work.
 | `billing_invoice_paid` | `amount_paid_minor`, `currency` when present |
 | `billing_payment_failed`, `billing_payment_action_required` | `amount_due_minor`, `currency` when present |
 | `billing_refund_issued` | `refund_amount_minor` (the verified increment), `currency` when measurable |
+| `subscribe` | From `checkout.session.completed` when the session is `complete`, paid or needs no payment, and has this service's `suplex_operation_id`: `value` (major units), `currency` (uppercase ISO code), `transaction_id` (the Checkout Session ID), and `plan` (`pro` or `team`, from the checkout that created the session). Queued once per session. |
+
+`subscribe` is the funnel event. It comes from the verified webhook, so it does
+not depend on the browser returning to `/checkout/return`. The `dataLayer` push
+on that page is separate and does not change.
 
 RevenueCat reports separate initial-purchase, renewal, cancellation,
 uncancellation, expiration, billing-issue, refund, transfer, pause, and
@@ -364,6 +406,12 @@ or an automatic link from a website visit to a native installation.
 The integration prepares a local conversion event and an optional data-layer
 handoff. It installs no advertising pixel. See the
 [Framer setup](posthog.md#install-on-framer) for the supported consent interface.
+
+The suplex.sh pages (`/start`, login, done, billing return, and legal pages)
+load the same snippet and record only a consented `$pageview` with
+`surface=suplex.sh`, under the same rules. A valid `visitor` URL parameter is
+its PostHog identity, so these page views join the website visitor. No query
+or fragment is sent. See [PostHog on suplex.sh](posthog.md#posthog-on-suplexsh).
 
 The `suplex.sh/download` route ([`apps/server/src/hosted/site.rs`](../apps/server/src/hosted/site.rs)) sends `download_started` for download
 requests from the install script and website. Properties are `platform`

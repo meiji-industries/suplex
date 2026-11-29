@@ -394,6 +394,7 @@ mod tests {
             cols: 80,
             rows: 24,
             output: b"done\r\n".to_vec(),
+            plain: None,
         };
         crate::moves::save_transcript(database, run_id, transcript).unwrap();
     }

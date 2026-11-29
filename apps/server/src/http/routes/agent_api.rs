@@ -15,7 +15,7 @@ use axum::{
     routing::{delete, get, patch, post, put},
 };
 use chrono::Utc;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::{
     delivery::agent_delivery::{AgentDelivery, AgentPrincipal},
@@ -25,6 +25,7 @@ use crate::{
     },
     identity::external_agents::{self, Principal},
     moves,
+    platform::agent_update,
     shared::js_json,
     tasks::{
         agent_api, agent_profiles, agent_transcript, agent_turns, images::MAX_TASK_REQUEST_BYTES,
@@ -42,6 +43,14 @@ const DELIVERY_COMMANDS: [&str; 6] = [
     "request_merge_approval",
     "merge_pull_request",
 ];
+
+/// The Agent API version that `openapi.json` publishes.
+static API_VERSION: LazyLock<String> = LazyLock::new(|| {
+    serde_json::from_str::<Value>(include_str!("agent_api_openapi.json"))
+        .ok()
+        .and_then(|document| document["info"]["version"].as_str().map(str::to_owned))
+        .expect("generated OpenAPI has a version")
+});
 
 static OPENAPI: LazyLock<String> = LazyLock::new(|| {
     js_json::stringify(
@@ -74,12 +83,15 @@ pub fn capabilities(
     moves_grant: bool,
     transcripts_grant: bool,
     project_agents_grant: bool,
+    system_health_grant: bool,
+    apply_update_grant: bool,
 ) -> Value {
     let mut autonomous = vec![
         "create_backlog_task",
         "create_queued_task",
         "update_task",
         "list_profiles",
+        "get_update_status",
     ];
     autonomous.extend(agent_api::task_commands(answers));
     if agent_delivery {
@@ -91,6 +103,7 @@ pub fn capabilities(
             "get_move",
             "create_move",
             "update_move",
+            "patch_move",
             "delete_move",
             "start_move",
             "list_move_runs",
@@ -106,6 +119,12 @@ pub fn capabilities(
     if project_agents_grant {
         autonomous.push("update_project_agents");
     }
+    if system_health_grant {
+        autonomous.push("get_system_health");
+    }
+    if apply_update_grant {
+        autonomous.push("apply_update");
+    }
     let mut unavailable = Vec::new();
     if !answers {
         unavailable.push(contracts::ANSWER_HUMAN_QUESTION);
@@ -120,10 +139,12 @@ pub fn capabilities(
         vec!["task_human_answer"]
     };
     json!({
-        "apiVersion": "v1",
+        "apiVersion": API_VERSION.as_str(),
+        "serverVersion": env!("CARGO_PKG_VERSION"),
         "capabilities": {
-            "read": {"task": true, "workflows": true, "templates": true, "moves": moves_grant, "transcripts": transcripts_grant, "profiles": true},
+            "read": {"task": true, "workflows": true, "templates": true, "moves": moves_grant, "transcripts": transcripts_grant, "profiles": true, "systemHealth": system_health_grant},
             "projectAgents": project_agents_grant,
+            "applyUpdate": apply_update_grant,
             "create": {"backlogTask": true, "queuedTask": true, "deliveryTargets": ["local_worktree", "remote_branch", "pull_request_draft", "pull_request_ready", "merged"]},
             "taskControl": true, "delivery": agent_delivery, "merge": agent_delivery, "humanDecisions": answers,
         },
@@ -141,6 +162,11 @@ pub fn router() -> Router<AppState> {
             .route(&format!("{prefix}/me"), get(me))
             .route(&format!("{prefix}/openapi.json"), get(openapi))
             .route(&format!("{prefix}/capabilities"), get(capabilities_route))
+            .route(&format!("{prefix}/health"), get(system_health))
+            .route(
+                &format!("{prefix}/update"),
+                get(update_status).post(apply_update),
+            )
             .route(&format!("{prefix}/workflows"), get(workflows))
             .route(&format!("{prefix}/templates"), get(templates))
             .route(&format!("{prefix}/profiles"), get(profiles))
@@ -154,7 +180,10 @@ pub fn router() -> Router<AppState> {
             )
             .route(
                 &format!("{prefix}/moves/{{move_id}}"),
-                get(get_move).put(update_move).delete(delete_move),
+                get(get_move)
+                    .put(update_move)
+                    .patch(patch_move)
+                    .delete(delete_move),
             )
             .route(
                 &format!("{prefix}/moves/{{move_id}}/runs"),
@@ -246,7 +275,13 @@ async fn list_moves(
     };
     respond(
         state.with_database(|database| {
-            moves::agent_list(database, &principal, &query.project_id).map(|value| json!(value))
+            moves::agent_list(
+                database,
+                &principal,
+                &query.project_id,
+                &state.host_terminals,
+            )
+            .map(|value| json!(value))
         }),
         StatusCode::OK,
         true,
@@ -263,7 +298,8 @@ async fn get_move(
     };
     respond(
         state.with_database(|database| {
-            moves::agent_get(database, &principal, &move_id).map(|value| json!(value))
+            moves::agent_get(database, &principal, &move_id, &state.host_terminals)
+                .map(|value| json!(value))
         }),
         StatusCode::OK,
         true,
@@ -280,7 +316,8 @@ async fn list_move_runs(
     };
     respond(
         state.with_database(|database| {
-            moves::agent_runs(database, &principal, &move_id).map(|value| json!(value))
+            moves::agent_runs(database, &principal, &move_id, &state.host_terminals)
+                .map(|value| json!(value))
         }),
         StatusCode::OK,
         true,
@@ -297,7 +334,8 @@ async fn get_move_run(
     };
     respond(
         state.with_database(|database| {
-            moves::agent_run(database, &principal, &run_id).map(|value| json!(value))
+            moves::agent_run(database, &principal, &run_id, &state.host_terminals)
+                .map(|value| json!(value))
         }),
         StatusCode::OK,
         true,
@@ -307,46 +345,70 @@ async fn get_move_run_transcript(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(run_id): Path<String>,
+    RawQuery(query): RawQuery,
 ) -> Response {
-    let principal = match bearer(&state, &headers, true) {
-        Ok(value) => value,
-        Err(response) => return *response,
-    };
+    let principal = attempt!(bearer(&state, &headers, true));
+    let query = attempt!(validated(
+        typed::moves::MoveRunOutputQuery::parse(Some(&contracts::query_object(query.as_deref()))),
+        true
+    ));
     respond(
         state.with_database(|database| {
-            moves::agent_transcript(database, &principal, &run_id).map(|value| json!(value))
+            moves::agent_output(
+                database,
+                &principal,
+                &run_id,
+                &state.host_terminals,
+                query.cursor,
+                Some(query.limit as usize),
+            )
+            .map(|value| json!(value))
         }),
         StatusCode::OK,
         true,
     )
 }
 
-fn move_body(value: &Value) -> Result<(moves::MoveBody, String, Option<String>), Box<Response>> {
+fn move_contract(body: Map<String, Value>) -> Result<moves::MoveBody, Box<Response>> {
+    moves::MoveBody::parse(Some(&Value::Object(body))).map_err(|failure| match failure {
+        typed::ContractFailure::Issues(findings) => {
+            Box::new(agent_api_runtime::validation(findings, true))
+        }
+        typed::ContractFailure::Unhandled | typed::ContractFailure::Internal(_) => {
+            Box::new(agent_api_runtime::failure("contract failed".into(), true))
+        }
+    })
+}
+
+/// A Move request split into its fields, its idempotency key, and its
+/// `updatedAt` revision.
+struct MoveRequest {
+    fields: Map<String, Value>,
+    key: String,
+    updated: Option<String>,
+}
+
+fn move_request(value: &Value) -> Result<MoveRequest, Box<Response>> {
     let object = value
         .as_object()
         .ok_or_else(|| Box::new(agent_api_runtime::validation(vec![], true)))?;
     let key = object
         .get("idempotencyKey")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+        .unwrap_or_default()
+        .to_owned();
     let updated = object
         .get("updatedAt")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let mut body = object.clone();
-    body.remove("idempotencyKey");
-    body.remove("updatedAt");
-    let parsed =
-        moves::MoveBody::parse(Some(&Value::Object(body))).map_err(|failure| match failure {
-            typed::ContractFailure::Issues(findings) => {
-                Box::new(agent_api_runtime::validation(findings, true))
-            }
-            typed::ContractFailure::Unhandled | typed::ContractFailure::Internal(_) => {
-                Box::new(agent_api_runtime::failure("contract failed".into(), true))
-            }
-        })?;
-    Ok((parsed, key.unwrap_or_default(), updated))
+    let mut fields = object.clone();
+    fields.remove("idempotencyKey");
+    fields.remove("updatedAt");
+    Ok(MoveRequest {
+        fields,
+        key,
+        updated,
+    })
 }
 
 async fn create_move(
@@ -359,12 +421,14 @@ async fn create_move(
     let Some(body) = body else {
         return agent_api_runtime::validation(vec![], true);
     };
-    let (move_body, key, _) = attempt!(move_body(&body));
+    let MoveRequest { fields, key, .. } = attempt!(move_request(&body));
+    let move_body = attempt!(move_contract(fields));
     if key.is_empty() {
         return agent_api_runtime::validation(vec![], true);
     }
-    let result =
-        state.with_database(|database| moves::agent_create(database, &principal, move_body, &key));
+    let result = state.with_database(|database| {
+        moves::agent_create(database, &principal, move_body, &key, &state.host_terminals)
+    });
     match result {
         Ok((created, value)) => no_store(
             if created {
@@ -378,25 +442,65 @@ async fn create_move(
     }
 }
 
+/// `PUT` replaces a Move and `PATCH` changes only the fields it sends. Both
+/// accept the Move as `GET` returns it and need its current `updatedAt`.
 async fn update_move(
+    state: State<AppState>,
+    headers: HeaderMap,
+    move_id: Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    change_move(state, headers, move_id, body, moves::AgentUpdate::Replace).await
+}
+
+async fn patch_move(
+    state: State<AppState>,
+    headers: HeaderMap,
+    move_id: Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    change_move(state, headers, move_id, body, moves::AgentUpdate::Merge).await
+}
+
+async fn change_move(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(move_id): Path<String>,
     body: Result<Bytes, BytesRejection>,
+    mode: moves::AgentUpdate,
 ) -> Response {
     let body = attempt!(parsed_body(&headers, body, true));
     let principal = attempt!(bearer(&state, &headers, true));
     let Some(body) = body else {
         return agent_api_runtime::validation(vec![], true);
     };
-    let (move_body, _, updated) = attempt!(move_body(&body));
+    let MoveRequest {
+        fields, updated, ..
+    } = attempt!(move_request(&body));
     let Some(updated) = updated else {
         return agent_api_runtime::validation(vec![], true);
     };
+    // The live grants decide what this agent can read before the body is checked.
+    let stored = match state.with_database(|database| {
+        moves::agent_get(database, &principal, &move_id, &state.host_terminals)
+    }) {
+        Ok(stored) => stored,
+        Err(error) => return agent_api_runtime::failure(error, true),
+    };
+    let move_body = attempt!(move_contract(moves::agent_update_request(
+        &stored, &fields, mode
+    )));
     respond(
         state.with_database(|database| {
-            moves::agent_update(database, &principal, &move_id, move_body, &updated)
-                .map(|v| json!(v))
+            moves::agent_update(
+                database,
+                &principal,
+                &move_id,
+                move_body,
+                &updated,
+                &state.host_terminals,
+            )
+            .map(|v| json!(v))
         }),
         StatusCode::OK,
         true,
@@ -444,10 +548,8 @@ async fn start_move(
     )
     .await
     {
-        Ok((created, mut run)) => {
-            run.live = state
-                .host_terminals
-                .contains(&moves::shell::terminal_id(&run.id));
+        Ok((created, run)) => {
+            let run = moves::observed(&state.host_terminals, run);
             no_store(
                 if created {
                     StatusCode::CREATED
@@ -469,9 +571,11 @@ async fn stop_move_run(
     let result = state.with_database(|database| moves::agent_stop(database, &principal, &run_id));
     match result {
         Ok(_) => {
+            // The response follows the recorded result of the stopped run.
             state
                 .host_terminals
-                .close(&moves::shell::terminal_id(&run_id));
+                .close_and_wait(&moves::shell::terminal_id(&run_id))
+                .await;
             StatusCode::NO_CONTENT.into_response()
         }
         Err(error) => agent_api_runtime::failure(error, true),
@@ -487,9 +591,11 @@ async fn archive_move_run(
         state.with_database(|database| moves::agent_archive(database, &principal, &run_id));
     match result {
         Ok(()) => {
+            // The response follows the recorded result of the stopped run.
             state
                 .host_terminals
-                .close(&moves::shell::terminal_id(&run_id));
+                .close_and_wait(&moves::shell::terminal_id(&run_id))
+                .await;
             StatusCode::NO_CONTENT.into_response()
         }
         Err(error) => agent_api_runtime::failure(error, true),
@@ -625,8 +731,98 @@ async fn capabilities_route(State(state): State<AppState>, headers: HeaderMap) -
             principal.moves_grant,
             principal.transcripts_grant,
             principal.project_agents_grant,
+            principal.system_health_grant,
+            principal.apply_update_grant,
         ),
     )
+}
+
+/// The host health snapshot of `GET /api/health`, unchanged, for an agent with
+/// the administrator's system health grant. It has no provider context: that
+/// needs a signed-in user.
+async fn system_health(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let principal = attempt!(bearer(&state, &headers, true));
+    respond(
+        agent_system_health(&state, &principal).await,
+        StatusCode::OK,
+        true,
+    )
+}
+
+/// The grant check and snapshot shared by the route and the in-process MCP tool.
+pub(crate) async fn agent_system_health(
+    state: &AppState,
+    principal: &Principal,
+) -> Result<Value, Box<dyn Error + Send + Sync>> {
+    state.with_database(|database| {
+        external_agents::require_system_health_grant(database, principal)
+    })?;
+    Ok(crate::platform::health::snapshot(state, Vec::new(), None).await)
+}
+
+/// The host update state, the agent's permission to apply it, and the tasks a
+/// restart affects. Every paired agent can read it.
+async fn update_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let principal = attempt!(bearer(&state, &headers, true));
+    let query = attempt!(validated(
+        contracts::AgentUpdateQuery::parse(Some(&contracts::query_object(query.as_deref()))),
+        true
+    ));
+    respond(
+        agent_update_status(&state, &principal, &query).await,
+        StatusCode::OK,
+        true,
+    )
+}
+
+/// The update status read shared by the route and the in-process MCP tool.
+pub(crate) async fn agent_update_status(
+    state: &AppState,
+    principal: &Principal,
+    query: &contracts::AgentUpdateQuery,
+) -> Result<Value, Box<dyn Error + Send + Sync>> {
+    Ok(serde_json::to_value(
+        agent_update::status(state, principal, query).await?,
+    )?)
+}
+
+/// Apply the pending host update with the administrator's apply update grant.
+async fn apply_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let body = attempt!(parsed_body(&headers, body, true));
+    let principal = attempt!(bearer(&state, &headers, true));
+    let request = attempt!(validated(
+        contracts::AgentUpdateApplyBody::parse(body.as_ref()),
+        true
+    ));
+    match agent_apply_update(&state, &principal, &request).await {
+        Ok((status, body)) => no_store(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+            &body,
+        ),
+        Err(error) => agent_api_runtime::failure(error, true),
+    }
+}
+
+/// The apply command shared by the route and the in-process MCP tool: its
+/// HTTP status and result.
+pub(crate) async fn agent_apply_update(
+    state: &AppState,
+    principal: &Principal,
+    request: &contracts::AgentUpdateApplyBody,
+) -> Result<(u16, Value), Box<dyn Error + Send + Sync>> {
+    let result = agent_update::apply(state, principal, request).await?;
+    Ok((
+        agent_update::apply_status(&result),
+        serde_json::to_value(result)?,
+    ))
 }
 
 async fn workflows(
@@ -1140,3 +1336,6 @@ async fn delivery_provenance(
 
 #[cfg(test)]
 include!("../../../tests/routes/agent_api.rs");
+
+#[cfg(test)]
+include!("../../../tests/routes/agent_update.rs");

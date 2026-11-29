@@ -33,7 +33,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{BridgeEvent, clamp, exit_reason};
+use super::{
+    BridgeEvent, clamp, exit_reason,
+    plain::{Page, PlainLog, PlainText},
+};
 
 // Fixed scrollback (about 5 MiB at 80 columns, 32 MiB at 500);
 // size it by width if wide terminals use too much memory.
@@ -45,6 +48,9 @@ const READ_BYTES: usize = 16 * 1024;
 const LINGER: Duration = Duration::from_secs(5);
 /// Time between SIGHUP and SIGKILL when a terminal closes.
 const HANGUP_GRACE: Duration = Duration::from_secs(1);
+/// After the process ends, the longest wait for output it wrote before it
+/// ended. A background process that keeps the PTY open cannot hold the exit.
+const DRAIN_LIMIT: Duration = Duration::from_millis(500);
 const KEPT_ENVIRONMENT: [&str; 7] = [
     "HOME",
     "USER",
@@ -65,9 +71,31 @@ pub struct Transcript {
     pub rows: u16,
     /// Bytes that reproduce the screen on a reset xterm.
     pub output: Vec<u8>,
+    /// The plain-text log, when the terminal keeps one.
+    pub plain: Option<PlainText>,
 }
 
-type SaveTranscript = Box<dyn FnOnce(Transcript) + Send>;
+/// How a terminal's process ended, with its transcript.
+pub struct Exit {
+    pub transcript: Transcript,
+    /// The process exit code. None when a signal ended it.
+    pub code: Option<i32>,
+    /// Whether Suplex closed the terminal before its process ended.
+    pub closed: bool,
+}
+
+type SaveExit = Box<dyn FnOnce(Exit) + Send>;
+type SaveCommandExit = Box<dyn FnOnce(i32, Transcript) + Send>;
+
+/// A file that the terminal's command writes its exit code to, followed by a
+/// newline, before the terminal continues with another process.
+struct CommandExit {
+    path: PathBuf,
+    save: SaveCommandExit,
+}
+
+/// How often a terminal looks for its command's exit code.
+const COMMAND_EXIT_POLL: Duration = Duration::from_millis(200);
 
 /// How to start a terminal.
 pub struct Spec {
@@ -77,9 +105,11 @@ pub struct Spec {
     task_id: Option<String>,
     linger: bool,
     persistent: bool,
-    on_exit: Option<SaveTranscript>,
+    on_exit: Option<SaveExit>,
+    command_exit: Option<CommandExit>,
     /// Variables beyond the user environment, never in an argument.
     environment: Vec<(String, String)>,
+    plain_log: bool,
 }
 
 /// `$SHELL`, else `/bin/zsh`, else `/bin/sh`.
@@ -106,7 +136,9 @@ impl Spec {
             linger: false,
             persistent: false,
             on_exit: None,
+            command_exit: None,
             environment: Vec::new(),
+            plain_log: false,
         }
     }
 
@@ -120,7 +152,9 @@ impl Spec {
             linger: true,
             persistent: false,
             on_exit: None,
+            command_exit: None,
             environment: Vec::new(),
+            plain_log: false,
         }
     }
 
@@ -135,7 +169,9 @@ impl Spec {
             linger: false,
             persistent: false,
             on_exit: None,
+            command_exit: None,
             environment: Vec::new(),
+            plain_log: false,
         }
     }
 
@@ -151,12 +187,15 @@ impl Spec {
             linger: false,
             persistent: true,
             on_exit: None,
+            command_exit: None,
             environment: Vec::new(),
+            plain_log: false,
         }
     }
 
-    /// A move run: a command in a login shell that stays open while no
-    /// browser shows it, until the person ends it or Suplex stops.
+    /// A move run: a command in a login shell. The terminal stays open while
+    /// no browser shows it, until the command ends, the person ends it, or
+    /// Suplex stops.
     pub fn move_run(command: &str, cwd: PathBuf) -> Self {
         Self {
             persistent: true,
@@ -164,10 +203,34 @@ impl Spec {
         }
     }
 
-    /// Gives the terminal's transcript to `save` when its process ends, for
-    /// any reason. It runs on a blocking thread before shutdown completes.
-    pub fn with_transcript(mut self, save: impl FnOnce(Transcript) + Send + 'static) -> Self {
+    /// Gives how the process ended, and its transcript, to `save` when the
+    /// process ends, for any reason. It runs on a blocking thread before
+    /// shutdown completes.
+    pub fn with_exit(mut self, save: impl FnOnce(Exit) + Send + 'static) -> Self {
         self.on_exit = Some(Box::new(save));
+        self
+    }
+
+    /// Gives the exit code that the command writes to `path`, and the
+    /// transcript at that moment, to `save` once. The terminal looks for the
+    /// file while its process runs and once more when it ends, before the
+    /// `with_exit` callback, then removes the file.
+    pub fn with_command_exit(
+        mut self,
+        path: PathBuf,
+        save: impl FnOnce(i32, Transcript) + Send + 'static,
+    ) -> Self {
+        self.command_exit = Some(CommandExit {
+            path,
+            save: Box::new(save),
+        });
+        self
+    }
+
+    /// Keeps a plain-text log of the output, readable while the terminal
+    /// runs and given with each transcript.
+    pub fn with_plain_log(mut self) -> Self {
+        self.plain_log = true;
         self
     }
 
@@ -222,6 +285,7 @@ enum Command {
 
 struct Screen {
     parser: vt100::Parser,
+    plain: Option<PlainLog>,
     exited: Option<String>,
 }
 
@@ -281,9 +345,39 @@ impl HostTerminals {
             .is_some_and(|terminal| !terminal.close.is_cancelled())
     }
 
+    /// Ends terminal `id`. It is no longer live at once, and stays readable
+    /// through [`Self::plain_page`] until its process has ended and its exit
+    /// callback has finished.
     pub fn close(&self, id: &str) {
-        if let Some(terminal) = lock(&self.terminals).remove(id) {
+        if let Some(terminal) = lock(&self.terminals).get(id) {
             terminal.close.cancel();
+        }
+    }
+
+    /// A page of terminal `id`'s plain-text log, while its process runs or
+    /// its exit is being saved. `None` without a terminal or a log.
+    pub fn plain_page(
+        &self,
+        id: &str,
+        cursor: Option<u64>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Option<Page> {
+        let terminal = lock(&self.terminals).get(id).cloned()?;
+        let screen = lock(&terminal.screen);
+        screen
+            .plain
+            .as_ref()
+            .map(|log| log.page(cursor, limit, max_bytes))
+    }
+
+    /// Closes terminal `id` and waits a bounded time for its process to end
+    /// and its exit callback to finish.
+    pub async fn close_and_wait(&self, id: &str) {
+        let terminal = lock(&self.terminals).get(id).cloned();
+        if let Some(terminal) = terminal {
+            terminal.close.cancel();
+            let _ = tokio::time::timeout(HANGUP_GRACE * 3, terminal.finished.cancelled()).await;
         }
     }
 
@@ -363,6 +457,7 @@ fn spawn(
         persistent: spec.persistent,
         screen: Mutex::new(Screen {
             parser: vt100::Parser::new(rows, cols, SCROLLBACK_LINES),
+            plain: spec.plain_log.then(PlainLog::new),
             exited: None,
         }),
         events: broadcast::channel(BACKLOG).0,
@@ -379,6 +474,7 @@ fn spawn(
         reader,
         child,
         spec.on_exit,
+        spec.command_exit,
     ));
     Ok(terminal)
 }
@@ -400,7 +496,8 @@ async fn run(
     terminal: Arc<Terminal>,
     mut reader: pty_process::OwnedReadPty,
     mut child: Child,
-    on_exit: Option<SaveTranscript>,
+    on_exit: Option<SaveExit>,
+    mut command_exit: Option<CommandExit>,
 ) {
     let pid = child
         .id()
@@ -410,6 +507,8 @@ async fn run(
     let mut reading = true;
     let mut hangup: Option<Instant> = None;
     let mut killed = false;
+    let mut poll = tokio::time::interval(COMMAND_EXIT_POLL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let status = loop {
         tokio::select! {
             // Output that is already buffered reaches viewers before the exit.
@@ -419,6 +518,9 @@ async fn run(
                 _ => reading = false,
             },
             status = child.wait() => break status,
+            _ = poll.tick(), if command_exit.is_some() => {
+                command_exit = observe_command_exit(&terminal, command_exit).await;
+            }
             () = terminal.close.cancelled(), if hangup.is_none() => {
                 signal(&mut child, pid, Signal::SIGHUP);
                 hangup = Some(Instant::now());
@@ -430,6 +532,27 @@ async fn run(
             }
         }
     };
+    // Output the process wrote just before it ended can reach the PTY after
+    // the exit. Read it until the PTY closes, so the transcript ends with it.
+    if reading {
+        let deadline = Instant::now() + DRAIN_LIMIT;
+        while let Ok(Ok(count)) = tokio::time::timeout_at(deadline, reader.read(&mut buffer)).await
+        {
+            if count == 0 {
+                break;
+            }
+            terminal.publish(&buffer[..count]);
+        }
+    }
+    // A command that wrote its code just before the process ended still counts.
+    if let Some(unobserved) = observe_command_exit(&terminal, command_exit).await {
+        let _ = std::fs::remove_file(&unobserved.path);
+    }
+    let code = status
+        .as_ref()
+        .ok()
+        .and_then(std::process::ExitStatus::code);
+    let closed = hangup.is_some();
     let reason = exit_reason(status);
     let transcript = {
         let mut screen = lock(&terminal.screen);
@@ -437,10 +560,22 @@ async fn run(
         let _ = terminal.events.send(Event::Exited(reason.into()));
         let output = replay(&mut screen.parser);
         let (rows, cols) = screen.parser.screen().size();
-        Transcript { cols, rows, output }
+        // The process ended, so its unfinished last line is final.
+        let plain = screen.plain.as_ref().map(|log| log.snapshot().finished());
+        Transcript {
+            cols,
+            rows,
+            output,
+            plain,
+        }
     };
     if let Some(save) = on_exit {
-        let _ = tokio::task::spawn_blocking(move || save(transcript)).await;
+        let exit = Exit {
+            transcript,
+            code,
+            closed,
+        };
+        let _ = tokio::task::spawn_blocking(move || save(exit)).await;
     }
     let mut terminals = lock(&registry);
     if terminals
@@ -452,6 +587,27 @@ async fn run(
     drop(terminals);
     terminal.close.cancel();
     terminal.finished.cancel();
+}
+
+/// Gives the command's exit code to its callback once the command wrote it.
+/// Returns the watch while the code is not there yet.
+async fn observe_command_exit(
+    terminal: &Terminal,
+    command_exit: Option<CommandExit>,
+) -> Option<CommandExit> {
+    let command_exit = command_exit?;
+    let code = std::fs::read_to_string(&command_exit.path)
+        .ok()
+        .filter(|text| text.ends_with('\n'))
+        .and_then(|text| text.trim().parse::<i32>().ok());
+    let Some(code) = code else {
+        return Some(command_exit);
+    };
+    let _ = std::fs::remove_file(&command_exit.path);
+    let transcript = terminal.transcript();
+    let save = command_exit.save;
+    let _ = tokio::task::spawn_blocking(move || save(code, transcript)).await;
+    None
 }
 
 /// Owns the PTY write half, so a child that does not read its input cannot
@@ -488,9 +644,25 @@ async fn write(
 }
 
 impl Terminal {
+    fn transcript(&self) -> Transcript {
+        let mut screen = lock(&self.screen);
+        let output = replay(&mut screen.parser);
+        let (rows, cols) = screen.parser.screen().size();
+        let plain = screen.plain.as_ref().map(PlainLog::snapshot);
+        Transcript {
+            cols,
+            rows,
+            output,
+            plain,
+        }
+    }
+
     fn publish(&self, bytes: &[u8]) {
         let mut screen = lock(&self.screen);
         screen.parser.process(bytes);
+        if let Some(log) = screen.plain.as_mut() {
+            log.process(bytes);
+        }
         let (rows, cols) = screen.parser.screen().size();
         let _ = self.events.send(Event::Output(bytes.into(), cols, rows));
     }
@@ -768,17 +940,97 @@ mod tests {
         let terminals = HostTerminals::default();
         let id = unique();
         let (sender, received) = tokio::sync::oneshot::channel();
-        let spec = command("seq 1 60; printf ready; cat")
-            .with_transcript(move |transcript| drop(sender.send(transcript)));
+        let spec =
+            command("seq 1 60; printf ready; cat").with_exit(move |exit| drop(sender.send(exit)));
         let mut viewer = terminals.open(&id, spec, 80, 24).unwrap();
         follow(&mut viewer, &mut parser(), |text| text.contains("ready")).await;
         terminals.close(&id);
-        let transcript = received.await.unwrap();
+        let exit = received.await.unwrap();
+        assert!(exit.closed && exit.code.is_none());
+        let transcript = exit.transcript;
         assert_eq!((transcript.cols, transcript.rows), (80, 24));
         let mut replayed = vt100::Parser::new(24, 80, SCROLLBACK_LINES);
         replayed.process(&transcript.output);
         replayed.screen_mut().set_scrollback(usize::MAX);
         assert!(replayed.screen().contents().starts_with("1\n2\n"));
+    }
+
+    #[tokio::test]
+    async fn a_command_exit_code_arrives_while_the_terminal_stays_open() {
+        let terminals = HostTerminals::default();
+        let id = unique();
+        let file = std::env::temp_dir().join(format!("{id}.exit"));
+        let (sender, received) = tokio::sync::oneshot::channel();
+        let (exited, exit) = tokio::sync::oneshot::channel();
+        let script = format!(
+            "printf before; (exit 3); printf '%s\\n' \"$?\" > '{}'; printf after; cat",
+            file.display()
+        );
+        let spec = command(&script)
+            .with_plain_log()
+            .with_command_exit(file.clone(), move |code, transcript| {
+                drop(sender.send((code, transcript)));
+            })
+            .with_exit(move |exit| drop(exited.send(exit)));
+        let mut viewer = terminals.open(&id, spec, 80, 24).unwrap();
+        let (code, transcript) = tokio::time::timeout(Duration::from_secs(20), received)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(code, 3);
+        assert!(String::from_utf8_lossy(&transcript.output).contains("before"));
+        assert!(terminals.contains(&id) && !file.exists());
+        follow(&mut viewer, &mut parser(), |text| text.contains("after")).await;
+        let live = terminals.plain_page(&id, None, 100, 60_000).unwrap();
+        assert_eq!(live.partial_line.as_deref(), Some("beforeafter"));
+        terminals.close(&id);
+        let exit = exit.await.unwrap();
+        assert!(exit.closed);
+        assert_eq!(exit.transcript.plain.unwrap().lines, ["beforeafter"]);
+        // The registry drops the terminal once its exit callback returns.
+        for _ in 0..100 {
+            if terminals.plain_page(&id, None, 100, 60_000).is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the ended terminal stayed in the registry");
+    }
+
+    #[test]
+    fn a_move_run_is_its_command_in_a_login_shell_and_nothing_after() {
+        let spec = Spec::move_run("make\nexit 3", std::env::temp_dir());
+        assert_eq!(spec.program, login_shell());
+        assert_eq!(spec.args, ["-l", "-c", "make\nexit 3"]);
+        assert!(spec.persistent && spec.command_exit.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_move_run_ends_with_its_command_and_keeps_its_last_output() {
+        let terminals = HostTerminals::default();
+        let id = unique();
+        let (sender, received) = tokio::sync::oneshot::channel();
+        let spec = Spec::move_run(
+            "seq 1 5000\nprintf 'last line'\nexit 4",
+            std::env::temp_dir(),
+        )
+        .with_exit(move |exit| drop(sender.send(exit)));
+        let _viewer = terminals.open(&id, spec, 80, 24).unwrap();
+        let exit = tokio::time::timeout(Duration::from_secs(20), received)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((exit.code, exit.closed), (Some(4), false));
+        let mut replayed = vt100::Parser::new(24, 80, SCROLLBACK_LINES);
+        replayed.process(&exit.transcript.output);
+        assert!(replayed.screen().contents().contains("5000\nlast line"));
+        for _ in 0..50 {
+            if !terminals.contains(&id) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the move run terminal is still open");
     }
 
     #[tokio::test]

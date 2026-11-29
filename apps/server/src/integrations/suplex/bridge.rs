@@ -139,6 +139,25 @@ impl Bridge {
                 self.request(Method::GET, "/api/agent/capabilities", None, &[])
                     .await
             }
+            "suplex_get_system_health" => {
+                self.request(Method::GET, "/api/agent/health", None, &[])
+                    .await
+            }
+            "suplex_update_status" => {
+                let query = super::update_status_arguments(args).map_err(invalid)?;
+                let route = if query.check {
+                    "/api/agent/update?check=true"
+                } else {
+                    "/api/agent/update"
+                };
+                self.request(Method::GET, route, None, &[]).await
+            }
+            "suplex_apply_update" => {
+                let body = super::apply_update_arguments(args).map_err(invalid)?;
+                let body = serde_json::to_value(body).map_err(|error| error.to_string())?;
+                self.request(Method::POST, "/api/agent/update", Some(body), &[])
+                    .await
+            }
             "suplex_list_workflows" | "suplex_list_templates" => {
                 let project_id = super::project_arguments(args).map_err(invalid)?;
                 let route = if name == "suplex_list_workflows" {
@@ -318,13 +337,13 @@ impl Bridge {
                     .await
             }
             "suplex_update_move" => {
-                let (id, body, updated) = super::move_update_arguments(args).map_err(invalid)?;
-                let mut value = serde_json::to_value(body).map_err(|e| e.to_string())?;
-                value["updatedAt"] = json!(updated);
+                let (id, mut body, updated) =
+                    super::move_update_arguments(args).map_err(invalid)?;
+                body.insert("updatedAt".to_owned(), json!(updated));
                 self.request(
-                    Method::PUT,
+                    Method::PATCH,
                     &format!("/api/agent/moves/{}", encode(&id)),
-                    Some(value),
+                    Some(Value::Object(body)),
                     &[],
                 )
                 .await
@@ -374,10 +393,18 @@ impl Bridge {
                 .await
             }
             "suplex_get_move_run_transcript" => {
-                let id = super::run_id_arguments(args).map_err(invalid)?;
+                let tool = super::move_run_output_arguments(args).map_err(invalid)?;
+                let mut pairs = vec![("limit", tool.limit.to_string())];
+                if let Some(cursor) = tool.cursor {
+                    pairs.push(("cursor", cursor.to_string()));
+                }
                 self.request(
                     Method::GET,
-                    &format!("/api/agent/move-runs/{}/transcript", encode(&id)),
+                    &format!(
+                        "/api/agent/move-runs/{}/transcript?{}",
+                        encode(&tool.run_id),
+                        query(&pairs)
+                    ),
                     None,
                     &[],
                 )
@@ -845,11 +872,41 @@ mod tests {
             "name":"Stale", "prompt":"Build it", "runner":"task", "workflow":"standard", "deliveryTarget":"local_worktree", "confirm":false
         })).await;
         assert_eq!(stale["status"], 412);
-        let updated = call("suplex_update_move", json!({
-            "moveId":move_id, "updatedAt":updated_at, "projectId":"project_api",
-            "name":"Bridge move updated", "prompt":"Build it", "runner":"task", "workflow":"standard", "deliveryTarget":"local_worktree", "confirm":false
-        })).await;
+        // The Move as suplex_get_move returns it is accepted; read-only fields are ignored.
+        let mut read = call("suplex_get_move", json!({"moveId":move_id})).await["body"].clone();
+        read["moveId"] = json!(move_id);
+        read["name"] = json!("Bridge move updated");
+        let updated = call("suplex_update_move", read).await;
         assert_eq!(updated["status"], 200, "{updated}");
+        // A partial update toggles confirm and keeps every other field.
+        let reviewed = call("suplex_create_move", json!({
+            "projectId":"project_api", "name":"Bridge review", "prompt":"Review it",
+            "runner":"pull_request_tasks", "confirm":true, "idempotencyKey":"bridge-move-create-2"
+        })).await;
+        assert_eq!(reviewed["status"], 201, "{reviewed}");
+        let toggled = call("suplex_update_move", json!({
+            "moveId":reviewed["body"]["id"], "updatedAt":reviewed["body"]["updatedAt"], "confirm":false
+        })).await;
+        assert_eq!(
+            (
+                toggled["status"].as_u64(),
+                toggled["body"]["confirm"].as_bool(),
+                toggled["body"]["name"].as_str(),
+                toggled["body"]["prompt"].as_str(),
+                toggled["body"]["runner"].as_str()
+            ),
+            (
+                Some(200),
+                Some(false),
+                Some("Bridge review"),
+                Some("Review it"),
+                Some("pull_request_tasks")
+            ),
+            "{toggled}"
+        );
+        assert_eq!(call("suplex_update_move", json!({
+            "moveId":reviewed["body"]["id"], "updatedAt":toggled["body"]["updatedAt"], "schedule":"daily"
+        })).await["status"], 400);
         let stale_delete = call(
             "suplex_delete_move",
             json!({"moveId":move_id, "updatedAt":updated_at}),
@@ -871,11 +928,10 @@ mod tests {
             call("suplex_get_move_run", json!({"runId":run_id})).await["status"],
             200
         );
-        // Task runs have no terminal transcript; it is still the same concealed
-        // missing-transcript response exposed by the Agent API.
+        // Reading output needs the transcript grant, which this agent lacks.
         assert_eq!(
             call("suplex_get_move_run_transcript", json!({"runId":run_id})).await["status"],
-            404
+            403
         );
         assert_eq!(
             call("suplex_stop_move_run", json!({"runId":run_id})).await["status"],

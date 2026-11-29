@@ -18,8 +18,8 @@ it builds (Stripe return pages, OAuth callbacks, magic links) uses
 | `suplex.sh` | The origin. |
 | `www.suplex.sh` | 301 to `BILLING_PUBLIC_ORIGIN` with the same path and query. |
 
-The site serves `/download`, `/install.sh`, `/install.ps1`, `/bootstrap.sh`, `/terms`,
-`/privacy`, `/support`, and a 302 to `https://getsuplex.ai/` for every other
+The site serves `/download`, `/download/version`, `/install.sh`, `/install.ps1`,
+`/bootstrap.sh`, `/terms`, `/privacy`, `/support`, and a 302 to `https://getsuplex.ai/` for every other
 path. The 302 keeps the request query unchanged, so ad click ids, `utm_*`,
 `visitor`, and `_gl` reach the website; it removes only a `consent` parameter
 that is not valid (docs/posthog.md). Its pages are compiled into the binary
@@ -72,6 +72,7 @@ The wire types are in `apps/server/src/accounts/wire.rs`.
 | `GET /auth/done` | "You are signed in. Return to Suplex." With `?signup=<marker>` from a signup, it also pushes `signup_complete` once ([conversion events](#conversion-events)). |
 | `GET /account/delete` | Account deletion, linked from Settings > Profile (App Store guideline 5.1.1(v)). The person logs in with an attempt for the installation `suplex.sh-delete`; the callback goes to `GET /account/delete/confirm?attempt=`, and `POST` there deletes the account, its tokens and attempts, and the invitations it sent. Billing records stay. A subscription that renews must be cancelled first; if Suplex cannot read the subscription, the page asks for a retry. |
 | `GET /download?platform=&format=&visitor=` | 302 to the file in the live release manifest. Unknown platform or format is 404; a missing manifest or file is 502. |
+| `GET /download/version?platform=&channel=` | `{"version":"…"}` from the live release manifest, with `Access-Control-Allow-Origin: *`, for the website's download events ([PostHog](posthog.md#download-version)). Unknown platform or channel is 404; a missing manifest or version is 502. It sets no cookie and records no event. |
 
 Browser routes answer failures with a page, never with JSON. Auth routes have a
 64 KiB body limit and send `Cache-Control: no-store` and

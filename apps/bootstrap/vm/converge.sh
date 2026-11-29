@@ -1,6 +1,6 @@
 # Phase 2, over the tailnet as the admin user. Idempotent; rerun any time.
 # Env: ACCESS (tailscale|cloudflare|local|all), EXPOSURE (serve|funnel), DOMAIN + CF_TUNNEL_TOKEN (cloudflare), EXIT_NODE (empty = no egress enforcement), SUPLEX_PORT,
-# GIT_NAME, GIT_EMAIL, AGENT_TOOLS (claude-code codex devin opencode, or none), RESTORE (y = restore
+# GIT_NAME, GIT_EMAIL, AGENT_TOOLS (claude-code codex devin opencode antigravity, or none; antigravity also sets SUPLEX_ANTIGRAVITY=1 for the service), RESTORE (y = restore
 # /tmp/suplex-bootstrap/backup.tar.gz). The units and firewall were written to /tmp/suplex-bootstrap by the caller.
 # Root does provisioning only. Suplex and every agent run as the `suplex` user (Claude Code refuses
 # --dangerously-skip-permissions as root).
@@ -97,6 +97,7 @@ for tool in $AGENT_TOOLS; do case $tool in
   codex) as_suplex 'command -v codex >/dev/null || { npm install -g @openai/codex >/dev/null 2>&1; mise reshim; }; codex --version' ;;
   devin) as_suplex 'command -v devin >/dev/null || curl -fsSL https://cli.devin.ai/install.sh | bash >/dev/null 2>&1; devin --version' ;;
   opencode) as_suplex '[ -x ~/.opencode/bin/opencode ] || curl -fsSL https://opencode.ai/install | bash >/dev/null 2>&1; ~/.opencode/bin/opencode --version' ;;
+  antigravity) as_suplex '[ -x ~/.local/bin/agy ] || curl -fsSL https://antigravity.google/cli/install.sh | bash >/dev/null 2>&1; ~/.local/bin/agy --version' ;;
 esac; done
 as_suplex 'command -v herdr >/dev/null || curl -fsSL https://herdr.dev/install.sh | sh >/dev/null 2>&1; herdr --version | head -1'
 
@@ -163,6 +164,11 @@ install -d /etc/systemd/system/suplex.service.d
 # Suplex binds the same port Serve exposes; below 1024 that needs the bind capability (fine with NoNewPrivileges).
 if [ "$PORT" -lt 1024 ]; then printf '[Service]\nAmbientCapabilities=CAP_NET_BIND_SERVICE\n' > /etc/systemd/system/suplex.service.d/port.conf
 else rm -f /etc/systemd/system/suplex.service.d/port.conf; fi
+# Antigravity is experimental: Suplex offers and starts it only with SUPLEX_ANTIGRAVITY=1.
+case " $AGENT_TOOLS " in
+  *" antigravity "*) printf '[Service]\nEnvironment=SUPLEX_ANTIGRAVITY=1\n' > /etc/systemd/system/suplex.service.d/antigravity.conf ;;
+  *) rm -f /etc/systemd/system/suplex.service.d/antigravity.conf ;;
+esac
 # Serve routes from an earlier port or mode would linger; the supervisor re-adds the current one on start.
 command -v tailscale >/dev/null && tailscale serve reset >/dev/null 2>&1 || true
 systemctl daemon-reload

@@ -133,6 +133,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn download_version_reads_the_live_manifest_for_any_origin() {
+        let f = Fixture::new().await;
+        let response = f
+            .get(
+                "/download/version?platform=macos-arm64",
+                &[("origin", "https://getsuplex.ai")],
+            )
+            .await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["access-control-allow-origin"], "*");
+        assert_eq!(response.headers()["cache-control"], "public, max-age=300");
+        assert!(
+            response.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("application/json")
+        );
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap(),
+            serde_json::json!({ "version": "1.2.3" })
+        );
+
+        // Each platform and channel reads its own manifest.
+        f.answer(
+            "GET /stable/windows/x64/latest-windows.yml",
+            200,
+            "version: 1.13.7\r\nfiles:\r\n  - url: Suplex-1.13.7-windows-x64-setup.exe\r\n",
+        );
+        let windows = f.get("/download/version?platform=windows-x64", &[]).await;
+        assert_eq!(
+            windows.json::<serde_json::Value>().await.unwrap(),
+            serde_json::json!({ "version": "1.13.7" })
+        );
+        f.answer(
+            "GET /dev/linux/x64/latest-linux-desktop.yml",
+            200,
+            "version: 1.2.4-dev.202611131540\nfiles:\n  - url: Suplex-1.2.4-dev.202611131540-linux-x64.deb\n",
+        );
+        let dev = f
+            .get("/download/version?platform=linux-desktop-x64&channel=dev", &[])
+            .await;
+        assert_eq!(
+            dev.json::<serde_json::Value>().await.unwrap(),
+            serde_json::json!({ "version": "1.2.4-dev.202611131540" })
+        );
+
+        let unknown = f.get("/download/version?platform=windows", &[]).await;
+        assert_eq!(unknown.status(), 404);
+        assert_eq!(unknown.headers()["access-control-allow-origin"], "*");
+        assert_eq!(unknown.text().await.unwrap(), "Unknown platform.");
+        let channel = f
+            .get("/download/version?platform=macos-arm64&channel=beta", &[])
+            .await;
+        assert_eq!(channel.status(), 404);
+
+        let missing = f.get("/download/version?platform=macos-x64", &[]).await;
+        assert_eq!(missing.status(), 502);
+        assert_eq!(missing.text().await.unwrap(), "No release is published.");
+        f.answer("GET /stable/linux/x64/latest-linux.yml", 500, "down");
+        assert_eq!(
+            f.get("/download/version?platform=linux-x64", &[]).await.status(),
+            502
+        );
+        // A version that is missing or not a plain version is never returned.
+        for manifest in [
+            "files:\n  - url: suplex-1.2.3-arm64.tar.gz\n",
+            "version: <script>\nfiles: []\n",
+            "version: 1.2.3 extra\n",
+        ] {
+            f.answer("GET /stable/linux/arm64/latest-linux.yml", 200, manifest);
+            let invalid = f.get("/download/version?platform=linux-arm64", &[]).await;
+            assert_eq!(invalid.status(), 502, "{manifest}");
+            assert!(!invalid.text().await.unwrap().contains("script"));
+        }
+    }
+
+    #[tokio::test]
+    async fn download_version_keeps_no_visitor_attribution_or_event() {
+        let f = Fixture::new().await;
+        let response = f
+            .get(
+                "/download/version?platform=macos-arm64&visitor=0190a1b2-c3d4-7e5f&gclid=Cj0K&utm_source=getsuplex&_gl=1*abc",
+                &[("user-agent", "curl/8.7.1"), ("referer", "https://getsuplex.ai/welcome")],
+            )
+            .await;
+        assert_eq!(response.status(), 200);
+        assert!(response.headers().get("set-cookie").is_none());
+        assert!(f.events().is_empty());
+        f.get("/download/version?platform=macos-x64", &[]).await;
+        assert!(f.events().is_empty());
+    }
+
+    #[tokio::test]
     async fn download_sets_the_visitor_cookie_and_counts_the_download_unless_dnt() {
         let f = Fixture::new().await;
         let response = f

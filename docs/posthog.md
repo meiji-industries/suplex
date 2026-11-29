@@ -106,8 +106,9 @@ an approved exchange-rate source.
 
 The product-health dashboard covers native host activity, task workflow,
 delivery duration, version, OS, pull request outcomes, and consented website CTA
-and download events. It also reports server-observed `download_started` requests
-from `$lib=suplex-web`, in total and by platform. The download server assigns a
+and download events, including the consented `/welcome` page load
+`website_download_started`. It also reports server-observed `download_started`
+requests from `$lib=suplex-web`, in total and by platform. The download server assigns a
 new identity to each request, so these counts cannot be joined to a Framer
 visitor or native installation. They are independent of the consented
 `website_download_clicked` click count and do not change financial metrics.
@@ -185,7 +186,15 @@ window.SuplexAnalytics.denyConsent()
 window.SuplexAnalytics.clearConsent()
 ```
 
-After consent it records the initial page and History API navigation. It stores
+After consent it records the initial page and History API navigation. One
+page view records one `$pageview`: the script records a path only when it
+differs from the last recorded path. The query is not compared, because the
+event carries only `page_path`. The SDK `loaded` callback, a consent
+notification, and Framer's `replaceState` or `pushState` calls for the path it
+already shows, also with a changed or removed query, do not add a second
+`$pageview`. A navigation to another path, and a return to an earlier path,
+record a new one. A withdrawn choice resets this, so a later grant records the
+open page. It stores
 bounded first- and last-touch values for the UTM fields `source`, `medium`,
 `campaign`, `content`, and `term`; the referring hostname; and allowlisted click
 IDs. It never stores a referrer path or query. This attribution remains in the
@@ -204,30 +213,95 @@ Annotate CTA and download links in Framer:
 >Download</a>
 ```
 
-The live `/download?platform=` links are also recognized without annotations
-for the allowlisted values `macos-arm64`, `macos-x64`, `linux-x64`, and
-`linux-arm64`. This includes exact HTTPS links from `getsuplex.ai` to
-`suplex.sh/download`; matching paths on other hosts are ignored. The live
-`#pricing`, `#get`, and `/product` destinations are
-recognized as fixed CTA keys. Link text never becomes an analytics property.
-Set `window.SUPLEX_POSTHOG_CONFIG = { downloadVersion: "1.2.3" }` before the
-snippet when Framer has the current release version; a link-level
-`data-suplex-version` overrides it.
+The live `/download?platform=` links and same-site `/welcome?platform=` links
+are also recognized without annotations for the allowlisted values
+`macos-arm64`, `macos-x64`, `linux-x64`, `linux-arm64`, `linux-desktop-x64`, and
+`windows-x64`. A click sends `website_download_clicked` with `cta=download`
+(unless the link has a `data-suplex-cta` key), the platform, and the version.
+`/download` includes exact HTTPS links from `getsuplex.ai` to
+`suplex.sh/download`; matching paths on other hosts are ignored. A `/welcome`
+link with no platform or an unknown platform is not a download, even with
+`data-suplex-download`; it sends a CTA event only when it has a
+`data-suplex-cta` key. The live `#pricing`, `#get`, and `/product` destinations
+are recognized as fixed CTA keys. Link text never becomes an analytics property.
+
+The click listener is registered once, on `window`, in the capture phase, with
+the native `addEventListener`. Framer replaces `document.addEventListener` and
+runs those listeners after it navigates, so a `document` listener can miss the
+click. The listener captures nothing without granted consent or with a privacy
+signal.
+
+#### Download page
+
+A page load of `/welcome?platform=<allowlisted value>` sends
+`website_download_started` once, with the platform, the version, the safe page
+fields (`page_path` is `/welcome`, without the query), and the bounded
+attribution fields. It is sent when PostHog loads with granted consent, or when
+the visitor accepts later on that page. It waits up to 1.5 seconds for the
+version request (see [Download version](#download-version)), then is sent once
+with the version it knows. A request that fails or never answers gives
+`unknown`; it never stops the event. Later `replaceState` and `pushState`
+calls, including a URL without the query, do not send it again. A History API
+navigation to `/welcome?platform=` sends it when no earlier one was sent in
+this page load. A `/welcome` URL with no platform or an unknown platform, any
+other path, and a visitor who leaves `/welcome` before accepting send none.
+
+#### Download version
+
+The version is the first valid value of:
+
+1. the link's `data-suplex-version` (download clicks only);
+2. `window.SUPLEX_POSTHOG_CONFIG.downloadVersion`, set before the snippet;
+3. the version read from `https://suplex.sh/download/version` (the
+   `versionUrl` setting);
+4. `unknown`.
+
+A valid value matches `^[A-Za-z0-9._-]+$`, has at most 64 characters, and is
+not `unknown`. An invalid value falls through to the next one. A plain Framer
+paste needs no setting. To pin a version, set it before the snippet:
+
+```html
+<script>window.SUPLEX_POSTHOG_CONFIG = { downloadVersion: "1.2.3" };</script>
+```
+
+The script requests `/download/version?platform=<platform>` only with granted
+consent and no privacy signal, and only when no valid `downloadVersion` is
+set. It makes at most one request for each platform in each page load: for the
+`/welcome` platform, and for each download link on the page without its own
+version. It starts them when the visitor accepts, when PostHog loads, and on
+the window `load` event. The request has no query other than `platform`, sends
+no credentials, and sends no referrer. A missing `fetch`, a network error, a
+non-200 status, bad JSON, or an invalid value leaves the version `unknown`.
+A click never waits for a request: it uses the version known at the time of the
+click.
+
+`GET https://suplex.sh/download/version?platform=&channel=` takes the same
+`platform` and optional `channel` as `/download` and reads the same live
+release manifest. It returns `{"version":"1.2.3"}` with
+`Access-Control-Allow-Origin: *` and `Cache-Control: public, max-age=300`. An
+unknown platform or channel is 404; a missing manifest, or a manifest without a
+valid `version:` line, is 502. It sets no cookie, keeps no visitor or
+attribution, and records no `download_started` or other event.
 
 #### Links to suplex.sh
 
 With granted consent and no Do Not Track or Global Privacy Control signal, the
 script decorates every link and form whose target origin is
-`https://suplex.sh`, not only the classified CTAs. It adds the parameters in the
-capture phase of `click`, `auxclick`, `contextmenu`, and `submit`, as the
-consent script adds `consent`. It adds:
+`https://suplex.sh`, not only the classified CTAs. It adds the parameters when
+the script loads with a stored granted choice, when the visitor accepts, when
+PostHog loads, on the window `load` event, and in the capture phase of `click`,
+`auxclick`, `contextmenu`, and `submit`. It registers the event listeners on
+`window` with the native `addEventListener`, so they run before Framer's
+`document` listeners navigate. A returning visitor with a stored granted choice
+does not have to accept again. It adds:
 
 - The click IDs `gclid`, `gbraid`, `wbraid`, `msclkid`, and `fbclid`, and the
   UTM values `utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, and
   `utm_content`, from one stored touch: the last touch when it has a campaign
   value, else the first touch. A referrer-only last touch falls back to the
   first touch.
-- `_gl`, from the current page URL, or else from the landing URL.
+- `_gl`, from the page URL when links are decorated, or else from the landing
+  URL. The script reads it before a click, never in the click handler.
 - `visitor`, the visitor's PostHog distinct ID, when it matches
   `^[A-Za-z0-9._:-]{8,64}$`.
 
@@ -253,8 +327,12 @@ PostHog event properties on suplex.sh.
 Only the CTA label, destination hostname, platform, version, safe page fields,
 and bounded attribution fields are sent. Destination and referrer query strings
 are discarded. Automatic capture is off. Session replay is disabled and has no
-switch. Console capture is off. SDK
-URL properties pass through the same query and fragment scrubber before send.
+switch. Console capture is off. The SDK URL properties `$current_url`,
+`$initial_current_url`, and `$session_entry_url`, and the referrer properties
+`$referrer`, `$initial_referrer`, and `$session_entry_referrer`, are in
+`property_denylist`. `before_send` also reduces them, at the top level and in
+`$set` and `$set_once`: a URL to its origin and path, a referrer to its origin.
+No query (such as `gclid`) or fragment remains.
 Browser Do Not Track and Global Privacy Control signals prevent both the SDK and
 consent controls from loading. After a visitor accepts or rejects analytics, a
 compact **Analytics settings** button remains at the bottom left. It revokes the
@@ -262,10 +340,12 @@ saved choice, stops capture, and reopens the Accept/Reject bar. Without
 `consent.js` on the page, `window.SuplexAnalytics` still stores the choice and
 controls PostHog, but no banner shows.
 
-Every consented CTA or download also emits a local `suplex:conversion` browser
-event. `window.SUPLEX_POSTHOG_CONFIG = { enableDataLayer: true }`, set before the
-snippet, additionally pushes the same allowlisted object to `window.dataLayer`.
-This only prepares a consented handoff. The artifact installs no advertising
+Every consented CTA click, download click, and `website_download_started` also
+emits a local `suplex:conversion` browser event and, by default, pushes the
+same allowlisted object, with `event` set to the event name, to
+`window.dataLayer`. `window.SUPLEX_POSTHOG_CONFIG = { enableDataLayer: false }`,
+set before the snippet, turns off the push. Nothing is pushed without granted
+consent or with a privacy signal. This only prepares a consented handoff. The artifact installs no advertising
 pixel and must not be extended with one until the actual provider and account or
 pixel ID are supplied and approved.
 

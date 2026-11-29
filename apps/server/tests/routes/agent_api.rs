@@ -148,15 +148,25 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn agent_with(host: Option<crate::tasks::host::TaskHostHandle>) -> Agent {
+        agent_using(|state| match host {
+            Some(host) => state.with_task_host(host),
+            None => state,
+        })
+        .await
+    }
+
+    /// The agent API fixture with a change to its server state before the server starts.
+    pub(crate) async fn agent_using(
+        configure: impl FnOnce(crate::http::AppState) -> crate::http::AppState,
+    ) -> Agent {
         let root = std::env::temp_dir().join(format!("suplex-agent-api-{}", uuid::Uuid::new_v4()));
         let local = repository(&root);
         let (state, path) = route_auth::tests::state();
-        let mut state = state
-            .with_artifact_root(root.join("artifacts"))
-            .with_project_roots(root.join("repositories"), root.join("worktrees"));
-        if let Some(host) = host {
-            state = state.with_task_host(host);
-        }
+        let state = configure(
+            state
+                .with_artifact_root(root.join("artifacts"))
+                .with_project_roots(root.join("repositories"), root.join("worktrees")),
+        );
         let server = server(Some((state, path))).await;
         server.state.with_database(|database| {
             database.connection().execute(
@@ -466,9 +476,9 @@ pub(crate) mod tests {
         let (_, capabilities) = agent
             .call(reqwest::Method::GET, "/api/agent/capabilities", None)
             .await;
-        assert_eq!(capabilities, super::capabilities(true, false, false, false, false, false));
+        assert_eq!(capabilities, super::capabilities(true, false, false, false, false, false, false));
         assert_eq!(
-            super::capabilities(false, false, false, false, false, false)["unavailableCommands"],
+            super::capabilities(false, false, false, false, false, false, false)["unavailableCommands"],
             json!([
                 "answer_human_question",
                 "deliver_task",
@@ -2579,7 +2589,7 @@ pub(crate) mod tests {
         let (_, capabilities) = agent
             .call(reqwest::Method::GET, "/api/agent/capabilities", None)
             .await;
-        assert_eq!(capabilities, super::capabilities(true, false, false, false, false, false));
+        assert_eq!(capabilities, super::capabilities(true, false, false, false, false, false, false));
         assert!(capabilities["unavailableCommands"]
             .as_array()
             .unwrap()
@@ -2632,7 +2642,7 @@ pub(crate) mod tests {
         let (_, capabilities) = agent
             .call(reqwest::Method::GET, "/api/agent/capabilities", None)
             .await;
-        assert_eq!(capabilities, super::capabilities(true, true, false, false, false, false));
+        assert_eq!(capabilities, super::capabilities(true, true, false, false, false, false, false));
         assert!(capabilities["autonomousCommands"]
             .as_array()
             .unwrap()
@@ -2842,7 +2852,7 @@ pub(crate) mod tests {
         );
         grant_answers(server, &oauth_agent, true).await;
         let capabilities = rpc("tools/call", tool("suplex_capabilities", json!({}))).await;
-        assert_eq!(capabilities["body"], super::capabilities(true, true, false, false, false, false));
+        assert_eq!(capabilities["body"], super::capabilities(true, true, false, false, false, false, false));
         // The grant adds answer_human_question to permittedCommands, so the revision moves.
         let read = rpc("tools/call", tool("suplex_get_task", json!({"taskId": task_id}))).await;
         let mut answer = answer;

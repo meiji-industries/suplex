@@ -262,7 +262,7 @@ fn check_remote(
 fn valid_revision(value: &str) -> bool {
     value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
-fn packaged() -> bool {
+pub(crate) fn packaged() -> bool {
     std::env::var("SUPLEX_PACKAGED").as_deref() == Ok("1")
 }
 fn failure(action: &str, error: impl ToString) -> Value {

@@ -56,10 +56,22 @@ impl SuplexMcpRuntime {
                     principal.transcripts_grant,
                     principal.project_agents_grant,
                     principal.system_health_grant,
+                    principal.apply_update_grant,
                 ),
             )),
             "suplex_get_system_health" => {
                 Ok((200, routes::agent_system_health(state, principal).await?))
+            }
+            "suplex_update_status" => {
+                let query = super::update_status_arguments(args)?;
+                Ok((
+                    200,
+                    routes::agent_update_status(state, principal, &query).await?,
+                ))
+            }
+            "suplex_apply_update" => {
+                let body = super::apply_update_arguments(args)?;
+                routes::agent_apply_update(state, principal, &body).await
             }
             "suplex_list_workflows" => {
                 let project_id = super::project_arguments(args)?;
@@ -643,7 +655,9 @@ mod tests {
         .await;
         assert_eq!(
             capabilities["result"]["structuredContent"]["body"],
-            crate::http::routes::agent_api::capabilities(true, false, true, false, false, false)
+            crate::http::routes::agent_api::capabilities(
+                true, false, true, false, false, false, false
+            )
         );
     }
 }

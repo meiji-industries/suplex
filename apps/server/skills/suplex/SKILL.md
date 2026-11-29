@@ -22,7 +22,8 @@ Use the first transport that is available. All three speak the same API:
    `suplex_delete_move`, `suplex_start_move`, `suplex_list_move_runs`,
    `suplex_get_move_run`, `suplex_get_move_run_transcript`,
    `suplex_stop_move_run`, `suplex_archive_move_run`, `suplex_list_task_turns`,
-   `suplex_get_task_session_history`, `suplex_get_system_health`.
+   `suplex_get_task_session_history`, `suplex_get_system_health`,
+   `suplex_update_status`, `suplex_apply_update`.
 2. **The hosted Streamable HTTP MCP endpoint** with OAuth. Read
    `{SUPLEX_BASE_URL}/.well-known/oauth-protected-resource/mcp`. When its
    `resource` is `{SUPLEX_BASE_URL}/mcp`, the host advertises the endpoint.
@@ -65,6 +66,8 @@ python3 suplex_client.py tasks answer "$TASK_ID" --revision "$REVISION" --questi
 | `profiles [--role] [--project] [--include-archived]` | agent profiles |
 | `project-agents PROJECT --updated-at` | default agents of a project |
 | `health` | the host health snapshot; needs the system health grant |
+| `update status [--check]` | the host update state and the tasks a restart affects |
+| `update apply [--allow-active-tasks] [--key KEY]` | apply the pending host update; needs the apply update grant |
 | `tasks list`, `tasks get TASK` | read tasks; `--query NAME=VALUE` adds any other filter |
 | `tasks create`, `tasks update TASK --revision` | create or change a task; `--fields JSON` adds other request fields |
 | `tasks command TASK COMMAND --revision` | a lifecycle command; `--note` only for `send_task_note` |
@@ -154,8 +157,11 @@ agent-side rotation endpoint: issuing codes is an administrator action.
 ## Capability discovery
 
 Call `suplex_capabilities` (`GET /api/agent/capabilities`) before assuming any
-command exists. It reports `apiVersion`, `capabilities`, `autonomousCommands`,
-`unavailableCommands`, and `humanOnlyRecords`. A deployment can leave the agent
+command exists. It reports `apiVersion` (the Agent API version of
+`openapi.json`), `serverVersion` (the Suplex version on the host),
+`capabilities`, `autonomousCommands`, `unavailableCommands`, and
+`humanOnlyRecords`. `capabilities.applyUpdate` and `apply_update` in
+`autonomousCommands` show that this agent can apply a host update. A deployment can leave the agent
 delivery surface off, in which case `capabilities.delivery` and
 `capabilities.merge` are `false` and the delivery routes are not registered at
 all. Treat the served list as authoritative and never call a command it omits.
@@ -437,6 +443,45 @@ the administrator grant **Read system health**; `suplex_whoami` reports it as
 `systemHealthGrant`. Without it, Suplex returns
 `403 system_health_grant_required`: tell the person you work for which setting
 to turn on.
+
+### Host update
+
+`suplex_update_status` (`GET /api/agent/update`, `client.update_status`)
+returns the host update state. Every paired agent can read it:
+
+- `currentVersion`, `currentRevision`: the version that runs now.
+- `latestVersion` or `latestRevision`, and `updatePending`. A host that
+  installs releases reports versions; a host that runs a checkout reports
+  revisions. Send `check: true` (`?check=true`) to ask for the latest version
+  now. Suplex ignores it while an update applies.
+- `canApply`, with `cannotApplyReason` and `cannotApplyMessage` when it is
+  `false`: `no_installation`, `packaged` (the desktop app updates this host),
+  `not_supervised`, or `grant_required`.
+- `progress.phase`: `idle`, `started`, `restarting`, `done`, or `failed` with
+  the reason in `progress.error`.
+- `activeTasks`: the active and waiting tasks that a restart interrupts. Only
+  tasks in your granted projects have details; `otherCount` counts the others.
+
+`suplex_apply_update` (`POST /api/agent/update`, `client.apply_update`)
+applies the pending update and restarts the host. It needs the administrator
+grant **Apply Suplex updates**; `suplex_whoami` reports it as
+`applyUpdateGrant`. Without it, Suplex returns
+`403 apply_update_grant_required`: tell the person you work for which setting
+to turn on. Send a new `idempotencyKey` for each update you ask for:
+
+- No pending update: `200` with `outcome: "no_update"`. Nothing restarts.
+- An update applies already: `200` with `outcome: "already_applying"`.
+- Active tasks: `409 active_tasks_running` with `activeTasks`, and nothing
+  starts. Ask the person you work for before you send `allowActiveTasks: true`.
+- A host that cannot apply updates: `409 update_apply_unavailable` with
+  `reason`.
+- Otherwise `202` with `outcome: "started"` and `targetVersion` or
+  `targetRevision`.
+
+The host restarts during the update, so requests can fail for a short time.
+Read `suplex_update_status` until `progress.phase` is `done` or `failed`. The
+same `idempotencyKey` returns the same result with the current `progress`; it
+never starts a second update.
 
 ### Change a project's default agents
 

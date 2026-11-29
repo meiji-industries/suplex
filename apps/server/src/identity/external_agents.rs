@@ -61,6 +61,8 @@ pub struct Principal {
     pub project_agents_grant: bool,
     /// Read from the database on every request, so revocation applies immediately.
     pub system_health_grant: bool,
+    /// Read from the database on every request. The apply command checks it again.
+    pub apply_update_grant: bool,
 }
 
 crate::shared::wire_enum! {
@@ -108,6 +110,8 @@ pub struct AdminAgent {
     pub project_agents_granted_at: Option<String>,
     pub system_health_granted_by_user_id: Option<String>,
     pub system_health_granted_at: Option<String>,
+    pub apply_update_granted_by_user_id: Option<String>,
+    pub apply_update_granted_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -413,7 +417,7 @@ const ADMIN_COLUMNS: &str = "SELECT e.id, ag.name, ag.avatar_seed, e.company_id,
     e.paired_at, \
     (SELECT c.created_at FROM suplex_external_agent_credentials c WHERE c.agent_id = e.id AND c.revoked_at IS NULL ORDER BY c.created_at DESC LIMIT 1) AS credential_created_at, \
     CASE WHEN EXISTS (SELECT 1 FROM suplex_oauth_grants og WHERE og.agent_id = e.id) THEN 'oauth' ELSE 'credential' END AS connection_kind, \
-    e.last_used_at, e.revoked_at, e.created_at, e.updated_at, e.answer_granted_by_user_id, e.answer_granted_at, e.moves_granted_by_user_id, e.moves_granted_at, e.transcripts_granted_by_user_id, e.transcripts_granted_at, e.project_agents_granted_by_user_id, e.project_agents_granted_at, e.system_health_granted_by_user_id, e.system_health_granted_at \
+    e.last_used_at, e.revoked_at, e.created_at, e.updated_at, e.answer_granted_by_user_id, e.answer_granted_at, e.moves_granted_by_user_id, e.moves_granted_at, e.transcripts_granted_by_user_id, e.transcripts_granted_at, e.project_agents_granted_by_user_id, e.project_agents_granted_at, e.system_health_granted_by_user_id, e.system_health_granted_at, e.apply_update_granted_by_user_id, e.apply_update_granted_at \
     FROM suplex_external_agents e JOIN suplex_agents ag ON ag.id = e.id";
 
 fn admin_row(row: &Row<'_>) -> rusqlite::Result<AdminAgent> {
@@ -442,6 +446,8 @@ fn admin_row(row: &Row<'_>) -> rusqlite::Result<AdminAgent> {
         project_agents_granted_at: row.get(21)?,
         system_health_granted_by_user_id: row.get(22)?,
         system_health_granted_at: row.get(23)?,
+        apply_update_granted_by_user_id: row.get(24)?,
+        apply_update_granted_at: row.get(25)?,
         created_at: row.get(12)?,
         updated_at: row.get(13)?,
     })
@@ -761,17 +767,70 @@ pub fn require_system_health_grant(
     .into())
 }
 
+/// Let an external agent apply a pending Suplex update to this host, or revoke that authority.
+pub fn set_apply_update_grant(
+    database: &mut SuplexDatabase,
+    actor_user_id: &str,
+    agent_id: &str,
+    granted: bool,
+    now: DateTime<Utc>,
+) -> DatabaseResult<AdminAgent> {
+    require_admin(database, actor_user_id)?;
+    if !valid_id(agent_id) {
+        return Err(not_found("agent_not_found"));
+    }
+    let stamp = rfc3339_millis(now);
+    database.transaction(false, |database| {
+        let company_id = match agent_state(database, agent_id)? { Some((company_id, status)) if status != ExternalAgentStatus::Revoked => company_id, _ => return Err(not_found("agent_not_found")) };
+        database.connection().execute(
+            "UPDATE suplex_external_agents SET apply_update_granted_by_user_id = ?1, apply_update_granted_at = ?2, updated_at = ?4 WHERE id = ?3",
+            params![granted.then_some(actor_user_id), granted.then_some(&stamp), agent_id, stamp],
+        )?;
+        audit(database, (Some(actor_user_id), None), "external_agent_apply_update_grant_updated", &company_id, metadata(&[("agentId", agent_id), ("applyUpdateGranted", if granted { "true" } else { "false" })]), now)
+    })?;
+    admin_agent(database, agent_id)
+}
+
+/// Applying a Suplex update needs the administrator's apply update grant,
+/// read now so a revocation applies to the next call.
+pub fn require_apply_update_grant(
+    database: &SuplexDatabase,
+    principal: &Principal,
+) -> DatabaseResult<()> {
+    let granted: Option<bool> = database
+        .connection()
+        .query_row(
+            "SELECT apply_update_granted_at IS NOT NULL FROM suplex_external_agents WHERE id = ?1",
+            [&principal.agent_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if granted == Some(true) {
+        return Ok(());
+    }
+    Err(IdentityError::external_agent(
+        APPLY_UPDATE_GRANT_REQUIRED,
+        403,
+        "apply_update_grant_required",
+    )
+    .into())
+}
+
+/// The refusal message of a missing apply update grant. It names the setting.
+pub const APPLY_UPDATE_GRANT_REQUIRED: &str = "An administrator must turn on \"Apply Suplex updates\" for this agent in its actions on the Agents page";
+
 /// The administrator grants of one agent as stored now.
 struct StoredGrants {
     moves: bool,
     transcripts: bool,
     project_agents: bool,
     system_health: bool,
+    apply_update: bool,
 }
 
 fn stored_grants(database: &SuplexDatabase, agent_id: &str) -> DatabaseResult<StoredGrants> {
     Ok(database.connection().query_row(
-        "SELECT moves_granted_at IS NOT NULL, transcripts_granted_at IS NOT NULL, project_agents_granted_at IS NOT NULL, system_health_granted_at IS NOT NULL FROM suplex_external_agents WHERE id = ?1",
+        "SELECT moves_granted_at IS NOT NULL, transcripts_granted_at IS NOT NULL, project_agents_granted_at IS NOT NULL, system_health_granted_at IS NOT NULL, apply_update_granted_at IS NOT NULL FROM suplex_external_agents WHERE id = ?1",
         [agent_id],
         |row| {
             Ok(StoredGrants {
@@ -779,6 +838,7 @@ fn stored_grants(database: &SuplexDatabase, agent_id: &str) -> DatabaseResult<St
                 transcripts: row.get(1)?,
                 project_agents: row.get(2)?,
                 system_health: row.get(3)?,
+                apply_update: row.get(4)?,
             })
         },
     )?)
@@ -990,6 +1050,7 @@ pub fn authenticate(
             transcripts_grant: stored.transcripts,
             project_agents_grant: stored.project_agents,
             system_health_grant: stored.system_health,
+            apply_update_grant: stored.apply_update,
         })
     })
 }
@@ -1079,6 +1140,7 @@ pub fn provision_oauth_agent(
         transcripts_grant: false,
         project_agents_grant: false,
         system_health_grant: false,
+        apply_update_grant: false,
     })
 }
 
@@ -1119,6 +1181,7 @@ pub fn oauth_principal(
             transcripts_grant: stored.transcripts,
             project_agents_grant: stored.project_agents,
             system_health_grant: stored.system_health,
+            apply_update_grant: stored.apply_update,
         })
     })
 }

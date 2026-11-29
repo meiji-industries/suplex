@@ -87,11 +87,13 @@ pub fn profile_hash(profile_id: &str) -> String {
 }
 
 /// Error codes that an agent surface returns. Any other code is `other`.
-const ERROR_CODES: [&str; 50] = [
+const ERROR_CODES: [&str; 55] = [
+    "active_tasks_running",
     "advisor_profile_not_found",
     "advisor_role_not_in_workflow",
     "alt_profile_not_found",
     "answer_grant_required",
+    "apply_update_grant_required",
     "billing_unavailable",
     "command_in_progress",
     "configuration_invalid",
@@ -134,6 +136,9 @@ const ERROR_CODES: [&str; 50] = [
     "template_not_found",
     "transcripts_grant_required",
     "unsupported_media_type",
+    "update_apply_failed",
+    "update_apply_unavailable",
+    "update_check_failed",
     "validation_failed",
     "worker_profile_not_found",
     "workflow_not_found",

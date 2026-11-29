@@ -12,6 +12,8 @@ Git protects local work. Suplex never resets, stashes, cleans, or rebases the ch
 
 A host bundled in Suplex.app updates only when the desktop app is replaced. Its checkout update control is disabled.
 
+A paired agent can read the update state with `GET /api/agent/update` and, when an administrator turns on **Apply Suplex updates** for it, apply the pending update with `POST /api/agent/update`. The agent routes use the same `update::snapshot` and `update::request_apply` functions as the settings page (`apps/server/src/platform/agent_update.rs`). Before an apply, Suplex checks for an update, so a host with no pending update does not build or restart. It never checks while an update applies, because a check replaces the `applying` status. Active tasks stop the apply unless the agent sends `allowActiveTasks: true`. See [the agent API guide](agent-api.md#host-update).
+
 ## Desktop app updates
 
 The Tauri shell (`apps/desktop/src-tauri/src/updater.rs`) checks for, downloads, and

@@ -143,6 +143,21 @@ impl Bridge {
                 self.request(Method::GET, "/api/agent/health", None, &[])
                     .await
             }
+            "suplex_update_status" => {
+                let query = super::update_status_arguments(args).map_err(invalid)?;
+                let route = if query.check {
+                    "/api/agent/update?check=true"
+                } else {
+                    "/api/agent/update"
+                };
+                self.request(Method::GET, route, None, &[]).await
+            }
+            "suplex_apply_update" => {
+                let body = super::apply_update_arguments(args).map_err(invalid)?;
+                let body = serde_json::to_value(body).map_err(|error| error.to_string())?;
+                self.request(Method::POST, "/api/agent/update", Some(body), &[])
+                    .await
+            }
             "suplex_list_workflows" | "suplex_list_templates" => {
                 let project_id = super::project_arguments(args).map_err(invalid)?;
                 let route = if name == "suplex_list_workflows" {

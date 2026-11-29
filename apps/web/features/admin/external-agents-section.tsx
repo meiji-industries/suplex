@@ -49,6 +49,7 @@ export function ExternalAgentsSection({
   onSetTranscriptsGrant,
   onSetProjectAgentsGrant,
   onSetSystemHealthGrant,
+  onSetApplyUpdateGrant,
   onRevokeAgent,
   onClearPendingAction,
 }: {
@@ -65,6 +66,7 @@ export function ExternalAgentsSection({
   onSetTranscriptsGrant: (agent: ApiExternalAgent, granted: boolean) => Promise<void>;
   onSetProjectAgentsGrant: (agent: ApiExternalAgent, granted: boolean) => Promise<void>;
   onSetSystemHealthGrant: (agent: ApiExternalAgent, granted: boolean) => Promise<void>;
+  onSetApplyUpdateGrant: (agent: ApiExternalAgent, granted: boolean) => Promise<void>;
   onRevokeAgent: (agent: ApiExternalAgent) => Promise<void>;
   onClearPendingAction: () => void;
 }): ReactElement {
@@ -90,6 +92,7 @@ export function ExternalAgentsSection({
             const transcriptsGrantedAt = agent.transcriptsGrantedAt;
             const projectAgentsGrantedAt = agent.projectAgentsGrantedAt;
             const systemHealthGrantedAt = agent.systemHealthGrantedAt;
+            const applyUpdateGrantedAt = agent.applyUpdateGrantedAt;
             return (
               <SettingsTableRow
                 aria-label={`External agent ${agent.name}`}
@@ -220,6 +223,12 @@ export function ExternalAgentsSection({
                           onCheckedChange={(checked) => void onSetSystemHealthGrant(agent, checked)}
                         >
                           Read system health
+                        </DropdownMenuCheckboxItem>
+                        <DropdownMenuCheckboxItem
+                          checked={applyUpdateGrantedAt !== null && applyUpdateGrantedAt !== undefined}
+                          onCheckedChange={(checked) => void onSetApplyUpdateGrant(agent, checked)}
+                        >
+                          Apply Suplex updates
                         </DropdownMenuCheckboxItem>
                         <DropdownMenuCheckboxItem
                           checked={projectAgentsGrantedAt !== null && projectAgentsGrantedAt !== undefined}

@@ -292,6 +292,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn download_started_carries_utm_values_and_consented_click_ids() {
+        let f = Fixture::new().await;
+        let base = serde_json::json!({
+            "$lib": "suplex-web",
+            "$process_person_profile": false,
+            "$geoip_disable": true,
+            "platform": "macos-arm64",
+            "source": "browser",
+        });
+        let with = |extra: serde_json::Value| {
+            let mut properties = base.clone();
+            properties
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            properties
+        };
+        let campaign = "platform=macos-arm64&gclid=test-click.1&fbclid=fb_test-1&utm_source=ads&utm_medium=cpc&utm_campaign=launch%20week&utm_content=%3Cscript%3E&utm_term=agents&_gl=1*abc&visitor=0190a1b2-c3d4-7e5f&referring_domain=forged.example";
+        let utm = serde_json::json!({
+            "utm_source": "ads",
+            "utm_medium": "cpc",
+            "utm_campaign": "launch week",
+            "utm_term": "agents",
+        });
+        for (query, headers, expected) in [
+            // Consent: the valid UTM values and the click IDs.
+            (
+                format!("{campaign}&consent=granted"),
+                &[][..],
+                with(serde_json::json!({
+                    "utm_source": "ads",
+                    "utm_medium": "cpc",
+                    "utm_campaign": "launch week",
+                    "utm_term": "agents",
+                    "gclid": "test-click.1",
+                    "fbclid": "fb_test-1",
+                })),
+            ),
+            // No consent, a denial, or Sec-GPC: the UTM values only.
+            (campaign.to_owned(), &[][..], with(utm.clone())),
+            (
+                format!("{campaign}&consent=denied"),
+                &[][..],
+                with(utm.clone()),
+            ),
+            (
+                format!("{campaign}&consent=granted"),
+                &[("sec-gpc", "1")][..],
+                with(utm.clone()),
+            ),
+            // Nothing to carry.
+            ("platform=macos-arm64".to_owned(), &[][..], base.clone()),
+        ] {
+            let before = f.events().len();
+            let response = f.get(&format!("/download?{query}"), headers).await;
+            assert_eq!(response.status(), 302, "{query}");
+            let events = f.events();
+            assert_eq!(events.len(), before + 1, "{query}");
+            let (event, distinct_id, properties) = events.last().unwrap();
+            assert_eq!(event, "download_started");
+            // Anonymous: a fresh id, never the visitor.
+            assert!(uuid::Uuid::parse_str(distinct_id).is_ok());
+            assert_eq!(properties, &expected, "{query} {headers:?}");
+        }
+
+        // DNT: no cookie, no event, as before.
+        let before = f.events().len();
+        let dnt = f
+            .get(
+                &format!("/download?{campaign}&consent=granted"),
+                &[("dnt", "1")],
+            )
+            .await;
+        assert_eq!(dnt.status(), 302);
+        assert!(dnt.headers().get("set-cookie").is_none());
+        assert_eq!(f.events().len(), before);
+    }
+
+    #[tokio::test]
     async fn www_redirects_to_the_origin_and_compiled_pages_are_served() {
         let f = Fixture::new().await;
         assert_eq!(

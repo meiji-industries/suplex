@@ -281,17 +281,13 @@ when `BILLING_TELEMETRY=true` and `BILLING_POSTHOG_KEY` are set.
   `distinct_id` = account ID, `method`, `$groups.host`, the signup campaign,
   and `plan` when the login came from an app. The login that confirms an
   account deletion queues none.
-- `/download` queues `download_started` (`$lib=suplex-web`, platform, file,
-  and campaign properties). With a valid visitor from `?visitor=` or the
-  `suplex_visitor` cookie and no `Sec-GPC: 1`, `distinct_id` is that visitor,
-  so the download joins the website visit and, through `$identify`, the
-  account. Otherwise it uses a new random ID without a person profile.
-  `DNT: 1` queues nothing.
+- `/download` queues an anonymous `download_started` (`$lib=suplex-web`,
+  `platform`, `source`) with a new random ID, unless the request sends `DNT: 1`.
 - A verified Stripe `checkout.session.completed` for a paid session queues
   `subscribe` once per session, with `distinct_id` = the Suplex account of the
   billing account, else its registering installation.
 
-The joins are structural. The visitor, the download, the signup, and the
+The joins are structural. The website visitor, the signup, and the
 subscription are one PostHog person through `$identify`. Host events such as
 `host_started` use the `<installation>:host` person, which never merges into a
 user, so join a host to its account through the `host` group. See
@@ -477,11 +473,10 @@ GitHub, Resend, Stripe, RevenueCat, 1Password, and Framer.
    `curl -I https://www.suplex.sh/terms`.
 3. Change the Stripe webhook destination to `https://suplex.sh/webhooks/stripe`
    and the RevenueCat webhook to `https://suplex.sh/webhooks/revenuecat`.
-4. To send hosted PostHog events (`download_started`, account events,
-   `signup_complete`, `subscribe`, billing events, and hosted exceptions), set
-   `BILLING_TELEMETRY=true` and `BILLING_POSTHOG_KEY` as Fly secrets, if they
-   are not set. Check with `fly secrets list`. Without both, the service
-   queues nothing.
+4. To keep `download_started`, set `BILLING_TELEMETRY=true` and
+   `BILLING_POSTHOG_KEY` as Fly secrets, if they are not set. Account events,
+   `signup_complete`, `subscribe`, billing events, and hosted exceptions need
+   them too. Check with `fly secrets list`.
 5. Create the Google OAuth client, the two GitHub OAuth apps, and the Resend
    domain and API key as described in Provider setup. Do the Resend product
    update email steps too: the webhook, the event, and the Automation with its

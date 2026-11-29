@@ -61,10 +61,9 @@ user action.
   The hosted service sends an `$identify` when the login browser carried
   a `suplex_visitor` cookie from `suplex.sh/download`. That merges the website
   visitor into the account person.
-- Hosted events use these persons too: `download_started` uses the website
-  visitor when the request carries one, `signup_complete` uses the account,
+- Hosted events use these persons too: `signup_complete` uses the account,
   and `subscribe` uses the account of the billing account. So the website
-  visitor, the download, the signup, and the subscription join in one person.
+  visitor, the signup, and the subscription join in one person.
   `host_started` and the other host events use `<installation ID>:host`, which
   never merges into that person. Join a host to an account through the `host`
   group: `account_signed_up` and `signup_complete` carry the installation ID
@@ -330,8 +329,8 @@ A returning login and the login that confirms an account deletion send no
 `signup_complete`. The done page `dataLayer` push of the same name does not
 change ([conversion events](accounts.md#conversion-events)).
 
-A failure to queue a hosted event never changes a login, a download redirect,
-or a webhook response.
+A failure to queue an account or billing event never changes a login or a
+webhook response.
 
 ### Hosted outbox delivery
 
@@ -352,9 +351,7 @@ them in the first-party `suplex_attribution` cookie for 30 days, next to
 letters, digits, spaces, or `._~+-`; other values are dropped. The referrer
 keeps its hostname only, never its path or query. A request with `DNT: 1` keeps
 nothing. The cookie can also keep consented ad click IDs; they are stored on
-the new account and are not properties of account events. Only
-`download_started` sends `gclid`, `gbraid`, and `wbraid` (see
-[Website and attribution](#website-and-attribution)).
+the new account and are never event properties.
 `account_logged_in` carries no attribution. See
 [Suplex accounts](accounts.md#signup-attribution).
 
@@ -410,30 +407,13 @@ The integration prepares a local conversion event and an optional data-layer
 handoff. It installs no advertising pixel. See the
 [Framer setup](posthog.md#install-on-framer) for the supported consent interface.
 
-The `suplex.sh/download` route ([`apps/server/src/hosted/site.rs`](../apps/server/src/hosted/site.rs)) queues `download_started` for download
-requests from the install script and website, before it returns the redirect.
-Properties:
-
-- `platform`, the requested platform, such as `macos-arm64`, `linux-x64`, or
-  `bootstrap-macos-arm64`, and its `os` and `arch`;
-- `format` (such as `dmg` or `tar.gz`), `channel` (`stable` or `dev`), `file`
-  (the file name in the release manifest), and `version` when the manifest has
-  one;
-- `source` (`install_script` or `browser`) and `$lib` (`suplex-web`);
-- the UTM values and `referring_domain` that the request or its
-  `suplex_attribution` cookie has, as for a signup;
-- `gclid`, `gbraid`, and `wbraid` only when the consent rule kept them: they
-  came with `consent=granted`, and no request since had `consent=denied`,
-  `DNT: 1`, or `Sec-GPC: 1`.
-
-A referrer path or query is never sent. The person is the website visitor from
-the `visitor` query parameter, else from the `suplex_visitor` cookie, when the
-request has no `Sec-GPC: 1`. That joins the download to the consented website
-visit and, after a login in the same browser, to the account. Without a
-visitor, or with `Sec-GPC: 1`, the event uses a new random `distinct_id` and
-`$process_person_profile: false`. A request with `DNT: 1` sends nothing. No
-download joins a native installation. These service events are separate from
-consented website download clicks.
+The `suplex.sh/download` route ([`apps/server/src/hosted/site.rs`](../apps/server/src/hosted/site.rs)) sends `download_started` for download
+requests from the install script and website. Properties are `platform`
+(the requested platform, such as `macos-arm64`, `linux-x64`, or `bootstrap-macos-arm64`), `source`
+(`install_script` or `browser`), and `$lib` (`suplex-web`). Each request uses a
+new random `distinct_id`, so it does not link a download to a website browser
+or native installation. A request with `DNT: 1` sends nothing. These service
+events are separate from consented website download clicks.
 
 ## Local state
 

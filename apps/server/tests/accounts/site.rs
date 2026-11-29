@@ -146,23 +146,17 @@ mod tests {
             response.headers()["set-cookie"],
             "suplex_visitor=0190a1b2-c3d4-7e5f; Max-Age=31536000; Path=/; HttpOnly; SameSite=Lax; Secure"
         );
-        // The website visitor is the person, so the download joins the visit.
         let events = f.events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].0, "download_started");
-        assert_eq!(events[0].1, "0190a1b2-c3d4-7e5f");
+        assert!(uuid::Uuid::parse_str(&events[0].1).is_ok());
         assert_eq!(
             events[0].2,
             serde_json::json!({
                 "$lib": "suplex-web",
+                "$process_person_profile": false,
                 "$geoip_disable": true,
                 "platform": "macos-arm64",
-                "os": "macos",
-                "arch": "arm64",
-                "format": "dmg",
-                "channel": "stable",
-                "file": "Suplex-1.2.3-arm64.dmg",
-                "version": "1.2.3",
                 "source": "install_script",
             })
         );
@@ -185,11 +179,7 @@ mod tests {
 
         let invalid = f.get("/download?visitor=short", &[]).await;
         assert!(invalid.headers().get("set-cookie").is_none());
-        let anonymous = &f.events()[2];
-        assert_eq!(anonymous.2["source"], "browser");
-        // Without a visitor the event is anonymous: a fresh ID and no person profile.
-        assert!(uuid::Uuid::parse_str(&anonymous.1).is_ok());
-        assert_eq!(anonymous.2["$process_person_profile"], false);
+        assert_eq!(f.events()[2].2["source"], "browser");
 
         let dnt = f
             .get("/download?visitor=0190a1b2-c3d4-7e5f", &[("dnt", "1")])
@@ -206,105 +196,6 @@ mod tests {
         let sent = body["batch"].as_array().unwrap();
         assert_eq!(sent.len(), 3);
         assert!(sent.iter().all(|event| event["event"] == "download_started"));
-    }
-
-    #[tokio::test]
-    async fn download_started_joins_the_visitor_and_keeps_click_ids_only_with_consent() {
-        let f = Fixture::new().await;
-        const VISITOR: &str = "0190a1b2-c3d4-7e5f";
-        let cookie = format!("suplex_visitor={VISITOR}");
-        f.answer(
-            "GET /stable/linux/x64/latest-linux-desktop.yml",
-            200,
-            "files:\n  - url: Suplex-1.2.3-linux-x64.deb\n  - url: Suplex-1.2.3-linux-x64.rpm\n",
-        );
-
-        // The cookie from an earlier visit is the person. Consent keeps the
-        // Google Ads click IDs; the referrer keeps its hostname only.
-        let response = f
-            .get(
-                "/download?platform=linux-desktop-x64&format=rpm&utm_source=news&utm_campaign=launch&gclid=Cj0K-1&gbraid=gb-1&wbraid=wb-1&fbclid=fb-1&consent=granted",
-                &[
-                    ("cookie", &cookie),
-                    ("referer", "https://blog.example.com/post/secret?ref=ada@example.com"),
-                ],
-            )
-            .await;
-        assert_eq!(response.status(), 302);
-        let event = f.events().pop().unwrap();
-        assert_eq!(event.1, VISITOR);
-        assert_eq!(
-            event.2,
-            serde_json::json!({
-                "$lib": "suplex-web",
-                "$geoip_disable": true,
-                "platform": "linux-desktop-x64",
-                "os": "linux",
-                "arch": "x64",
-                "format": "rpm",
-                "channel": "stable",
-                "file": "Suplex-1.2.3-linux-x64.rpm",
-                "source": "browser",
-                "utm_source": "news",
-                "utm_campaign": "launch",
-                "referring_domain": "blog.example.com",
-                "gclid": "Cj0K-1",
-                "gbraid": "gb-1",
-                "wbraid": "wb-1",
-            })
-        );
-        // A manifest without a version sends no version.
-        assert!(event.2.get("version").is_none());
-
-        // Without consent a click ID is not kept or sent.
-        f.get("/download?gclid=Cj0K-2&utm_source=ads", &[]).await;
-        let event = f.events().pop().unwrap();
-        assert!(event.2.get("gclid").is_none(), "{}", event.2);
-        assert_eq!(event.2["utm_source"], "ads");
-
-        // Global Privacy Control: the event is anonymous, and no click ID is
-        // sent, even with consent in the query or a kept click ID.
-        let kept = format!("{cookie}; suplex_attribution=gclid=Cj0K-3");
-        f.get(
-            &format!("/download?visitor={VISITOR}&gclid=Cj0K-4&consent=granted"),
-            &[("sec-gpc", "1"), ("cookie", &kept)],
-        )
-        .await;
-        let event = f.events().pop().unwrap();
-        assert_ne!(event.1, VISITOR);
-        assert!(uuid::Uuid::parse_str(&event.1).is_ok());
-        assert_eq!(event.2["$process_person_profile"], false);
-        for key in ["gclid", "gbraid", "wbraid"] {
-            assert!(event.2.get(key).is_none(), "{}", event.2);
-        }
-
-        // Do Not Track queues nothing.
-        let count = f.events().len();
-        f.get(
-            &format!("/download?visitor={VISITOR}&consent=granted&gclid=Cj0K-5"),
-            &[("dnt", "1"), ("cookie", &cookie)],
-        )
-        .await;
-        assert_eq!(f.events().len(), count);
-
-        // No event carries a referrer path or query, an email, or another click ID.
-        let all = serde_json::to_string(&f.events()).unwrap();
-        assert!(!all.contains("secret") && !all.contains("ada@") && !all.contains("fb-1"));
-    }
-
-    #[tokio::test]
-    async fn a_failed_download_enqueue_does_not_change_the_redirect() {
-        let f = Fixture::new().await;
-        f.accounts
-            .hosted
-            .query(|db| db.execute_batch("DROP TABLE billing_telemetry_events"))
-            .unwrap();
-        let response = f.get("/download?visitor=0190a1b2-c3d4-7e5f", &[]).await;
-        assert_eq!(response.status(), 302);
-        assert_eq!(
-            response.headers()["location"],
-            format!("{}/stable/mac/arm64/Suplex-1.2.3-arm64.dmg", f.stub)
-        );
     }
 
     #[tokio::test]

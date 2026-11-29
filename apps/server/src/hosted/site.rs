@@ -12,13 +12,9 @@ use axum::{
     routing::get,
 };
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::json;
 
-use crate::accounts::hosted::{
-    Accounts, VISITOR_COOKIE,
-    attribution::{Attribution, privacy_signal},
-    valid_visitor, visitor_cookie,
-};
+use crate::accounts::hosted::{Accounts, VISITOR_COOKIE, valid_visitor};
 use crate::platform::environment_settings::UpdateChannel;
 
 const WEBSITE: &str = "https://getsuplex.ai/";
@@ -115,110 +111,35 @@ async fn download(
         return response;
     }
     remember_visitor(&accounts, &headers, query.visitor.as_deref(), &mut response);
-    let attribution = crate::accounts::hosted::attribution::remember(
+    crate::accounts::hosted::attribution::remember(
         &accounts.hosted.config.origin,
         &headers,
         uri.query(),
         &mut response,
     );
+    // Anonymous: a fresh id and no person profile (docs/telemetry.md).
     let source = headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|agent| agent.starts_with("curl/") || agent.contains("PowerShell/"));
-    let download = Download {
-        platform,
-        format,
-        channel,
-        file,
-        version: manifest_version(&text),
-        source: if source { "install_script" } else { "browser" },
-    };
-    let visitor = query
-        .visitor
-        .as_deref()
-        .filter(|visitor| valid_visitor(visitor))
-        .or_else(|| visitor_cookie(&headers));
-    let (distinct_id, properties) = download_event(&download, visitor, &headers, &attribution);
-    // Best effort: the redirect is ready and an enqueue failure never changes it.
-    let tracked = accounts
-        .hosted
-        .query(|db| accounts.track(db, "download_started", &distinct_id, properties));
+    let tracked = accounts.hosted.query(|db| {
+        accounts.track(
+            db,
+            "download_started",
+            &uuid::Uuid::new_v4().to_string(),
+            json!({
+                "$lib": "suplex-web",
+                "$process_person_profile": false,
+                "$geoip_disable": true,
+                "platform": platform,
+                "source": if source { "install_script" } else { "browser" },
+            }),
+        )
+    });
     if tracked.is_err() {
         eprintln!("site: download_started enqueue failed");
     }
     response
-}
-
-/// What one `/download` request serves.
-struct Download<'a> {
-    platform: &'a str,
-    format: &'a str,
-    channel: UpdateChannel,
-    file: &'a str,
-    version: Option<String>,
-    source: &'static str,
-}
-
-/// The `version:` of a release manifest, when it has a plain version.
-fn manifest_version(manifest: &str) -> Option<String> {
-    let pattern =
-        regex::Regex::new(r#"(?m)^version:\s*['"]?([0-9A-Za-z.+-]{1,64})['"]?\s*$"#).ok()?;
-    pattern
-        .captures(manifest)
-        .and_then(|captures| captures.get(1))
-        .map(|version| version.as_str().to_owned())
-}
-
-/// The operating system and architecture of a platform key, such as
-/// `linux-desktop-x64` or `bootstrap-macos-arm64`.
-fn os_arch(platform: &str) -> (&str, &str) {
-    let platform = platform.strip_prefix("bootstrap-").unwrap_or(platform);
-    let os = platform.split('-').next().unwrap_or(platform);
-    let arch = platform.rsplit('-').next().unwrap_or(platform);
-    (os, arch)
-}
-
-/// The `download_started` identity and properties (docs/telemetry.md). A
-/// valid website visitor ID without `DNT: 1` or `Sec-GPC: 1` is the person,
-/// so the download joins the website visit and, through the login
-/// `$identify`, the account. Otherwise the event is anonymous: a fresh ID
-/// and no person profile. Google Ads click IDs come only from what the
-/// consent rule kept (`attribution::remember`); a referrer is a hostname only.
-fn download_event(
-    download: &Download<'_>,
-    visitor: Option<&str>,
-    headers: &HeaderMap,
-    attribution: &Attribution,
-) -> (String, Value) {
-    let (os, arch) = os_arch(download.platform);
-    let mut properties = Map::new();
-    properties.insert("$lib".into(), json!("suplex-web"));
-    properties.insert("$geoip_disable".into(), json!(true));
-    properties.insert("platform".into(), json!(download.platform));
-    properties.insert("os".into(), json!(os));
-    properties.insert("arch".into(), json!(arch));
-    properties.insert("format".into(), json!(download.format));
-    properties.insert("channel".into(), json!(download.channel.to_string()));
-    properties.insert("file".into(), json!(download.file));
-    if let Some(version) = &download.version {
-        properties.insert("version".into(), json!(version));
-    }
-    properties.insert("source".into(), json!(download.source));
-    properties.extend(attribution.properties());
-    for key in ["gclid", "gbraid", "wbraid"] {
-        if let Some(value) = attribution.get(key) {
-            properties.insert(key.into(), json!(value));
-        }
-    }
-    let visitor = visitor.filter(|_| !privacy_signal(headers));
-    let distinct_id = match visitor {
-        Some(visitor) => visitor.to_owned(),
-        None => {
-            properties.insert("$process_person_profile".into(), json!(false));
-            uuid::Uuid::new_v4().to_string()
-        }
-    };
-    (distinct_id, Value::Object(properties))
 }
 
 /// Keeps a valid website visitor id in a first-party cookie for a year, so a

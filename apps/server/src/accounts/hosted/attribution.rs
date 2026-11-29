@@ -234,8 +234,7 @@ impl Attribution {
     }
 
     /// Event properties: the UTM names and `referring_domain`. Click IDs
-    /// are not part of them: they stay on the account row, and only
-    /// `download_started` adds the Google Ads ones itself.
+    /// are not sent to PostHog; they stay on the account row.
     pub fn properties(&self) -> Map<String, Value> {
         self.0
             .iter()

@@ -132,18 +132,31 @@ async fn download(
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|agent| agent.starts_with("curl/") || agent.contains("PowerShell/"));
+    let mut properties = serde_json::Map::from_iter([
+        ("$lib".to_owned(), json!("suplex-web")),
+        ("$process_person_profile".to_owned(), json!(false)),
+        ("$geoip_disable".to_owned(), json!(true)),
+        ("platform".to_owned(), json!(platform)),
+        (
+            "source".to_owned(),
+            json!(if source { "install_script" } else { "browser" }),
+        ),
+    ]);
+    // The valid UTM values of this request's query, and its click IDs only
+    // with `consent=granted` and no privacy signal (docs/posthog.md).
+    let campaign = crate::accounts::hosted::attribution::Attribution::observe(
+        uri.query(),
+        None,
+        None,
+        crate::accounts::hosted::attribution::click_ids_allowed(&headers, uri.query()),
+    );
+    properties.extend(campaign.properties_with_click_ids());
     let tracked = accounts.hosted.query(|db| {
         accounts.track(
             db,
             "download_started",
             &uuid::Uuid::new_v4().to_string(),
-            json!({
-                "$lib": "suplex-web",
-                "$process_person_profile": false,
-                "$geoip_disable": true,
-                "platform": platform,
-                "source": if source { "install_script" } else { "browser" },
-            }),
+            serde_json::Value::Object(properties),
         )
     });
     if tracked.is_err() {

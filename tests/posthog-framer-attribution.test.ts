@@ -3,6 +3,8 @@ import { Window as HappyWindow } from "happy-dom";
 import { expect, test, vi } from "vitest";
 
 const source = await readFile(new URL("../apps/server/src/hosted/framer-attribution.js", import.meta.url), "utf8");
+// suplex.sh loads this configuration before the same file as /analytics.js.
+const configSource = await readFile(new URL("../apps/server/src/hosted/analytics-config.js", import.meta.url), "utf8");
 // Framer loads the shared banner from https://suplex.sh/consent.js next to this file.
 const consentSource = await readFile(new URL("../apps/server/src/hosted/consent.js", import.meta.url), "utf8");
 
@@ -13,7 +15,7 @@ type AnalyticsWindow = Window & typeof globalThis & {
 };
 
 function fixture(url = "https://suplex.sh/download?utm_source=github&utm_campaign=launch&gclid=abc_123&secret=do-not-send", privacySignal = false) {
-  const window = new HappyWindow({ url });
+  const window = new HappyWindow({ url, settings: { disableIframePageLoading: true } });
   window.document.write("<!doctype html><title>Download</title><script></script><a id='download' href='https://suplex.sh/download?platform=macos-arm64&token=private'>Download</a>");
   Object.defineProperty(window.document, "referrer", { configurable: true, value: "https://news.example/story?private=yes" });
   if (privacySignal) Object.defineProperty(window.navigator, "globalPrivacyControl", { configurable: true, value: true });
@@ -240,7 +242,7 @@ type Site = {
 };
 
 function landing({ url = LANDING, stored, gpc, dnt, touch, consentLast, framerPatch }: Site = {}) {
-  const window = new HappyWindow({ url });
+  const window = new HappyWindow({ url, settings: { disableIframePageLoading: true } });
   window.document.write(`<!doctype html><title>Suplex</title><script></script>${LINKS}`);
   if (stored) window.localStorage.setItem("suplex.analytics.consent.v1", stored);
   if (touch) window.localStorage.setItem("suplex.analytics.attribution.v1", JSON.stringify(touch));
@@ -504,7 +506,7 @@ function answer(body: unknown, ok = true): Fetch {
 }
 
 function site({ url = "https://getsuplex.ai/", stored = "granted", gpc = false, config, links = "", fetch = () => Promise.reject(new Error("offline")) }: { url?: string; stored?: string | null; gpc?: boolean; config?: Record<string, unknown>; links?: string; fetch?: Fetch | null } = {}) {
-  const window = new HappyWindow({ url });
+  const window = new HappyWindow({ url, settings: { disableIframePageLoading: true } });
   window.document.write(`<!doctype html><title>Suplex</title><script></script>${links}`);
   // Framer replaces document.addEventListener and drops what it receives.
   window.document.addEventListener = () => undefined;
@@ -814,5 +816,232 @@ test("a version request that never answers delays only website_download_started,
   await settle(window);
   expect(events(capture, "website_download_started")).toEqual([expect.objectContaining({ platform: "windows-x64", version: "unknown" })]);
   expect(request.mock.calls.filter(([url]) => url === `${VERSION_URL}?platform=windows-x64`)).toHaveLength(1);
+  window.close();
+});
+
+// A getsuplex.ai /welcome page after an ad click. The page starts the Windows download.
+const AD_WELCOME = `https://getsuplex.ai/welcome?platform=windows-x64&${LANDING.split("?")[1]}`;
+const DOWNLOAD_LINKS = [
+  "<a id='dl' href='https://suplex.sh/download?platform=macos-arm64'>Mac</a>",
+  "<a id='start' href='https://suplex.sh/start'>Start free</a>",
+].join("");
+
+type Welcome = Site & { config?: Record<string, unknown>; suplexSh?: boolean };
+
+function welcomePage({ url = AD_WELCOME, stored, gpc, dnt, touch, consentLast, config, suplexSh }: Welcome = {}) {
+  const window = new HappyWindow({ url, settings: { disableIframePageLoading: true } });
+  window.document.write(`<!doctype html><title>Suplex</title><script></script>${DOWNLOAD_LINKS}`);
+  // Framer replaces document.addEventListener and drops what it receives.
+  window.document.addEventListener = () => undefined;
+  if (stored) window.localStorage.setItem("suplex.analytics.consent.v1", stored);
+  if (touch) window.localStorage.setItem("suplex.analytics.attribution.v1", JSON.stringify(touch));
+  if (gpc) Object.defineProperty(window.navigator, "globalPrivacyControl", { configurable: true, value: true });
+  if (dnt) Object.defineProperty(window.navigator, "doNotTrack", { configurable: true, value: "1" });
+  if (config) (window as unknown as { SUPLEX_POSTHOG_CONFIG: unknown }).SUPLEX_POSTHOG_CONFIG = config;
+  (window as unknown as { fetch: unknown }).fetch = vi.fn(() => new Promise(() => undefined));
+  if (!consentLast) window.eval(consentSource);
+  if (suplexSh) window.eval(configSource);
+  window.eval(source);
+  if (consentLast) window.eval(consentSource);
+  return window;
+}
+
+function downloadFrames(window: HappyWindow) {
+  return Array.from(window.document.querySelectorAll("iframe")).map(frame => new URL(frame.getAttribute("src")!));
+}
+
+function expectCarried(url: URL, params: Record<string, string>, name: string) {
+  for (const [key, value] of Object.entries(params)) expect(url.searchParams.getAll(key), `${name} ${key}`).toEqual([value]);
+  expect(url.searchParams.getAll("consent"), `${name} consent`).toEqual(["granted"]);
+  expect(url.searchParams.getAll("visitor"), `${name} visitor`).toEqual(["0190a1b2-c3d4-7e5f"]);
+}
+
+const AD_PARAMS = { ...CAMPAIGN, _gl: "1*abc*_ga*MTIz" };
+
+test("a consented ad landing on /welcome starts one decorated download and decorates download links without a click", async () => {
+  for (const [name, site] of [
+    ["stored choice", { stored: "granted" }],
+    ["choice from suplex.sh", { url: `${AD_WELCOME}&consent=granted` }],
+    ["consent.js last", { stored: "granted", consentLast: true }],
+  ] as Array<[string, Welcome]>) {
+    const window = welcomePage(site);
+    // The download waits briefly for the PostHog client, so it can carry `visitor`.
+    expect(downloadFrames(window), name).toEqual([]);
+    loadClient(window);
+    const [frame, ...rest] = downloadFrames(window);
+    expect(rest, name).toEqual([]);
+    expect(`${frame!.origin}${frame!.pathname}`).toBe("https://suplex.sh/download");
+    expect(frame!.searchParams.get("platform")).toBe("windows-x64");
+    expectCarried(frame!, AD_PARAMS, `${name} iframe`);
+    const iframe = window.document.querySelector("iframe")!;
+    expect(iframe.getAttribute("aria-hidden")).toBe("true");
+    expect((iframe as unknown as { style: { display: string } }).style.display).toBe("none");
+    for (const selector of ["#dl", "#start"]) expectCarried(href(window, selector), AD_PARAMS, `${name} ${selector}`);
+    expect(href(window, "#dl").searchParams.get("platform")).toBe("macos-arm64");
+    const stored = JSON.parse(window.localStorage.getItem("suplex.analytics.attribution.v1")!);
+    expect(stored.first.gclid, name).toBe("Cj0K-test_1");
+    window.close();
+  }
+});
+
+test("a consented download starts without `visitor` when the PostHog client does not load in time", async () => {
+  const window = welcomePage({ stored: "granted" });
+  await new Promise(resolve => window.setTimeout(resolve, 1600));
+  const frames = downloadFrames(window);
+  expect(frames).toHaveLength(1);
+  expect(frames[0]!.searchParams.get("gclid")).toBe("Cj0K-test_1");
+  expect(frames[0]!.searchParams.get("consent")).toBe("granted");
+  expect(frames[0]!.searchParams.has("visitor")).toBe(false);
+  // A client that loads later starts no second download.
+  loadClient(window);
+  expect(downloadFrames(window)).toHaveLength(1);
+  window.close();
+});
+
+test("a returning consented visitor's /welcome download and links carry the stored touch", () => {
+  const window = welcomePage({ url: "https://getsuplex.ai/welcome?platform=macos-arm64", stored: "granted", touch: RETURNING_TOUCH });
+  loadClient(window);
+  const frames = downloadFrames(window);
+  expect(frames).toHaveLength(1);
+  expect(frames[0]!.searchParams.get("platform")).toBe("macos-arm64");
+  expectCarried(frames[0]!, RETURNING_PARAMS, "iframe");
+  expect(frames[0]!.searchParams.has("_gl")).toBe(false);
+  for (const selector of ["#dl", "#start"]) expectCarried(href(window, selector), RETURNING_PARAMS, selector);
+  expect(JSON.parse(window.localStorage.getItem("suplex.analytics.attribution.v1")!)).toEqual(RETURNING_TOUCH);
+  window.close();
+});
+
+test("a new ad click on a return visit is the carried touch, and the first touch stays", () => {
+  const window = welcomePage({ url: "https://getsuplex.ai/welcome?platform=windows-x64&msclkid=ms-new_2&utm_source=bing&utm_medium=cpc", stored: "granted", touch: RETURNING_TOUCH });
+  loadClient(window);
+  const newTouch = { msclkid: "ms-new_2", utm_source: "bing", utm_medium: "cpc" };
+  for (const url of [downloadFrames(window)[0]!, href(window, "#dl"), href(window, "#start")]) {
+    expectCarried(url, newTouch, url.pathname);
+    for (const key of ["gclid", "utm_campaign", "utm_term", "utm_content"]) expect(url.searchParams.has(key), `${url.pathname} ${key}`).toBe(false);
+  }
+  const stored = JSON.parse(window.localStorage.getItem("suplex.analytics.attribution.v1")!);
+  expect(stored.first).toEqual(RETURNING_TOUCH.first);
+  expect(stored.last).toEqual({ source: "bing", medium: "cpc", msclkid: "ms-new_2" });
+  window.close();
+});
+
+test("without granted consent, or with a privacy signal, the download starts at once and carries no campaign", async () => {
+  const cases: Array<[string, Welcome, string | null]> = [
+    ["no choice", {}, null],
+    ["stored denial", { stored: "denied" }, "denied"],
+    ["denial from suplex.sh", { url: `${AD_WELCOME}&consent=denied` }, "denied"],
+    ["GPC", { gpc: true }, "denied"],
+    ["GPC with a stored grant", { gpc: true, stored: "granted" }, "denied"],
+    ["DNT with a stored grant", { dnt: true, stored: "granted", touch: RETURNING_TOUCH }, "denied"],
+  ];
+  for (const [name, site, consent] of cases) {
+    const window = welcomePage(site);
+    const frames = downloadFrames(window);
+    expect(frames, name).toHaveLength(1);
+    expect(frames[0]!.searchParams.get("platform"), name).toBe("windows-x64");
+    expect(frames[0]!.searchParams.get("consent"), name).toBe(consent);
+    for (const url of [frames[0]!, href(window, "#dl"), href(window, "#start")]) {
+      for (const key of CARRIED) expect(url.searchParams.has(key), `${name} ${url.pathname} ${key}`).toBe(false);
+    }
+    window.close();
+  }
+  // A grant after the download started starts no second one, and changes nothing that started.
+  const window = welcomePage();
+  const before = downloadFrames(window).map(String);
+  accept(window);
+  loadClient(window);
+  window.history.replaceState({}, "", window.location.href);
+  await settle(window);
+  expect(downloadFrames(window).map(String)).toEqual(before);
+  // The links now carry the campaign.
+  expect(href(window, "#dl").searchParams.get("gclid")).toBe("Cj0K-test_1");
+  window.close();
+});
+
+test("one download per page load, only on /welcome with a known platform", async () => {
+  // A navigation to /welcome without a reload starts it, once.
+  const window = welcomePage({ url: "https://getsuplex.ai/", stored: "granted" });
+  loadClient(window);
+  expect(downloadFrames(window)).toEqual([]);
+  window.history.pushState({}, "", "/welcome?platform=linux-desktop-x64");
+  const [frame, ...rest] = downloadFrames(window);
+  expect(rest).toEqual([]);
+  expect(frame!.searchParams.get("platform")).toBe("linux-desktop-x64");
+  expect(frame!.searchParams.get("visitor")).toBe("0190a1b2-c3d4-7e5f");
+  window.history.replaceState({}, "", "/welcome");
+  window.history.pushState({}, "", "/pricing");
+  window.history.pushState({}, "", "/welcome?platform=macos-arm64");
+  window.dispatchEvent(new window.PopStateEvent("popstate"));
+  (window as unknown as AnalyticsWindow).SuplexAnalytics.denyConsent();
+  (window as unknown as AnalyticsWindow).SuplexAnalytics.grantConsent();
+  await settle(window);
+  expect(downloadFrames(window)).toHaveLength(1);
+  window.close();
+
+  // A choice withdrawn while the download waits starts it at once, without the campaign.
+  const waiting = welcomePage({ stored: "granted" });
+  (waiting as unknown as AnalyticsWindow).SuplexAnalytics.denyConsent();
+  const withdrawn = downloadFrames(waiting);
+  expect(withdrawn).toHaveLength(1);
+  for (const key of CARRIED) expect(withdrawn[0]!.searchParams.has(key), key).toBe(false);
+  await new Promise(resolve => waiting.setTimeout(resolve, 1600));
+  expect(downloadFrames(waiting)).toHaveLength(1);
+  waiting.close();
+
+  for (const url of [
+    "https://getsuplex.ai/welcome",
+    "https://getsuplex.ai/welcome?platform=amiga",
+    "https://getsuplex.ai/welcome?platform=bootstrap-linux-x64",
+    "https://getsuplex.ai/download?platform=windows-x64",
+    "https://getsuplex.ai/?platform=windows-x64",
+  ]) {
+    for (const stored of ["granted", undefined]) {
+      const page = welcomePage(stored ? { url, stored } : { url });
+      if (stored) loadClient(page);
+      await new Promise(resolve => page.setTimeout(resolve, 0));
+      expect(downloadFrames(page), `${url} ${stored}`).toEqual([]);
+      page.close();
+    }
+  }
+});
+
+test("the suplex.sh analytics configuration starts no download and changes no link", async () => {
+  const window = welcomePage({ url: "https://suplex.sh/welcome?platform=windows-x64&gclid=Cj0K-test_1&utm_source=google", stored: "granted", suplexSh: true });
+  loadClient(window);
+  window.history.pushState({}, "", "/welcome?platform=macos-arm64");
+  addLink(window, "late");
+  await new Promise(resolve => window.setTimeout(resolve, 1600));
+  expect(downloadFrames(window)).toEqual([]);
+  for (const selector of ["#dl", "#late"]) expect(href(window, selector).searchParams.has("gclid"), selector).toBe(false);
+  window.close();
+});
+
+test("links that Framer renders or rewrites after a navigation are decorated without a click", async () => {
+  const window = welcomePage({ url: LANDING, stored: "granted" });
+  loadClient(window);
+  // Framer moves to /welcome and renders its download links later.
+  window.history.pushState({}, "", "/welcome");
+  const section = window.document.createElement("section");
+  section.innerHTML = "<a id='late-dl' href='https://suplex.sh/download?platform=windows-x64'>Windows</a><a id='late-other' href='https://example.com/download'>Other</a>";
+  window.document.body.appendChild(section);
+  addLink(window, "late");
+  await settle(window);
+  for (const selector of ["#late-dl", "#late"]) expectCarried(href(window, selector), AD_PARAMS, selector);
+  expect(href(window, "#late-other").toString()).toBe("https://example.com/download");
+  // Framer writes the plain href again.
+  window.document.querySelector("#late-dl")!.setAttribute("href", "https://suplex.sh/download?platform=windows-arm64");
+  await settle(window);
+  expectCarried(href(window, "#late-dl"), AD_PARAMS, "rewritten");
+  expect(href(window, "#late-dl").searchParams.get("platform")).toBe("windows-arm64");
+
+  // A withdrawn choice removes what this file added, also from links rendered later.
+  (window.document.querySelector("#suplex-analytics-settings") as unknown as { click(): void }).click();
+  await settle(window);
+  addLink(window, "after");
+  await settle(window);
+  for (const selector of ["#late-dl", "#late", "#after", "#dl"]) {
+    for (const key of CARRIED) expect(href(window, selector).searchParams.has(key), `${selector} ${key}`).toBe(false);
+  }
+  expect(href(window, "#late-dl").searchParams.get("platform")).toBe("windows-arm64");
   window.close();
 });

@@ -143,6 +143,11 @@ Framer Custom Code has three parts:
 3. End of `<body>`: `apps/server/src/hosted/framer-attribution.js`, pasted as
    is. Parts 2 and 3 can be in either order.
 
+The script starts the `/welcome` download in its own hidden iframe (see
+[Download page](#download-page)). When you paste a version that does this,
+remove the hidden Framer iframe to `https://suplex.sh/download` from the
+`/welcome` page. If you keep both, each page load starts two downloads.
+
 `framer-attribution.js` holds the PostHog setup. Its `phc_` token is a public,
 write-only project token, not a management secret. The snippet sends through
 `https://meta.suplex.sh` and uses `https://us.posthog.com` for PostHog UI links.
@@ -193,7 +198,7 @@ capture off. The configuration changes only this:
 - Each page records one `$pageview` with `surface` set to `suplex.sh`,
   `page_path` (the path only), `page_title`, and the bounded attribution
   fields. It records no CTA or download click, no `website_download_started`,
-  and no `dataLayer` push.
+  and no `dataLayer` push. It starts no download iframe (`startDownload: false`).
 - A valid `visitor` URL parameter (`^[A-Za-z0-9._:-]{8,64}$`), which a
   consented getsuplex.ai link adds, is the PostHog `bootstrap.distinctID`. The
   suplex.sh page views then belong to the getsuplex.ai person. Later pages
@@ -287,6 +292,26 @@ navigation to `/welcome?platform=` sends it when no earlier one was sent in
 this page load. A `/welcome` URL with no platform or an unknown platform, any
 other path, and a visitor who leaves `/welcome` before accepting send none.
 
+The same page starts the download. The script adds one hidden iframe to
+`https://suplex.sh/download?platform=<platform>` for the first `/welcome`
+URL with an allowlisted platform in the page load, from the initial URL or a
+History API navigation. A page load never starts a second download, also when
+the visitor navigates again or the choice changes later. A `/welcome` URL with
+no platform or an unknown platform, and any other path, start none.
+
+- With granted consent and no privacy signal, the iframe URL carries the same
+  parameters as [links to suplex.sh](#links-to-suplexsh), with
+  `consent=granted`. To include `visitor`, it waits for the PostHog client up
+  to 1.5 seconds, then starts without it.
+- Without a choice, the iframe starts at once with only `platform`. With a
+  denial or a privacy signal, it starts at once with `platform` and
+  `consent=denied`. It carries no click ID, UTM value, `_gl`, or `visitor`.
+  A choice withdrawn during the wait starts it at once, the same way.
+
+`window.SUPLEX_POSTHOG_CONFIG = { startDownload: false }` turns the iframe off.
+suplex.sh `/download` records the download as `download_started`
+([Download events](#download-events)).
+
 #### Download version
 
 The version is the first valid value of:
@@ -330,9 +355,12 @@ With granted consent and no Do Not Track or Global Privacy Control signal, the
 script decorates every link and form whose target origin is
 `https://suplex.sh`, not only the classified CTAs. It adds the parameters when
 the script loads with a stored granted choice, when the visitor accepts, when
-PostHog loads, on the window `load` event, and in the capture phase of `click`,
-`auxclick`, `contextmenu`, and `submit`. It registers the event listeners on
-`window` with the native `addEventListener`, so they run before Framer's
+PostHog loads, on the window `load` event, after a History API navigation, when
+Framer adds a link or form to the page or changes its `href` or `action` (a
+`MutationObserver`), and in the capture phase of `click`, `auxclick`,
+`contextmenu`, and `submit`. A download link that Framer renders after an
+in-page navigation to `/welcome` thus carries them without a click. It
+registers the event listeners on `window` with the native `addEventListener`, so they run before Framer's
 `document` listeners navigate. A returning visitor with a stored granted choice
 does not have to accept again. It adds:
 
@@ -345,6 +373,7 @@ does not have to accept again. It adds:
   URL. The script reads it before a click, never in the click handler.
 - `visitor`, the visitor's PostHog distinct ID, when it matches
   `^[A-Za-z0-9._:-]{8,64}$`.
+- `consent=granted`. `consent.js` also sets the choice when a link opens.
 
 A parameter that the link already has is kept, never replaced. When the choice
 is withdrawn, the script removes the parameters it added. Links to other
@@ -362,9 +391,25 @@ suplex.sh keeps these values for the signup and stores them on a new account
 `/start` pages keep `visitor` in a first-party `suplex_visitor` cookie. A later
 Suplex account login in the same browser sends `$identify`, which joins this
 visitor to the account. See
-[Suplex accounts](accounts.md#posthog-identity-bridge). The server-side events
-of suplex.sh carry no click IDs. The consented suplex.sh page views carry the
-same bounded attribution fields as the website ones.
+[Suplex accounts](accounts.md#posthog-identity-bridge). Of the server-side
+events of suplex.sh, only `download_started` can carry click IDs
+([Download events](#download-events)). The consented suplex.sh page views carry
+the same bounded attribution fields as the website ones.
+
+#### Download events
+
+suplex.sh `/download` queues an anonymous `download_started` for each request
+without `DNT: 1`: a new random `distinct_id`, `$process_person_profile=false`,
+and `$geoip_disable=true`. Its properties are `$lib` (`suplex-web`),
+`platform`, `source` (`install_script` or `browser`), the valid UTM values of
+that request's query (`utm_source`, `utm_medium`, `utm_campaign`,
+`utm_content`, `utm_term`, each 1 to 64 safe characters), and its click IDs
+(`gclid`, `gbraid`, `wbraid`, `msclkid`, `fbclid`) only when the query has
+`consent=granted` and the request has no `Sec-GPC: 1`. The validation is the
+signup attribution's
+([`attribution.rs`](../apps/server/src/accounts/hosted/attribution.rs)). The
+event never carries `_gl`, `visitor`, the referrer, or the attribution cookie.
+A request with `DNT: 1` sends no event.
 
 Only the CTA label, destination hostname, platform, version, safe page fields,
 and bounded attribution fields are sent. Destination and referrer query strings

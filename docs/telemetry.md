@@ -416,9 +416,12 @@ or fragment is sent. See [PostHog on suplex.sh](posthog.md#posthog-on-suplexsh).
 The `suplex.sh/download` route ([`apps/server/src/hosted/site.rs`](../apps/server/src/hosted/site.rs)) sends `download_started` for download
 requests from the install script and website. Properties are `platform`
 (the requested platform, such as `macos-arm64`, `linux-x64`, or `bootstrap-macos-arm64`), `source`
-(`install_script` or `browser`), and `$lib` (`suplex-web`). Each request uses a
+(`install_script` or `browser`), `$lib` (`suplex-web`), the valid UTM values of
+the request query, and its ad click IDs only when the query has
+`consent=granted` and the request has no `Sec-GPC: 1`. Each request uses a
 new random `distinct_id`, so it does not link a download to a website browser
-or native installation. A request with `DNT: 1` sends nothing. These service
+or native installation. A request with `DNT: 1` sends nothing. See
+[Download events](posthog.md#download-events). These service
 events are separate from consented website download clicks.
 
 ## Local state

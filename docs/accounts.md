@@ -285,7 +285,9 @@ when `BILLING_TELEMETRY=true` and `BILLING_POSTHOG_KEY` are set.
   and `plan` when the login came from an app. The login that confirms an
   account deletion queues none.
 - `/download` queues an anonymous `download_started` (`$lib=suplex-web`,
-  `platform`, `source`) with a new random ID, unless the request sends `DNT: 1`.
+  `platform`, `source`, the valid UTM values of the query, and its click IDs
+  only with `consent=granted` and no `Sec-GPC: 1`) with a new random ID, unless
+  the request sends `DNT: 1`. See [Download events](posthog.md#download-events).
 - A verified Stripe `checkout.session.completed` for a paid session queues
   `subscribe` once per session, with `distinct_id` = the Suplex account of the
   billing account, else its registering installation.
@@ -346,9 +348,11 @@ campaign. A login to an existing account changes nothing, and a signup request
 with `Sec-GPC: 1` or `DNT: 1` stores no click ID from the cookie.
 
 `account_signed_up` carries the UTM values and `referring_domain`
-([telemetry](telemetry.md)). Click IDs are not sent to PostHog; they stay on the
-account row for ad conversion uploads. Stripe Checkout sessions do not carry
-them: checkout belongs to a billing account, which is usually a company, not
+([telemetry](telemetry.md)). The signup events send no click IDs to PostHog;
+they stay on the account row for ad conversion uploads. Only the anonymous
+`download_started` carries the consented click IDs of its own request
+([Download events](posthog.md#download-events)). Stripe Checkout sessions do
+not carry them: checkout belongs to a billing account, which is usually a company, not
 the person whose browser signed up. The `subscribe` push on `/checkout/return`
 reads `gclid`, `gbraid`, and `wbraid` from the Suplex account of the billing
 account, when it has one

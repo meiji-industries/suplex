@@ -4,8 +4,12 @@
  * The project token is a public, write-only PostHog key. No personal API key belongs here.
  *
  * With granted consent and no privacy signal, links and forms to https://suplex.sh carry the
- * stored campaign touch (click IDs and UTM values), the Conversion Linker `_gl`, and the
- * PostHog `visitor` on load and when they are opened, so the signup on suplex.sh keeps them.
+ * stored campaign touch (click IDs and UTM values), the Conversion Linker `_gl`, the PostHog
+ * `visitor`, and `consent=granted` on load, when Framer renders or changes them, and when they
+ * are opened, so the signup on suplex.sh keeps them.
+ *
+ * A /welcome page with a known `platform` starts the download once per page load in a hidden
+ * iframe to https://suplex.sh/download, which carries the same parameters with that consent.
  *
  * suplex.sh serves this file at /analytics.js for its own pages, with a configuration that
  * records only `$pageview` with `surface: "suplex.sh"`, starts PostHog with the consented
@@ -34,6 +38,8 @@
     decorateLinks: true,
     // Record CTA and download clicks, and website_download_started.
     captureClicks: true,
+    // Start the download of a /welcome?platform=<platform> page in a hidden iframe.
+    startDownload: true,
     // The SDK persistence. suplex.sh uses "localStorage", so no SDK cookie for .suplex.sh holds
     // a page URL and goes to the ingestion host. Empty keeps the SDK default.
     persistence: "",
@@ -61,6 +67,9 @@
   var lastPageview = null;
   // How long website_download_started waits for the release version.
   var versionWaitMs = 1500;
+  // How long a consented /welcome download waits for the PostHog client, so the iframe can
+  // carry `visitor`. The download starts after this time without it.
+  var visitorWaitMs = 1500;
   var maxVersionLength = 64;
 
   function bounded(value) {
@@ -413,6 +422,9 @@
     if (linker) params.push(["_gl", linker]);
     var visitor = posthog && typeof posthog.get_distinct_id === "function" ? posthog.get_distinct_id() : "";
     if (typeof visitor === "string" && visitorPattern.test(visitor)) params.push(["visitor", visitor]);
+    // consent.js also adds the choice when a link opens. A link that Framer renders later, and
+    // the download iframe, get it here.
+    params.push(["consent", "granted"]);
     return params;
   }
 
@@ -458,6 +470,87 @@
     decorate(event.type === "submit" ? target.closest("form") : target.closest("a[href],area[href]"));
   }
 
+  var decoratable = "a[href],area[href],form[action]";
+
+  // Framer renders links after load, also after an in-page navigation, and can write an href
+  // again. Each added or changed link is decorated without a click. decorate() changes an
+  // attribute only when the value changes, so its own write ends the loop.
+  function observeLinks() {
+    if (!config.decorateLinks || typeof window.MutationObserver !== "function" || !document.documentElement) return;
+    new window.MutationObserver(function (records) {
+      refreshLinker();
+      records.forEach(function (record) {
+        if (record.type === "attributes") {
+          if (record.target.matches && record.target.matches(decoratable)) decorate(record.target);
+          return;
+        }
+        Array.prototype.forEach.call(record.addedNodes || [], function (node) {
+          if (node.nodeType !== 1) return;
+          if (node.matches && node.matches(decoratable)) decorate(node);
+          if (node.querySelectorAll) Array.prototype.forEach.call(node.querySelectorAll(decoratable), decorate);
+        });
+      });
+    }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["href", "action"] });
+  }
+
+  // The hidden iframe that starts the download of a /welcome page. At most one per page load,
+  // also when the choice changes later. With consent it waits for the PostHog client up to
+  // visitorWaitMs, so it carries `visitor`; without consent it starts at once and carries no
+  // campaign value.
+  var downloadFrame = { platform: "", timer: null, done: false, waitingForBody: false };
+
+  function downloadSource(platform) {
+    var url = new URL("/download", siteOrigin);
+    url.searchParams.set("platform", platform);
+    if (allowed()) {
+      refreshLinker();
+      linkParams().forEach(function (pair) {
+        if (!url.searchParams.has(pair[0])) url.searchParams.set(pair[0], pair[1]);
+      });
+    } else if (consent() === "denied" || privacySignal()) {
+      // The same choice that consent.js adds to links. suplex.sh then removes kept click IDs.
+      url.searchParams.set("consent", "denied");
+    }
+    return url.toString();
+  }
+
+  function createDownloadFrame() {
+    var platform = downloadFrame.platform;
+    if (downloadFrame.done || !platform) return;
+    if (!document.body) {
+      if (!downloadFrame.waitingForBody) listen(window, "DOMContentLoaded", createDownloadFrame, false);
+      downloadFrame.waitingForBody = true;
+      return;
+    }
+    downloadFrame.done = true;
+    if (downloadFrame.timer !== null) window.clearTimeout(downloadFrame.timer);
+    downloadFrame.timer = null;
+    var frame = document.createElement("iframe");
+    frame.setAttribute("data-suplex-download-frame", platform);
+    frame.setAttribute("aria-hidden", "true");
+    frame.setAttribute("tabindex", "-1");
+    frame.setAttribute("title", "Download");
+    frame.style.display = "none";
+    frame.src = downloadSource(platform);
+    document.body.appendChild(frame);
+  }
+
+  function clientReady() {
+    return Boolean(posthog) && typeof posthog.get_distinct_id === "function";
+  }
+
+  function startWelcomeDownload() {
+    if (!config.startDownload || downloadFrame.done || downloadFrame.platform || !welcomePlatform) return;
+    downloadFrame.platform = welcomePlatform;
+    if (!allowed() || clientReady()) createDownloadFrame();
+    else downloadFrame.timer = window.setTimeout(createDownloadFrame, visitorWaitMs);
+  }
+
+  // Starts a download that waits for the client: the client loaded, or the choice changed.
+  function releaseDownload() {
+    if (downloadFrame.platform && !downloadFrame.done && (!allowed() || clientReady())) createDownloadFrame();
+  }
+
   // Framer calls replaceState for the path it already shows, also with another query, so a
   // history call is not always a new page. capturePageview records a path once in a row.
   function installSpaPageviews() {
@@ -467,11 +560,12 @@
       window.history[method] = function () {
         var result = original.apply(this, arguments);
         followWelcome();
-        window.setTimeout(capturePage, 0);
+        startWelcomeDownload();
+        window.setTimeout(function () { capturePage(); decorateAll(); }, 0);
         return result;
       };
     });
-    listen(window, "popstate", function () { followWelcome(); capturePage(); }, false);
+    listen(window, "popstate", function () { followWelcome(); startWelcomeDownload(); capturePage(); decorateAll(); }, false);
   }
 
   // The website visitor that a consented link to suplex.sh carried, so the pages of
@@ -532,9 +626,11 @@
           capturePage();
           // The client knows `visitor` only now.
           decorateAll();
+          releaseDownload();
           prefetchVersions();
         } else {
           client.opt_out_capturing();
+          releaseDownload();
         }
       },
     }));
@@ -560,6 +656,7 @@
     lastPageview = null;
     if (posthog) { posthog.opt_out_capturing(); }
     decorateAll();
+    releaseDownload();
   }
 
   function choose(choice) {
@@ -604,9 +701,11 @@
 
   followWelcome();
   installSpaPageviews();
+  observeLinks();
 
   // A stored choice is not replayed by the consent script, so a returning visitor starts here.
   if (allowed()) followConsent("granted");
+  startWelcomeDownload();
 
   // Framer renders more links after this script runs. A complete page was decorated above.
   if (document.readyState !== "complete") listen(window, "load", function () { decorateAll(); prefetchVersions(); }, false);

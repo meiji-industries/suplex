@@ -233,12 +233,22 @@ impl Attribution {
         (!attribution.is_empty()).then_some(attribution)
     }
 
-    /// Event properties: the UTM names and `referring_domain`. Click IDs
-    /// are not sent to PostHog; they stay on the account row.
+    /// Event properties: the UTM names and `referring_domain`. Signup events
+    /// send no click IDs to PostHog; they stay on the account row.
     pub fn properties(&self) -> Map<String, Value> {
         self.0
             .iter()
             .filter(|(key, _)| !is_click_id(key))
+            .map(|(key, value)| ((*key).to_owned(), json!(value)))
+            .collect()
+    }
+
+    /// Event properties with every field, click IDs included. Only the
+    /// anonymous `download_started` event uses this, with an attribution
+    /// whose click IDs `click_ids_allowed` admitted (docs/posthog.md).
+    pub fn properties_with_click_ids(&self) -> Map<String, Value> {
+        self.0
+            .iter()
             .map(|(key, value)| ((*key).to_owned(), json!(value)))
             .collect()
     }

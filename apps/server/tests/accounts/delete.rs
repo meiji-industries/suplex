@@ -67,6 +67,9 @@ mod tests {
         let f = Fixture::new().await;
         let (attempt, location) = confirm_page(&f).await;
         let id: String = f.accounts.hosted.query(|db| db.query_row("SELECT id FROM accounts", [], |row| row.get(0))).unwrap();
+        // The login that created this account was for its deletion, not a signup.
+        assert_eq!(f.count("SELECT COUNT(*) FROM billing_telemetry_events WHERE event_name = 'signup_complete'"), 0);
+        assert_eq!(f.count("SELECT COUNT(*) FROM billing_telemetry_events WHERE event_name = 'account_signed_up'"), 1);
         // The fixture's Stripe is not reachable, so Suplex cannot see whether it renews.
         f.accounts.hosted.billing_for_user(&id).unwrap();
         assert_eq!(f.get(&location, &[]).await.status(), 503);

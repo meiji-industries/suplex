@@ -107,10 +107,21 @@ an approved exchange-rate source.
 The product-health dashboard covers native host activity, task workflow,
 delivery duration, version, OS, pull request outcomes, and consented website CTA
 and download events. It also reports server-observed `download_started` requests
-from `$lib=suplex-web`, in total and by platform. The download server assigns a
-new identity to each request, so these counts cannot be joined to a Framer
-visitor or native installation. They are independent of the consented
-`website_download_clicked` click count and do not change financial metrics.
+from `$lib=suplex-web`, in total and by platform. A download request that
+carries a consented website `visitor` (from the link or the `suplex_visitor`
+cookie) and no Global Privacy Control signal uses that visitor as its person,
+so it joins the Framer visitor and, after a login, the account. Other requests
+get a new anonymous identity. No download joins a native installation. These
+counts are independent of the consented `website_download_clicked` click count
+and do not change financial metrics.
+
+The AARRR dashboard has two acquisition funnels. **Website CTA to signup**
+runs `website_cta_clicked`, `$pageview` of `/welcome`, `download_started`,
+`host_started`, and `signup_complete`. `host_started` belongs to the
+`<installation>:host` person, which never merges into a user, so a person
+funnel stops at that step; join hosts to accounts through the `host` group.
+**Website CTA to subscription by person** leaves out `host_started` and ends
+with `subscribe`; every step of it can share one person.
 The duration insight uses a `HogQLQuery`; the remaining
 managed definitions use `InsightVizNode` with real `TrendsQuery`, `FunnelsQuery`,
 and `RetentionQuery` sources.
@@ -247,8 +258,10 @@ suplex.sh keeps these values for the signup and stores them on a new account
 `/start` pages keep `visitor` in a first-party `suplex_visitor` cookie. A later
 Suplex account login in the same browser sends `$identify`, which joins this
 visitor to the account. See
-[Suplex accounts](accounts.md#posthog-identity-bridge). Click IDs are not
-PostHog event properties on suplex.sh.
+[Suplex accounts](accounts.md#posthog-identity-bridge). On suplex.sh only
+`download_started` sends click IDs to PostHog: `gclid`, `gbraid`, and
+`wbraid`, when they came with `consent=granted` and no request since had a
+denial or a privacy signal. Account events never carry click IDs.
 
 Only the CTA label, destination hostname, platform, version, safe page fields,
 and bounded attribution fields are sent. Destination and referrer query strings

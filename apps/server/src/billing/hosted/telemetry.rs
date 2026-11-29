@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use suplex_exception::{Report, event_uuid};
 
@@ -239,6 +239,91 @@ pub fn send_exception_now(config: &Config, report: &Report, lib: &str) {
     let _ = sender.join();
 }
 
+/// The PostHog person of a billing account: its Suplex account ID when the
+/// registration is a Suplex account (`billing_for_user`), else the installation
+/// that registered it. `None` when neither exists: PostHog rejects an empty
+/// `distinct_id`.
+fn billing_person(db: &rusqlite::Connection, account: &super::store::AccountRow) -> Option<String> {
+    let user = db
+        .query_row(
+            "SELECT id FROM accounts WHERE id = (SELECT registration_id FROM billing_accounts WHERE id = ?1)",
+            [&account.id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        // A billing database without the account tables has no Suplex accounts.
+        .unwrap_or(None);
+    user.or_else(|| Some(account.installation_id.clone()))
+        .filter(|person| !person.is_empty())
+}
+
+/// The `host` and `company` groups of a billing account. A Suplex account's
+/// billing account has neither.
+fn billing_groups(account: &super::store::AccountRow) -> Value {
+    let mut groups = Map::new();
+    if !account.installation_id.is_empty() {
+        groups.insert("host".into(), json!(account.installation_id));
+    }
+    if !account.company_id.is_empty() {
+        groups.insert("company".into(), json!(account.company_id));
+    }
+    Value::Object(groups)
+}
+
+/// The `subscribe` funnel event for a verified `checkout.session.completed`:
+/// a complete session that is paid (or needs no payment) and that this
+/// service created. The plan comes from the checkout operation that created
+/// the session. `None` for any other session.
+fn subscribe_properties(
+    db: &rusqlite::Connection,
+    event: &Event,
+    account: &super::store::AccountRow,
+) -> Option<(String, Map<String, Value>)> {
+    let object = &event.object;
+    let session_id = object
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| super::conversion::valid_session_id(id))?;
+    let operation_id = object
+        .get("metadata")
+        .and_then(|metadata| metadata.get("suplex_operation_id"))
+        .and_then(Value::as_str)?;
+    let confirmed = event.event_type == "checkout.session.completed"
+        && allowed(object, "status", &["complete"]).is_some()
+        && allowed(object, "payment_status", &["paid", "no_payment_required"]).is_some();
+    if !confirmed {
+        return None;
+    }
+    let currency = currency(object)?;
+    let amount = integer(object, "amount_total")?;
+    let mut properties = Map::new();
+    properties.insert(
+        "value".into(),
+        super::conversion::major_units(amount, currency),
+    );
+    properties.insert("currency".into(), json!(currency.to_ascii_uppercase()));
+    properties.insert("transaction_id".into(), json!(session_id));
+    let input = db
+        .query_row(
+            "SELECT input_json FROM billing_operations WHERE id = ?1 AND account_id = ?2 AND kind = 'checkout'",
+            [operation_id, account.id.as_str()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .and_then(|input| serde_json::from_str::<Value>(&input).ok());
+    if let Some(input) = input {
+        // A checkout input names the plan only for Team; Pro is the default.
+        let plan = match input.get("plan").and_then(Value::as_str) {
+            Some("team") => "team",
+            _ => "pro",
+        };
+        properties.insert("plan".into(), json!(plan));
+    }
+    Some((session_id.to_owned(), properties))
+}
+
 impl Hosted {
     fn enqueue_telemetry(
         &self,
@@ -253,17 +338,16 @@ impl Hosted {
         else {
             return Ok(());
         };
-        let environment = match self.config.environment {
-            BillingEnvironment::Sandbox => "sandbox",
-            BillingEnvironment::Production => "production",
+        let Some(person) = billing_person(transaction, account) else {
+            return Ok(());
         };
         let mut properties = mapped.properties;
         properties.insert("$lib".into(), json!("suplex-billing"));
-        properties.insert("billing_environment".into(), json!(environment));
         properties.insert(
-            "$groups".into(),
-            json!({"host": account.installation_id, "company": account.company_id}),
+            "billing_environment".into(),
+            json!(self.billing_environment()),
         );
+        properties.insert("$groups".into(), billing_groups(account));
         let insert_id = insert_id(provider, source_event_id, mapped.name);
         properties.insert("$insert_id".into(), json!(insert_id));
         let source_key = format!("{provider}:{source_event_id}");
@@ -272,10 +356,58 @@ impl Hosted {
             params![
                 source_key,
                 mapped.name,
-                account.installation_id,
+                person,
                 account.company_id,
                 insert_id,
                 now,
+                Value::Object(properties).to_string(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn billing_environment(&self) -> &'static str {
+        match self.config.environment {
+            BillingEnvironment::Sandbox => "sandbox",
+            BillingEnvironment::Production => "production",
+        }
+    }
+
+    /// Queues `subscribe` once per Checkout Session. The key is the session,
+    /// so a repeated or second webhook for it queues nothing more.
+    fn enqueue_subscribe(
+        &self,
+        transaction: &rusqlite::Transaction<'_>,
+        event: &Event,
+        account: Option<&super::store::AccountRow>,
+        timestamp: &str,
+    ) -> rusqlite::Result<()> {
+        let (Some(_), Some(account)) = (&self.config.telemetry, account) else {
+            return Ok(());
+        };
+        let Some(person) = billing_person(transaction, account) else {
+            return Ok(());
+        };
+        let Some((session_id, mut properties)) = subscribe_properties(transaction, event, account)
+        else {
+            return Ok(());
+        };
+        properties.insert("$lib".into(), json!("suplex-billing"));
+        properties.insert(
+            "billing_environment".into(),
+            json!(self.billing_environment()),
+        );
+        properties.insert("$groups".into(), billing_groups(account));
+        let insert_id = insert_id("stripe-checkout", &session_id, "subscribe");
+        properties.insert("$insert_id".into(), json!(insert_id));
+        transaction.execute(
+            "INSERT OR IGNORE INTO billing_telemetry_events (source_event_id, event_name, distinct_id, company_id, insert_id, timestamp, properties_json) VALUES (?1, 'subscribe', ?2, ?3, ?4, ?5, ?6)",
+            params![
+                format!("stripe-checkout:{session_id}:subscribe"),
+                person,
+                account.company_id,
+                insert_id,
+                timestamp,
                 Value::Object(properties).to_string(),
             ],
         )?;
@@ -304,7 +436,8 @@ impl Hosted {
             account,
             map_stripe(event),
             &timestamp,
-        )
+        )?;
+        self.enqueue_subscribe(transaction, event, account, &timestamp)
     }
 
     pub(super) fn enqueue_revenuecat_telemetry(
@@ -409,7 +542,7 @@ impl Hosted {
             eprintln!("billing: telemetry retention failed: {error}");
             crate::telemetry::exceptions::report_loop_failure("telemetry_outbox");
         }
-        let rows = match self.query(|db| {
+        let rows: Vec<Row> = match self.query(|db| {
             let mut statement = db.prepare(
                 "SELECT source_event_id,event_name,distinct_id,insert_id,timestamp,properties_json,attempt_count FROM billing_telemetry_events WHERE sent_at IS NULL AND dropped_at IS NULL AND (next_attempt_at IS NULL OR next_attempt_at <= ?1) ORDER BY timestamp LIMIT ?2",
             )?;
@@ -435,46 +568,63 @@ impl Hosted {
                 return;
             }
         };
-        let batch = rows
-            .iter()
-            .map(|(_, name, distinct_id, insert_id, timestamp, raw, _)| {
-                json!({
-                    "event": name,
-                    "distinct_id": distinct_id,
-                    "timestamp": timestamp,
-                    "uuid": insert_id,
-                    "properties": serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!({})),
-                })
+        let event = |(_, name, distinct_id, insert_id, timestamp, raw, _): &Row| {
+            json!({
+                "event": name,
+                "distinct_id": distinct_id,
+                "timestamp": timestamp,
+                "uuid": insert_id,
+                "properties": serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!({})),
             })
+        };
+        // PostHog rejects a whole batch for one invalid event, so a row it can
+        // never accept is dropped before the send.
+        let (rows, invalid): (Vec<Row>, Vec<Row>) = rows
+            .into_iter()
+            .partition(|(_, name, distinct_id, ..)| !name.is_empty() && !distinct_id.is_empty());
+        let mut outcomes = invalid
+            .into_iter()
+            .map(|row| (row, Delivery::Rejected))
             .collect::<Vec<_>>();
-        let delivered = reqwest::Client::new()
-            .post(format!("{}/batch/", config.host.trim_end_matches('/')))
-            .timeout(Duration::from_secs(10))
-            .json(&json!({"api_key": config.key, "batch": batch}))
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .is_ok();
+        if !rows.is_empty() {
+            let batch = rows.iter().map(event).collect::<Vec<_>>();
+            match post_batch(&config, batch).await {
+                Delivery::Rejected if rows.len() > 1 => {
+                    // One event that PostHog refuses must not hold back the others.
+                    for row in rows {
+                        let outcome = post_batch(&config, vec![event(&row)]).await;
+                        outcomes.push((row, outcome));
+                    }
+                }
+                outcome @ (Delivery::Sent | Delivery::Rejected | Delivery::Failed) => {
+                    outcomes.extend(rows.into_iter().map(|row| (row, outcome)));
+                }
+            }
+        }
         let finished = self.now_iso();
-        for (source_id, _, _, _, _, _, attempts) in rows {
+        for ((source_id, _, _, _, _, _, attempts), outcome) in outcomes {
             let result = self.query(|db| {
-                if delivered {
-                    db.execute(
+                match outcome {
+                    Delivery::Sent => db.execute(
                         "UPDATE billing_telemetry_events SET sent_at = ?1,last_error = NULL WHERE source_event_id = ?2",
                         params![finished, source_id],
-                    )?;
-                } else if attempts + 1 >= MAX_ATTEMPTS {
-                    db.execute(
+                    )?,
+                    Delivery::Rejected => db.execute(
+                        "UPDATE billing_telemetry_events SET dropped_at = ?1,last_error = 'rejected' WHERE source_event_id = ?2",
+                        params![finished, source_id],
+                    )?,
+                    Delivery::Failed if attempts + 1 >= MAX_ATTEMPTS => db.execute(
                         "UPDATE billing_telemetry_events SET attempt_count = attempt_count + 1,dropped_at = ?1,last_error = 'delivery_failed' WHERE source_event_id = ?2",
                         params![finished, source_id],
-                    )?;
-                } else {
-                    let next = iso(self.now_ms() + 30_000 * (attempts + 1));
-                    db.execute(
-                        "UPDATE billing_telemetry_events SET attempt_count = attempt_count + 1,next_attempt_at = ?1,last_error = 'delivery_failed' WHERE source_event_id = ?2",
-                        params![next, source_id],
-                    )?;
-                }
+                    )?,
+                    Delivery::Failed => {
+                        let next = iso(self.now_ms() + retry_delay_ms(attempts));
+                        db.execute(
+                            "UPDATE billing_telemetry_events SET attempt_count = attempt_count + 1,next_attempt_at = ?1,last_error = 'delivery_failed' WHERE source_event_id = ?2",
+                            params![next, source_id],
+                        )?
+                    }
+                };
                 Ok(())
             });
             if let Err(error) = result {
@@ -483,6 +633,40 @@ impl Hosted {
             }
         }
     }
+}
+
+/// One outbox row: source key, event, person, insert ID, timestamp,
+/// properties, and attempts.
+type Row = (String, String, String, String, String, String, i64);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Delivery {
+    Sent,
+    /// PostHog refused the request itself (400 or 413); a retry cannot help.
+    Rejected,
+    /// The send can succeed later: a network failure, a 5xx, 429, or a key
+    /// that PostHog does not accept yet.
+    Failed,
+}
+
+async fn post_batch(config: &Config, batch: Vec<Value>) -> Delivery {
+    let response = reqwest::Client::new()
+        .post(format!("{}/batch/", config.host.trim_end_matches('/')))
+        .timeout(Duration::from_secs(10))
+        .json(&json!({"api_key": config.key, "batch": batch}))
+        .send()
+        .await;
+    match response.map(|response| response.status()) {
+        Ok(status) if status.is_success() => Delivery::Sent,
+        Ok(status) if matches!(status.as_u16(), 400 | 413) => Delivery::Rejected,
+        _ => Delivery::Failed,
+    }
+}
+
+/// 30 seconds, then 2, 8, and 32 minutes: five attempts span about 42
+/// minutes, so a short PostHog outage loses nothing.
+fn retry_delay_ms(attempts: i64) -> i64 {
+    30_000 * 4_i64.pow(attempts.clamp(0, 3) as u32)
 }
 
 #[cfg(test)]

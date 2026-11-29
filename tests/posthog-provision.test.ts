@@ -122,3 +122,15 @@ test("the product health dashboard tracks exceptions on every surface without me
   expect(crashes).toContain('"property":"app_version"');
   expect(JSON.stringify([surface, crashes]).toLowerCase()).not.toMatch(/\$exception_message|exception_values|\$exception_list/);
 });
+
+test("the acquisition funnel runs from the website CTA to signup in order", () => {
+  const insights = Object.fromEntries(DASHBOARDS.flatMap(dashboard => dashboard.insights.map(insight => [insight.key, insight])));
+  const steps = (key: string) => {
+    const source = insights[key]?.query.source as { kind: string; series: { event: string; properties: { key: string; value: string[] }[] }[] };
+    expect(source.kind).toBe("FunnelsQuery");
+    return source.series.map(step => [step.event, ...step.properties.map(property => `${property.key}=${property.value.join(",")}`)].join(" "));
+  };
+  expect(steps("acquisition-funnel")).toEqual(["website_cta_clicked", "$pageview $pathname=/welcome", "download_started", "host_started", "signup_complete"]);
+  expect(steps("acquisition-person-funnel")).toEqual(["website_cta_clicked", "$pageview $pathname=/welcome", "download_started", "signup_complete", "subscribe"]);
+  expect(insights["acquisition-funnel"]?.description).toContain("host group");
+});

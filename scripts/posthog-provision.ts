@@ -25,6 +25,13 @@ const billingProductionProperty = { key: "billing_environment", value: ["product
 const webDownloadProperty = { key: "$lib", value: ["suplex-web"], operator: "exact", type: "event" } as const;
 const fatalExceptionProperty = { key: "$exception_level", value: ["fatal"], operator: "exact", type: "event" } as const;
 const websiteProperty = { key: "surface", value: ["website"], operator: "exact", type: "event" } as const;
+const welcomePageProperty = { key: "$pathname", value: ["/welcome"], operator: "exact", type: "event" } as const;
+const acquisitionFunnel = (key: string, name: string, description: string, steps: Record<string, Json>[]): InsightSpec => ({
+  key,
+  name,
+  description,
+  query: { kind: "InsightVizNode", source: { kind: "FunnelsQuery", dateRange: { date_from: "-30d" }, series: steps, funnelsFilter: { funnelOrderType: "ordered", funnelWindowInterval: 14, funnelWindowIntervalUnit: "day" }, filterTestAccounts: true } },
+});
 const events = (event: string, math: "total" | "dau" | "unique_group" = "total", properties: Json[] = []): Record<string, Json> => ({ kind: "EventsNode", event, math, properties });
 const trend = (series: Record<string, Json>[], display: string = "ActionsLineGraph", properties: Json[] = [], interval = "day"): Record<string, Json> => ({
   kind: "InsightVizNode",
@@ -60,9 +67,21 @@ export const DASHBOARDS: DashboardSpec[] = [
       { key: "exceptions-surface", name: "Reliability — exceptions by surface", description: "$exception events from the native host, desktop shell, browser, and hosted service, by exception_source or $lib. Native and hosted properties never include messages, prompts, or paths.", query: { kind: "InsightVizNode", source: { kind: "TrendsQuery", dateRange: { date_from: "-30d" }, series: [events("$exception")], breakdownFilter: { breakdowns: [{ property: "$lib", type: "event" }], breakdown_limit: 10 }, trendsFilter: { display: "ActionsBar" }, filterTestAccounts: true } } },
       { key: "crashes-version", name: "Reliability — unhandled exceptions by app version", description: "Panics and unhandled browser errors (exception level fatal), by release version, to catch a crash regression after an update.", query: { kind: "InsightVizNode", source: { kind: "TrendsQuery", dateRange: { date_from: "-30d" }, series: [events("$exception")], properties: [fatalExceptionProperty], breakdownFilter: { breakdowns: [{ property: "app_version", type: "event" }], breakdown_limit: 20 }, trendsFilter: { display: "ActionsBar" }, filterTestAccounts: true } } },
       { key: "pull-requests", name: "Delivery — pull requests opened and merged", description: "Pull request delivery outcomes by native host.", query: trend([events("pr_opened"), events("pr_merged")], "ActionsLineGraph", [appProperty], "week") },
+      acquisitionFunnel(
+        "acquisition-funnel",
+        "Acquisition — website CTA to signup",
+        "Website CTA click, /welcome pageview, server-observed download, host start, and account signup. The website visitor is the person of the first three steps; signup_complete joins it through the login $identify. host_started belongs to the <installation>:host person, which never merges into a user, so a person funnel stops at that step. Join hosts to accounts through the host group.",
+        [events("website_cta_clicked"), events("$pageview", "total", [welcomePageProperty]), events("download_started"), events("host_started"), events("signup_complete")],
+      ),
+      acquisitionFunnel(
+        "acquisition-person-funnel",
+        "Acquisition — website CTA to subscription by person",
+        "The person-joinable steps: website CTA click, /welcome pageview, download_started with the website visitor, signup_complete, and subscribe. A download joins the visitor only with consent and no privacy signal; subscribe uses the Suplex account of the billing account.",
+        [events("website_cta_clicked"), events("$pageview", "total", [welcomePageProperty]), events("download_started"), events("signup_complete"), events("subscribe")],
+      ),
       { key: "website-conversions", name: "Website — CTA and download clicks", description: "Consented, explicitly annotated website CTA and download clicks.", query: trend([events("website_cta_clicked"), events("website_download_clicked")], "ActionsLineGraph", [websiteProperty]) },
-      { key: "actual-downloads", name: "Downloads — actual download starts", description: "Server-observed download_started requests from suplex-web. Each request has a new identity and cannot be joined to a website visitor or native installation.", query: trend([events("download_started")], "ActionsLineGraph", [webDownloadProperty]) },
-      { key: "actual-downloads-platform", name: "Downloads — actual starts by platform", description: "Server-observed download_started requests by requested platform. This independent request stream does not share browser or native installation identity.", query: { kind: "InsightVizNode", source: { kind: "TrendsQuery", dateRange: { date_from: "-30d" }, series: [events("download_started")], properties: [webDownloadProperty], breakdownFilter: { breakdowns: [{ property: "platform", type: "event" }], breakdown_limit: 10 }, trendsFilter: { display: "ActionsBar" }, filterTestAccounts: true } } },
+      { key: "actual-downloads", name: "Downloads — actual download starts", description: "Server-observed download_started requests from suplex-web. A request with a consented website visitor uses that visitor as its person; others are anonymous. No request joins a native installation.", query: trend([events("download_started")], "ActionsLineGraph", [webDownloadProperty]) },
+      { key: "actual-downloads-platform", name: "Downloads — actual starts by platform", description: "Server-observed download_started requests by requested platform. Only a request with a consented website visitor shares the browser identity; none shares a native installation identity.", query: { kind: "InsightVizNode", source: { kind: "TrendsQuery", dateRange: { date_from: "-30d" }, series: [events("download_started")], properties: [webDownloadProperty], breakdownFilter: { breakdowns: [{ property: "platform", type: "event" }], breakdown_limit: 10 }, trendsFilter: { display: "ActionsBar" }, filterTestAccounts: true } } },
     ],
   },
   {

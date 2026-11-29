@@ -6076,7 +6076,7 @@ dependencies = [
 
 [[package]]
 name = "suplex"
-version = "1.13.11"
+version = "1.14.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -6133,7 +6133,7 @@ dependencies = [
 
 [[package]]
 name = "suplex-desktop"
-version = "1.13.11"
+version = "1.14.0"
 dependencies = [
  "base64 0.22.1",
  "block2",

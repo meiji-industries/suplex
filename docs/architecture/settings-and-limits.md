@@ -110,4 +110,9 @@ an active session operation or agent, or any other archive failure stays as it
 is, and a later pass tries it again. Archive checks the task at each step, so a
 task that a person starts, edits, or moves during the pass is not archived.
 
+The same setting and period also archive finished Moves: a Move with at least
+one run, no live run, and no activity for that many days. Move archive only
+sets `archived_at`; it removes no worktree. See
+[Moves](moves.md#archive).
+
 [Architecture index](README.md)

@@ -4,6 +4,7 @@ For contributors who change Moves, this page explains what a move stores, how a
 run starts work, which system owns each fact, and where each part of the
 feature lives. Sources:
 [domain and tests](../../apps/server/src/moves/mod.rs),
+[automatic archive](../../apps/server/src/moves/archive.rs),
 [terminal runners](../../apps/server/src/moves/shell.rs),
 [input rendering](../../apps/server/src/moves/prompt.rs),
 [request contracts](../../apps/server/src/http/contracts/typed/moves.rs),
@@ -21,12 +22,13 @@ run. There is no scheduling: a person starts every run.
 
 | Field | Meaning |
 | --- | --- |
-| `name` | Unique in its project. |
+| `name` | Unique in its project, archived Moves included. |
 | `prompt` | The text: a prompt, a script, pull request instructions, or a task description. Up to 20,000 characters. |
 | `runner` | What a run does. See [runners](#runners). |
 | `profile_id` | The agent profile for a `prompt` or `pull_request_tasks` move. Empty means the project's default Worker. A `script` move always has none. |
 | `confirm` | When true, the start asks for a confirmation ("ask before start"). A `task` move always has false. |
 | `workflow`, `delivery_target`, `run_project_tests`, `visual_evidence` | The settings of the task that a `task` move starts. Save requires a workflow other than `refine_pull_request` and a delivery target (422). Other runners store the defaults: `standard`, `pull_request_ready`, tests on, proof off. |
+| `archived_at` | When a person, an agent, or the automatic archive archived the move. Null when it is not archived. See [Archive](#archive). |
 
 ## Runners
 
@@ -158,13 +160,17 @@ string, so the shell still expands `$` in it.
 1. Read the move and its project, and check access.
 2. Return the recorded run when the idempotency key already has one.
 3. Resolve and render the inputs.
-4. For a terminal runner: resolve the agent (prompt only), build the command,
-   create the worktree, and open the host terminal `move-run:<run id>`. For
+4. Reserve the run row. An archived move answers 409 `move_archived` here and
+   starts nothing.
+5. For a terminal runner: resolve the agent (prompt only), build the command,
+   create the worktree, and open the host terminal `move-run:<run id>`. The
+   terminal opens inside a database write that reads `archived_at` again, so
+   a move archived during the start answers 409 and opens no terminal. For
    `pull_request_tasks`: discover pull requests and create the tasks. For
    `task`: create one task with the idempotency key
    `move:<move id>:<run key>:task` and `startImmediately`, and record one
    outcome, created with the task ID or failed with the reason.
-5. Insert the run row and return it.
+6. Record the outcomes in the run row and return it.
 
 The browser decides how a start begins (`asksForInputs` in
 `start-move-dialog.tsx`):
@@ -280,12 +286,77 @@ cut at 4,000 characters, numbered from the start of the output.
 
 Deleting a move deletes its runs (the foreign key cascades).
 
+## Archive
+
+Archive hides a move from the lists. It is not a delete: the move keeps its
+name, its runs, their transcripts, and their worktrees. Archive closes no
+terminal and runs no task worktree or session cleanup. Run archive
+(`archive_run`) is a separate action and does not change.
+
+**Manual.** `POST /api/moves/{move_id}/archive` and `/unarchive` (and the Agent
+API and MCP equivalents) need the access of edit and delete (`editable`, or
+the agent's Move grant and project grant). Both return the move and are
+idempotent: archiving an archived move keeps its `archived_at`, and
+unarchiving a move that is not archived changes nothing. Unarchive clears
+`archived_at` and sets `updated_at`, so the automatic archive counts its days
+again from then.
+
+**Live runs.** Archive answers 409 `move_run_live` while any run of the move
+has a terminal in the host terminal registry (`moves::has_live_run`). The
+registry is read at decision time, inside the write that sets `archived_at`;
+nothing about liveness is stored. A start reads `archived_at` and opens its
+terminal inside one write, and every write takes the SQLite write lock first,
+so either the archive sees the new run live or the start sees the move
+archived. A move is never archived with a live run.
+
+**Start.** Starting an archived move answers 409 `move_archived`. A retry with
+a key that already has a run returns that run.
+
+**Lists.** The browser list, the sync feed (`list_company(…, false)`), and the
+agent list leave out archived moves, so the Moves tabs All, Live, and Ended,
+the Board, and Activity show none. `?archived=true` lists only archived moves,
+the same rule as the task list (`ArchivedQuery`: `true` or `false`, default
+`false`). A read by ID returns an archived move.
+
+**Name.** The unique `(project_id, name)` index covers archived moves. Create
+or rename to the name of an archived move answers 409 "An archived move in
+this project has this name. Select a different name", so unarchive never
+makes a duplicate.
+
+**Automatic.** [`archive.rs`](../../apps/server/src/moves/archive.rs) runs a
+pass when the host starts and then every hour (`PERIOD` of the task automatic
+archive), from the task host. It reads the same environment setting,
+`auto_archive_after_days` (0 is off), and the same `cutoff` as the task
+automatic archive, which it does not change. A move is eligible when:
+
+- `archived_at IS NULL`,
+- it has at least one run (a move that never ran is not finished and stays),
+- no run of it is live in the host terminal registry, and
+- its last activity is earlier than the cutoff (the cutoff itself is not
+  eligible).
+
+Last activity is, for the move `m`:
+
+```sql
+MAX(m.updated_at, (SELECT MAX(MAX(r.started_at, COALESCE(r.ended_at, r.started_at))) FROM suplex_move_runs r WHERE r.move_id = m.id))
+```
+
+Every run counts, archived or not. A run that ended with `succeeded`,
+`failed`, or `stopped`, a run with no result (`unknown`), and a `task` or
+`pull_request_tasks` run (never live) all count as ended once their terminal
+is gone. One query selects up to 200 candidates, oldest first. For each, one
+write reads the host terminals and then sets `archived_at` only where the
+stored conditions still hold, so a move that a person edits, starts, archives,
+or runs after the selection stays for a later pass. A pass archives at most
+100 moves and logs each one. Moves have no audit events.
+
 ## HTTP routes
 
 | Route | Purpose |
 | --- | --- |
-| `GET`, `POST /api/companies/{company_id}/moves` | List moves with each one's latest unarchived run, or create a move. |
-| `PATCH`, `DELETE /api/moves/{move_id}` | Edit or delete a move. |
+| `GET`, `POST /api/companies/{company_id}/moves` | List the unarchived moves with each one's latest unarchived run, or with `?archived=true` only the archived moves. Or create a move. |
+| `GET`, `PATCH`, `DELETE /api/moves/{move_id}` | Read (archived or not), edit, or delete a move. |
+| `POST /api/moves/{move_id}/archive`, `/unarchive` | Archive or unarchive a move. See [Archive](#archive). |
 | `GET`, `POST /api/moves/{move_id}/runs` | Read up to 50 unarchived runs, newest first, or start a run. |
 | `POST /api/projects/{project_id}/move-recommendations` | Ask the default Worker to propose moves. Saves nothing. |
 | `GET /api/move-runs/{run_id}` | Read one run, archived or not. |
@@ -305,7 +376,7 @@ the move. Browser types come from `apps/web/contracts/generated`
 
 | Table | Columns | Migrations |
 | --- | --- | --- |
-| `suplex_moves` | `id`, `company_id`, `project_id`, `name`, `prompt`, `runner` (`prompt`, `script`, `pull_request_tasks`, `task`), `profile_id` (null on profile delete), `confirm`, `workflow`, `delivery_target`, `run_project_tests`, `visual_evidence`, `created_by_user_id`, timestamps. Unique `(project_id, name)`. | `20261001003021651_add_moves`, `20261001014053320_run_moves_in_a_shell`, `20261001030651655_move_run_types_and_providers`, `20261005000102976_task_moves` |
+| `suplex_moves` | `id`, `company_id`, `project_id`, `name`, `prompt`, `runner` (`prompt`, `script`, `pull_request_tasks`, `task`), `profile_id` (null on profile delete), `confirm`, `workflow`, `delivery_target`, `run_project_tests`, `visual_evidence`, `created_by_user_id`, timestamps, `archived_at` (nullable). Unique `(project_id, name)` over all rows, archived or not. | `20261001003021651_add_moves`, `20261001014053320_run_moves_in_a_shell`, `20261001030651655_move_run_types_and_providers`, `20261005000102976_task_moves`, `20261130221958481_archive_moves` |
 | `suplex_move_runs` | `id`, `move_id`, `company_id`, `project_id`, `move_name`, `runner`, `prompt`, `inputs_json`, `excluded_pull_requests_json`, `outcomes_json`, `started_by_user_id`, `started_at`, `idempotency_key`, `archived_at`, `transcript_json`, `ended_at`, `exit_code`, `result` (`succeeded`, `failed`, `stopped`). Unique `(move_id, idempotency_key)`. | `20261001003021651_add_moves`, `20261001021153679_archive_move_runs`, `20261001021832268_save_move_run_transcripts`, `20261128160410478_record_move_run_results` |
 
 `20261001030651655` rebuilds `suplex_moves` to change its runner CHECK. It
@@ -318,18 +389,22 @@ and add the task settings columns.
 
 | Surface | Source | Behavior |
 | --- | --- | --- |
-| Moves list | `moves.tsx`, `MoveRow` | Tabs All, Live, and Ended; the ⌘K filter; the project filter; columns Move, Project, Runs, Status, and Last run; Start; a row menu with Delete. "Recommend moves" in the header, or the empty state, shows [recommendations](#recommendations). |
-| Move page | `moves.tsx`, `RunHistory` | Run history. Live rows offer Stop, ended rows offer Archive, every row offers Start again. A row opens its terminal or task. Empty history offers Run now. |
+| Moves list | `moves.tsx`, `MoveRow` | Tabs All, Live, Ended, and Archived, kept in the URL (`archived=1`, `view`, `project`, `q`) as the task list keeps its filters; the ⌘K filter; the project filter; columns Move, Project, Runs, Status, and Last run; Start; a row menu with Edit, Archive, and Delete. An archived row has no Start, and its menu offers Unarchive. "Recommend moves" in the header, or the empty state, shows [recommendations](#recommendations). |
+| Move page | `moves.tsx`, `RunHistory` | Run history. Live rows offer Stop, ended rows offer Archive, every row offers Start again. A row opens its terminal or task. Empty history offers Run now. An archived move shows an Archived badge and Unarchive in the header, and offers no Start, Start again, or Run now. The page reads an archived move from the archived list. |
 | Run view | `move-run.tsx` | The terminal inside the app frame, with a bar for project, inputs, status, starter, Stop, Start again, full screen, and Close. Full screen shows the Suplex logo. |
 | Editor | `move-dialog.tsx` | The New Task layout. A plain field for a prompt, a terminal-styled `ScriptEditor` for a script, and the option bar "Run … with … and …". For a task, the bar is "Run as a task using … with … then …" and reuses the New Task dialog's workflow icons and its tests, proof, and delivery controls (`task-settings-options.tsx`). Changing the runner resets the fields that no longer apply. A "Placeholders" link (`placeholders-help.tsx`) opens on hover or click, explains the input syntax, and lists the inputs in the draft. `DeleteMoveDialog` is shared with the row menu. |
 | Start | `start-move-dialog.tsx` | Inputs, pull request exclusions, and the confirmation. |
+| Command menu | `shell/navigation.tsx`, `shell/command-menu-actions.ts` | On a move page or its run view, the menu has Archive move, or Unarchive move for an archived move. A view adds entries with `useCommandMenuActions` while it is mounted. |
 | Activity | `features/tasks/recent-tasks.tsx` | Each move's latest terminal run, sorted by time with tasks. A Live badge offers Stop on hover; an Ended badge offers Archive. |
 | Board | `features/tasks/tasks.tsx` | Terminal runs are cards in Delivered, newest first with tasks. The "Tasks and moves" filter (`?show=`) selects tasks, moves, or both. |
 
 Activity and the Board read moves through `useShellRuns` in
 [`move-runs.ts`](../../apps/web/features/moves/lib/move-runs.ts), one
 query keyed `["moves", user, company]`. The [sync feed](sync.md) pushes every
-move into it while its socket is open; otherwise it polls. `useRunActions` performs Stop
+unarchived move into it while its socket is open; otherwise it polls. The
+archived moves are a separate query, `["moves", user, company, "archived"]`
+(`useArchivedMoves`), that the feed does not push. It reads again when a move
+leaves or enters the pushed list, and after an archive or unarchive. `useRunActions` performs Stop
 and Archive and refreshes that query. `runsInTerminal` is the one place that
 decides whether a runner has a terminal.
 
@@ -349,7 +424,9 @@ permissions, as in your own shell.
 | Fact | Authority |
 | --- | --- |
 | The move, its runner, agent, and confirmation | Suplex |
+| Whether a move is archived | Suplex (`archived_at`) |
 | Whether a run is live, and whether a terminal run is `running` | The host terminal registry |
+| Whether archive must wait for a live run, and automatic archive eligibility | The host terminal registry, read in the write that sets `archived_at`, and the stored move and runs |
 | A command's exit code and end | The command's own exit status file, read by the terminal owner |
 | Task status for `pull_request_tasks` and `task` outcomes | The task, read at display time |
 | Worktree contents and commits | Git |
@@ -369,7 +446,7 @@ reloads the page, and the reload cancels the start request.
 - A command runs as your user and could write its own exit status file.
 - A hard stop of Suplex (no shutdown) while a command runs saves no output
   for it, and the run reads `unknown`.
-- Run worktrees accumulate. Archive does not remove them.
+- Run worktrees accumulate. Run archive and move archive do not remove them.
 - A Suplex restart ends every live terminal run.
 
 See [unresolved work](unknowns.md).

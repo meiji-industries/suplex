@@ -5,12 +5,14 @@ import type { MoveRunResponse } from "../../../contracts/generated/MoveRunRespon
 import type { MoveRunner } from "../../../contracts/generated/MoveRunner.js";
 import { useOptionalCompanyContext } from "../../../shell/company-context.js";
 import { syncedPolling, useSyncLive } from "../../../shell/sync.js";
-import { archiveMoveRun, endMoveRun, listMoveRuns, listMoves } from "./move-api.js";
+import { archiveMove, archiveMoveRun, endMoveRun, listMoveRuns, listMoves, unarchiveMove } from "./move-api.js";
 
 /** Prompts and scripts run in a terminal. Pull request and task moves start tasks instead. */
 export const runsInTerminal = (runner: MoveRunner): boolean => runner === "prompt" || runner === "script";
 
 export const movesKey = (userId: string | undefined, companyId: string | undefined) => ["moves", userId, companyId] as const;
+/** The archived moves. A read of `movesKey` as a prefix also reads them again. */
+export const archivedMovesKey = (userId: string | undefined, companyId: string | undefined) => [...movesKey(userId, companyId), "archived"] as const;
 
 /**
  * Every move of the company with its last run. The sync socket pushes the list on each change, also for a change by an
@@ -20,7 +22,20 @@ export function useMoves(companyId: string | undefined): UseQueryResult<MoveResp
   const user = useOptionalCompanyContext()?.user;
   return useQuery({
     queryKey: movesKey(user?.id, companyId),
-    queryFn: companyId ? ({ signal }) => listMoves(companyId, signal) : skipToken,
+    queryFn: companyId ? ({ signal }) => listMoves(companyId, { signal }) : skipToken,
+    ...syncedPolling(useSyncLive()),
+  });
+}
+
+/**
+ * The archived moves of the company. The sync socket does not push them: the list reads again when a move leaves or
+ * enters the pushed list, and after an archive or unarchive here. Without the socket, it polls.
+ */
+export function useArchivedMoves(companyId: string | undefined): UseQueryResult<MoveResponse[]> {
+  const user = useOptionalCompanyContext()?.user;
+  return useQuery({
+    queryKey: archivedMovesKey(user?.id, companyId),
+    queryFn: companyId ? ({ signal }) => listMoves(companyId, { archived: true, signal }) : skipToken,
     ...syncedPolling(useSyncLive()),
   });
 }
@@ -50,6 +65,17 @@ export function useMoveRuns(move: MoveResponse | undefined): UseQueryResult<Move
     // The push reports only the last run. Another live run ends without a push.
     refetchInterval: query => query.state.data?.some(run => run.live && run.id !== lastRun?.id) ? 3000 : timing.refetchInterval,
   });
+}
+
+/** Archive and unarchive a move, then read every list of moves again. Each returns the move as Suplex stored it. */
+export function useMoveArchive(): { archive: (moveId: string) => Promise<MoveResponse>; unarchive: (moveId: string) => Promise<MoveResponse> } {
+  const queries = useQueryClient();
+  const then = (operation: (moveId: string) => Promise<MoveResponse>) => async (moveId: string): Promise<MoveResponse> => {
+    const move = await operation(moveId);
+    await queries.invalidateQueries({ queryKey: ["moves"] });
+    return move;
+  };
+  return { archive: then(archiveMove), unarchive: then(unarchiveMove) };
 }
 
 /** Stop ends a live run's terminal. Archive hides the run and ends a live terminal too. Both refresh every list of moves. */

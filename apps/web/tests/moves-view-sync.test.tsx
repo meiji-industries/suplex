@@ -27,7 +27,7 @@ import { MovesView } from "../features/moves/moves.js";
 const move: MoveResponse = {
   id: "move-1", companyId: "company-1", projectId: "project-1", name: "Summarize the changes", prompt: "Summarize the changes", runner: "prompt", profileId: null, confirm: true,
   workflow: "standard", deliveryTarget: "pull_request_ready", runProjectTests: true, visualEvidence: "off", inputs: [], lastRun: null,
-  createdAt: "2026-09-08T00:00:00.000Z", updatedAt: "2026-09-08T00:00:00.000Z",
+  createdAt: "2026-09-08T00:00:00.000Z", updatedAt: "2026-09-08T00:00:00.000Z", archivedAt: null,
 };
 
 beforeEach(() => {
@@ -44,6 +44,7 @@ test("a pushed confirm value changes what Start does without a reload", async ()
   // The server still answers with the first value: only the sync frame can change the view.
   api.readJsonUnchecked.mockImplementation(async (path: string, init?: { method?: string }) => {
     if (path.endsWith("/moves/move-1/runs") && init?.method === "POST") return { id: "run-1", moveId: "move-1", runner: "prompt", outcomes: [] };
+    if (path.endsWith("/moves?archived=true")) return { moves: [] };
     if (path.endsWith("/moves")) return { moves: [move] };
     if (path.endsWith("/projects")) return { projects: [] };
     return { tasks: [] };

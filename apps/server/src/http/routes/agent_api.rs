@@ -77,6 +77,10 @@ pub(crate) fn delivery(state: &AppState) -> Option<AgentDelivery> {
 
 /// `agentApiCapabilities`: the reported surface is the registered surface.
 /// Answers appear only for an agent that holds the answer grant.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Each flag represents a distinct runtime capability or grant"
+)]
 pub fn capabilities(
     agent_delivery: bool,
     answers: bool,

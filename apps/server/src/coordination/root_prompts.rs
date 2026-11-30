@@ -202,7 +202,9 @@ pub fn compose_worker_assignment(assignment: &WorkerAssignmentText<'_>) -> Resul
         visual_evidence_instruction(assignment.visual_evidence)
     ));
     if !assignment.run_project_tests {
-        sections.push(format!("Project tests:\n{NO_PROJECT_TESTS_WORKER_INSTRUCTION}"));
+        sections.push(format!(
+            "Project tests:\n{NO_PROJECT_TESTS_WORKER_INSTRUCTION}"
+        ));
     }
     if assignment.purpose == WorkerAssignmentPurpose::Verification.as_str() {
         if let Some((base, head)) = assignment.verification_range {

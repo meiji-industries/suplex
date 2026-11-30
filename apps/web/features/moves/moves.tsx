@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { Fragment, useRef, useState, type MouseEvent, type ReactElement } from "react";
-import { Archive, ChevronDown, ChevronRight, Ellipsis, Pencil, Play, RotateCcw, Sparkles, Square, SquareTerminal, Trash2, Zap } from "lucide-react";
+import { Fragment, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactElement } from "react";
+import { Archive, ArchiveRestore, ChevronDown, ChevronRight, Ellipsis, Pencil, Play, RotateCcw, Sparkles, Square, SquareTerminal, Trash2, Zap } from "lucide-react";
 
 import { EmptyState } from "../../components/app/empty-state.js";
 import { EntityAvatar } from "../../components/app/entity-avatar.js";
@@ -22,6 +22,7 @@ import type { MoveRunResponse } from "../../contracts/generated/MoveRunResponse.
 import type { TaskListTask } from "../../contracts/task-responses.js";
 import { withCompany } from "../../lib/api.js";
 import { ApplicationFrame } from "../../shell/application-frame.js";
+import { useCommandMenuActions, type CommandMenuAction } from "../../shell/command-menu-actions.js";
 import { useCompanyContext } from "../../shell/company-context.js";
 import { navigate } from "../../shell/navigation-state.js";
 import { relativeTime, type ApiProject } from "../../shell/view-shared.js";
@@ -32,13 +33,42 @@ import { archiveMoveRun, endMoveRun, startMove } from "./lib/move-api.js";
 import { DeleteMoveDialog, MoveDialog, runnerLabels } from "./move-dialog.js";
 import { MovesIllustration } from "./moves-illustration.js";
 import { MoveRunView } from "./move-run.js";
-import { moveRunsKey, movesKey, runsInTerminal, useMoveRuns, useMoves } from "./lib/move-runs.js";
+import { moveRunsKey, movesKey, runsInTerminal, useArchivedMoves, useMoveArchive, useMoveRuns, useMoves } from "./lib/move-runs.js";
 import { RecommendMoves } from "./recommend-moves.js";
 import { RunBadge } from "./run-badge.js";
 import { asksForInputs, StartMoveDialog } from "./start-move-dialog.js";
 
 const noProjects: ApiProject[] = [];
-const moveViews = [["all", "All"], ["live", "Live"], ["ended", "Ended"]] as const;
+const moveViews = [["all", "All"], ["live", "Live"], ["ended", "Ended"], ["archived", "Archived"]] as const;
+type MoveView = (typeof moveViews)[number][0];
+
+/** The filters of the Moves list. They live in the list URL, as the task list filters do, so Back, reload, and a copied link restore the view. */
+function readMoveListFilters(): { view: MoveView; projectId: string; query: string } {
+  const params = new URLSearchParams(window.location.search);
+  const view = params.get("view");
+  return {
+    view: params.get("archived") === "1" ? "archived" : view === "live" || view === "ended" ? view : "all",
+    projectId: params.get("project") ?? "all",
+    query: params.get("q") ?? "",
+  };
+}
+
+function useMoveListUrl(view: MoveView, projectId: string, query: string, onList: boolean): void {
+  useEffect(() => {
+    if (!onList) return;
+    const url = new URL(window.location.href);
+    const set = (key: string, value: string, fallback: string): void => {
+      if (value === fallback) url.searchParams.delete(key);
+      else url.searchParams.set(key, value);
+    };
+    set("archived", view === "archived" ? "1" : "0", "0");
+    set("view", view === "live" || view === "ended" ? view : "all", "all");
+    set("project", projectId, "all");
+    set("q", query, "");
+    const next = `${url.pathname}${url.search}${url.hash}`;
+    if (next !== `${window.location.pathname}${window.location.search}${window.location.hash}`) window.history.replaceState(window.history.state, "", next);
+  }, [view, projectId, query, onList]);
+}
 /** Move, project, runner, status, last run, and Start columns of the wide move list. */
 const moveColumns = "lg:grid-cols-[minmax(12rem,1fr)_fit-content(12rem)_repeat(4,max-content)]";
 const outcomeLabels = { created: "Started", excluded: "Excluded", has_task: "Has a task", failed: "Failed" } as const;
@@ -57,14 +87,19 @@ export function MovesView(): ReactElement {
   const queries = useQueryClient();
   // Moves and projects are the cached lists that the sync socket keeps current, so a change by an agent shows at once.
   const movesQuery = useMoves(companyId);
+  // Archived moves are not in the pushed list. The Archived view and an archived move's page read them.
+  const archivedQuery = useArchivedMoves(companyId);
   const projectsQuery = useProjects(companyId);
   const moves = movesQuery.data ?? null;
+  const archivedMoves = archivedQuery.data ?? null;
   const projects = projectsQuery.data ?? noProjects;
-  const selected = moveId ? moves?.find(move => move.id === moveId) : undefined;
+  const selected = moveId ? moves?.find(move => move.id === moveId) ?? archivedMoves?.find(move => move.id === moveId) : undefined;
   const runsQuery = useMoveRuns(selected && !runId ? selected : undefined);
   const runs = runsQuery.data ?? null;
   const [commandError, setError] = useState("");
-  const readError = movesQuery.error ?? projectsQuery.error ?? runsQuery.error;
+  const [initialFilters] = useState(readMoveListFilters);
+  const [view, setView] = useState<MoveView>(initialFilters.view);
+  const readError = movesQuery.error ?? projectsQuery.error ?? runsQuery.error ?? (view === "archived" ? archivedQuery.error : null);
   const error = commandError || (readError ? message(readError, "Moves are not available") : "");
   // Each dialog keeps the move value it opened with, so a pushed frame does not reset what the person types.
   const [editing, setEditing] = useState<{ move: MoveResponse | null } | null>(null);
@@ -72,9 +107,9 @@ export function MovesView(): ReactElement {
   const launching = useRef(false);
   const [deleting, setDeleting] = useState<MoveResponse | null>(null);
   const [recommending, setRecommending] = useState(false);
-  const [query, setQuery] = useState("");
-  const [projectId, setProjectId] = useState("all");
-  const [view, setView] = useState<(typeof moveViews)[number][0]>("all");
+  const [query, setQuery] = useState(initialFilters.query);
+  const [projectId, setProjectId] = useState(initialFilters.projectId);
+  useMoveListUrl(view, projectId, query, !moveId);
   const tasks = useTaskData().data ?? [];
   // A command reads the moves and the run history again. It does not wait for the socket.
   const reload = (): void => {
@@ -82,13 +117,31 @@ export function MovesView(): ReactElement {
     void queries.invalidateQueries({ queryKey: movesKey(user?.id, companyId) });
     void queries.invalidateQueries({ queryKey: moveRunsKey(user?.id, moveId) });
   };
-  const visible = (moves ?? []).filter(move => (view === "all" || (view === "live") === Boolean(move.lastRun?.live) && Boolean(move.lastRun)) && (projectId === "all" || move.projectId === projectId) && move.name.toLowerCase().includes(query.trim().toLowerCase()));
+  const listed = view === "archived" ? archivedMoves : moves;
+  const visible = (listed ?? []).filter(move => (view === "all" || view === "archived" || (view === "live") === Boolean(move.lastRun?.live) && Boolean(move.lastRun)) && (projectId === "all" || move.projectId === projectId) && move.name.toLowerCase().includes(query.trim().toLowerCase()));
   const project = (id: string): ApiProject | undefined => projects.find(item => item.id === id);
   const change = (operation: Promise<void>): void => {
     operation.then(reload, (cause: unknown) => setError(message(cause, "Suplex could not change the run")));
   };
+  const moveArchive = useMoveArchive();
+  // Archive and Unarchive from a row, the move page, or the command menu. Suplex refuses an archive while a run is live.
+  const toggleArchive = (move: MoveResponse): void => {
+    setError("");
+    (move.archivedAt ? moveArchive.unarchive(move.id) : moveArchive.archive(move.id))
+      .then(() => reload(), (cause: unknown) => setError(message(cause, "Suplex could not change the move")));
+  };
+  const selectedId = selected?.id;
+  const selectedArchived = Boolean(selected?.archivedAt);
+  const commandActions = useMemo<CommandMenuAction[]>(() => selected ? [selectedArchived
+    ? { id: "move-unarchive", label: "Unarchive move", icon: ArchiveRestore, run: () => toggleArchive(selected) }
+    : { id: "move-archive", label: "Archive move", icon: Archive, run: () => toggleArchive(selected) }] : [],
+  // The action reads the move by its ID and archive state, so a pushed frame of the same move keeps it.
+  [selectedId, selectedArchived]);
+  useCommandMenuActions(commandActions);
   // A move without inputs needs no form: it starts now, or after its confirmation. `move` is the value this render shows.
+  // An archived move does not start.
   const begin = (move: MoveResponse, prefill: MoveRunResponse | null): void => {
+    if (move.archivedAt) return;
     if (asksForInputs(move) || move.confirm) { setStarting({ move, prefill }); return; }
     if (launching.current) return;
     launching.current = true;
@@ -105,28 +158,31 @@ export function MovesView(): ReactElement {
     else if (moveId !== run.moveId || runId) navigate(withCompany(`/moves/${run.moveId}`, companyId));
   };
   const headerPrimary = selected
-    ? <><Button variant="ghost" size="sm" onClick={() => setEditing({ move: selected })}><Pencil />Edit</Button><Button size="sm" onClick={() => begin(selected, null)}><Play />Start</Button></>
+    ? selected.archivedAt
+      ? <><Badge variant="outline">Archived</Badge><Button variant="ghost" size="sm" onClick={() => setEditing({ move: selected })}><Pencil />Edit</Button><Button size="sm" onClick={() => toggleArchive(selected)}><ArchiveRestore />Unarchive</Button></>
+      : <><Button variant="ghost" size="sm" onClick={() => setEditing({ move: selected })}><Pencil />Edit</Button><Button size="sm" onClick={() => begin(selected, null)}><Play />Start</Button></>
     : moveId ? undefined : <>{moves?.length && projects.length ? <Button variant="ghost" size="sm" aria-label="Recommend moves" title="Recommend moves" onClick={() => setRecommending(true)}><Sparkles /><span className="hidden sm:inline">Recommend moves</span></Button> : null}<NewButton disabled={!projects.length} onClick={() => setEditing({ move: null })}>New move</NewButton></>;
   const recommendFor = projectId !== "all" ? projectId : projects[0]?.id ?? "";
   const imported = (): void => { setRecommending(false); reload(); };
   return <ApplicationFrame title={selected?.name ?? "Moves"} headerPrimary={headerPrimary} viewportBound={Boolean(selected && runId)}>
     {error ? <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert> : null}
-    {!moves ? <LoadingState /> : moveId ? selected ? runId ? <MoveRunView key={runId} move={selected} runId={runId} project={project(selected.projectId)} onClose={() => { navigate(withCompany(`/moves/${selected.id}`, selected.companyId)); }} onStartAgain={run => begin(selected, run)} /> : <RunHistory runs={runs} tasks={tasks} companyId={selected.companyId} onStart={() => begin(selected, null)} onStartAgain={run => begin(selected, run)} onStop={run => change(endMoveRun(run.id))} onArchive={run => change(archiveMoveRun(run.id))} /> : <EmptyState icon={Zap} title="Move not found" /> : moves.length ? <div className="flex min-w-0 flex-1 flex-col">
+    {!moves ? <LoadingState /> : moveId ? selected ? runId ? <MoveRunView key={runId} move={selected} runId={runId} project={project(selected.projectId)} onClose={() => { navigate(withCompany(`/moves/${selected.id}`, selected.companyId)); }} onStartAgain={selected.archivedAt ? undefined : run => begin(selected, run)} /> : <RunHistory runs={runs} tasks={tasks} companyId={selected.companyId} onStart={selected.archivedAt ? undefined : () => begin(selected, null)} onStartAgain={selected.archivedAt ? undefined : run => begin(selected, run)} onStop={run => change(endMoveRun(run.id))} onArchive={run => change(archiveMoveRun(run.id))} /> : archivedQuery.isPending ? <LoadingState /> : <EmptyState icon={Zap} title="Move not found" /> : moves.length || archivedMoves?.length || view === "archived" ? <div className="flex min-w-0 flex-1 flex-col">
       <ListToolbar filters={<><FilterInput label="Filter moves" value={query} onChange={setQuery} /><ProjectSelect label="Filter by project" allLabel="All projects" projects={projects} value={projectId} onChange={setProjectId} /></>}>
         <ViewTabs value={view} options={moveViews} onChange={setView} />
       </ListToolbar>
-      {visible.length ? <DataList columns={moveColumns} label="Moves" header={<><span>Move</span><span>Project</span><span>Runs</span><span>Status</span><span className="text-right">Last run</span><span /></>}>
-        {visible.map(move => <MoveRow key={move.id} move={move} project={project(move.projectId)} tasks={tasks} onStart={() => begin(move, null)} onEdit={() => setEditing({ move })} onDelete={() => setDeleting(move)} />)}
-      </DataList> : <EmptyState icon={Zap} title="No matching moves" description="Change the filters to find your moves." action={<Button variant="outline" onClick={() => { setQuery(""); setProjectId("all"); setView("all"); }}>Clear filters</Button>} />}
+      {!listed ? <LoadingState /> : visible.length ? <DataList columns={moveColumns} label="Moves" header={<><span>Move</span><span>Project</span><span>Runs</span><span>Status</span><span className="text-right">Last run</span><span /></>}>
+        {visible.map(move => <MoveRow key={move.id} move={move} project={project(move.projectId)} tasks={tasks} onStart={() => begin(move, null)} onEdit={() => setEditing({ move })} onArchive={() => toggleArchive(move)} onDelete={() => setDeleting(move)} />)}
+      </DataList> : view === "archived" && !query.trim() && projectId === "all" ? <EmptyState icon={Archive} title="No archived moves" /> : <EmptyState icon={Zap} title="No matching moves" description="Change the filters to find your moves." action={<Button variant="outline" onClick={() => { setQuery(""); setProjectId("all"); setView("all"); }}>Clear filters</Button>} />}
     </div> : <Empty><MovesIllustration /><EmptyHeader><h2 className="whitespace-nowrap text-center text-xl font-extralight tracking-tight sm:text-3xl">You write the move. <span className="text-primary">Suplex runs it.</span></h2></EmptyHeader><EmptyContent><NewButton disabled={!projects.length} onClick={() => setEditing({ move: null })}>New move</NewButton></EmptyContent>{companyId && recommendFor ? <div className="w-full max-w-4xl text-left"><RecommendMoves companyId={companyId} projects={projects} moves={moves} initialProjectId={recommendFor} onImported={imported} /></div> : null}</Empty>}
     {companyId && recommendFor ? <Dialog open={recommending} onOpenChange={setRecommending}><DialogContent className="sm:max-w-3xl"><DialogHeader><DialogTitle>Recommend moves</DialogTitle><DialogDescription>Your default agent reads the project and proposes moves for the commands it defines.</DialogDescription></DialogHeader>{recommending ? <RecommendMoves companyId={companyId} projects={projects} moves={moves ?? []} initialProjectId={recommendFor} onImported={imported} /> : null}</DialogContent></Dialog> : null}
-    {companyId ? <MoveDialog companyId={companyId} projects={projects} move={editing?.move ?? null} open={Boolean(editing)} onOpenChange={open => { if (!open) setEditing(null); }} onSaved={move => { const created = !editing?.move; setEditing(null); reload(); if (created) navigate(withCompany(`/moves/${move.id}`, move.companyId)); }} onDeleted={() => { setEditing(null); reload(); navigate(withCompany("/moves", companyId)); }} /> : null}
+    {companyId ? <MoveDialog companyId={companyId} projects={projects} move={editing?.move ?? null} open={Boolean(editing)} onOpenChange={open => { if (!open) setEditing(null); }} onSaved={move => { const created = !editing?.move; setEditing(null); reload(); if (created) navigate(withCompany(`/moves/${move.id}`, move.companyId)); }} onDeleted={() => { setEditing(null); reload(); navigate(withCompany("/moves", companyId)); }} onArchived={() => { setEditing(null); reload(); }} /> : null}
     <DeleteMoveDialog move={deleting} open={Boolean(deleting)} onOpenChange={open => { if (!open) setDeleting(null); }} onDeleted={reload} />
     {starting ? <StartMoveDialog move={starting.move} prefill={starting.prefill} open onOpenChange={open => { if (!open) setStarting(null); }} onStarted={started} /> : null}
   </ApplicationFrame>;
 }
 
-function MoveRow({ move, project, tasks, onStart, onEdit, onDelete }: { move: MoveResponse; project: ApiProject | undefined; tasks: TaskListTask[]; onStart: () => void; onEdit: () => void; onDelete: () => void }): ReactElement {
+/** An archived move offers Unarchive and no Start. */
+function MoveRow({ move, project, tasks, onStart, onEdit, onArchive, onDelete }: { move: MoveResponse; project: ApiProject | undefined; tasks: TaskListTask[]; onStart: () => void; onEdit: () => void; onArchive: () => void; onDelete: () => void }): ReactElement {
   const lastRun = move.lastRun;
   return <DataListRow data-move-row>
     <a className="col-span-full row-start-1 grid min-w-0 grid-cols-subgrid items-center focus-visible:outline-2 focus-visible:outline-ring" href={withCompany(`/moves/${move.id}`, move.companyId)}>
@@ -139,8 +195,8 @@ function MoveRow({ move, project, tasks, onStart, onEdit, onDelete }: { move: Mo
       <span className="col-span-2 flex min-w-0 items-center gap-2 pl-6 text-xs text-muted-foreground lg:hidden"><span className="flex min-w-0 items-center gap-1.5"><ProjectLabel project={project} fallback="Not available" /></span>{lastRun ? <time className="shrink-0 font-mono tabular-nums" dateTime={lastRun.startedAt}>· {relativeTime(lastRun.startedAt)}</time> : null}</span>
     </a>
     <span className="relative z-10 col-start-2 row-start-1 flex items-center gap-1 lg:col-start-6">
-      <Button variant="ghost" size="sm" onClick={onStart}><Play />Start</Button>
-      <DropdownMenu><DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label={`${move.name} actions`} title="More actions" />}><Ellipsis /></DropdownMenuTrigger><DropdownMenuContent align="end"><DropdownMenuItem onClick={onEdit}><Pencil />Edit</DropdownMenuItem><DropdownMenuItem variant="destructive" onClick={onDelete}><Trash2 />Delete</DropdownMenuItem></DropdownMenuContent></DropdownMenu>
+      {move.archivedAt ? null : <Button variant="ghost" size="sm" onClick={onStart}><Play />Start</Button>}
+      <DropdownMenu><DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label={`${move.name} actions`} title="More actions" />}><Ellipsis /></DropdownMenuTrigger><DropdownMenuContent align="end"><DropdownMenuItem onClick={onEdit}><Pencil />Edit</DropdownMenuItem><DropdownMenuItem onClick={onArchive}>{move.archivedAt ? <ArchiveRestore /> : <Archive />}{move.archivedAt ? "Unarchive" : "Archive"}</DropdownMenuItem><DropdownMenuItem variant="destructive" onClick={onDelete}><Trash2 />Delete</DropdownMenuItem></DropdownMenuContent></DropdownMenu>
     </span>
   </DataListRow>;
 }
@@ -161,10 +217,11 @@ function RunStatus({ run, tasks }: { run: MoveRunResponse; tasks: TaskListTask[]
   </span>;
 }
 
-function RunHistory({ runs, tasks, companyId, onStart, onStartAgain, onStop, onArchive }: { runs: MoveRunResponse[] | null; tasks: TaskListTask[]; companyId: string; onStart: () => void; onStartAgain: (run: MoveRunResponse) => void; onStop: (run: MoveRunResponse) => void; onArchive: (run: MoveRunResponse) => void }): ReactElement {
+/** An archived move has no `onStart` and no `onStartAgain`: it does not start. */
+function RunHistory({ runs, tasks, companyId, onStart, onStartAgain, onStop, onArchive }: { runs: MoveRunResponse[] | null; tasks: TaskListTask[]; companyId: string; onStart: (() => void) | undefined; onStartAgain: ((run: MoveRunResponse) => void) | undefined; onStop: (run: MoveRunResponse) => void; onArchive: (run: MoveRunResponse) => void }): ReactElement {
   const [open, setOpen] = useState<string | null>(null);
   if (!runs) return <LoadingState />;
-  if (!runs.length) return <EmptyState icon={Zap} title="No runs" action={<Button onClick={onStart}><Play />Run now</Button>} />;
+  if (!runs.length) return <EmptyState icon={Zap} title="No runs" action={onStart ? <Button onClick={onStart}><Play />Run now</Button> : undefined} />;
   return <Table>
     <TableHeader><TableRow><TableHead /><TableHead>Status</TableHead><TableHead className="hidden md:table-cell">Inputs</TableHead><TableHead>Tasks</TableHead><TableHead>Started</TableHead><TableHead className="hidden md:table-cell">By</TableHead><TableHead /></TableRow></TableHeader>
     <TableBody>{runs.map(run => {
@@ -184,7 +241,7 @@ function RunHistory({ runs, tasks, companyId, onStart, onStartAgain, onStop, onA
           <TableCell className="hidden text-muted-foreground md:table-cell">{run.startedBy ? <span className="flex items-center gap-2">{run.startedById ? <EntityAvatar kind="user" id={run.startedById} name={run.startedBy} size="xs" /> : null}{run.startedBy}</span> : "—"}</TableCell>
           <TableCell className="text-right"><span className="inline-flex">
             {run.live ? <Button variant="ghost" size="icon-sm" aria-label="Stop" title="Stop" onClick={() => onStop(run)}><Square /></Button> : <Button variant="ghost" size="icon-sm" aria-label="Archive" title="Archive" onClick={() => onArchive(run)}><Archive /></Button>}
-            <Button variant="ghost" size="icon-sm" aria-label="Start again" title="Start again" onClick={() => onStartAgain(run)}><RotateCcw /></Button>
+            {onStartAgain ? <Button variant="ghost" size="icon-sm" aria-label="Start again" title="Start again" onClick={() => onStartAgain(run)}><RotateCcw /></Button> : null}
           </span></TableCell>
         </TableRow>
         {expanded ? run.outcomes.map(outcome => {

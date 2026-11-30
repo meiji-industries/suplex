@@ -1,5 +1,7 @@
 pub mod bitbucket;
 pub mod github;
+mod github_app;
+pub(crate) mod github_ci;
 pub mod github_delivery;
 pub mod github_device;
 mod github_rate_limit;

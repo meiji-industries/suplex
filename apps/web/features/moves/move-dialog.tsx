@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactElement } from "react";
-import { Bot, FolderKanban, GitPullRequest, ListTodo, MessageSquareText, Play, ShieldQuestion, SquareTerminal, Trash2 } from "lucide-react";
+import { Archive, ArchiveRestore, Bot, FolderKanban, GitPullRequest, ListTodo, MessageSquareText, Play, ShieldQuestion, SquareTerminal, Trash2 } from "lucide-react";
 
 import { EntityAvatar } from "../../components/app/entity-avatar.js";
 import { Alert, AlertDescription } from "../../components/ui/alert.js";
@@ -20,7 +20,7 @@ import { TaskOptionFilter } from "../tasks/task-option-filter.js";
 import { TaskChecksOption, TaskDeliveryOption, workflowIcons } from "../tasks/task-settings-options.js";
 import { WORKFLOWS } from "../tasks/workflow-presentation.js";
 import { supportsDeliveryTarget } from "../tasks/lib/delivery-target-capabilities.js";
-import { createMove, deleteMove, listProfiles, updateMove } from "./lib/move-api.js";
+import { archiveMove, createMove, deleteMove, listProfiles, unarchiveMove, updateMove } from "./lib/move-api.js";
 import { Textarea } from "../../components/ui/textarea.js";
 import { PlaceholdersHelp } from "./placeholders-help.js";
 import { ScriptEditor } from "./prompt-editor.js";
@@ -52,7 +52,7 @@ const placeholders = {
 /** Prompt and script runners open a host terminal, so only an admin can choose them. */
 const memberRunnerOptions = runnerOptions.filter(option => option.value === "pull_request_tasks" || option.value === "task");
 
-export function MoveDialog({ companyId, projects, move, open, onOpenChange, onSaved, onDeleted }: {
+export function MoveDialog({ companyId, projects, move, open, onOpenChange, onSaved, onDeleted, onArchived }: {
   companyId: string;
   projects: ApiProject[];
   move: MoveResponse | null;
@@ -60,6 +60,8 @@ export function MoveDialog({ companyId, projects, move, open, onOpenChange, onSa
   onOpenChange: (open: boolean) => void;
   onSaved: (move: MoveResponse) => void;
   onDeleted: (moveId: string) => void;
+  /** After Archive or Unarchive, with the move as Suplex stored it. */
+  onArchived: (move: MoveResponse) => void;
 }): ReactElement {
   const admin = useOptionalCompanyContext()?.user?.role === "admin";
   const [draft, setDraft] = useState<MoveBody>(() => blank(projects, admin));
@@ -98,6 +100,13 @@ export function MoveDialog({ companyId, projects, move, open, onOpenChange, onSa
     catch (cause) { setError(cause instanceof Error ? cause.message : "Suplex could not save the move."); }
     finally { setBusy(false); }
   };
+  const toggleArchive = async (): Promise<void> => {
+    if (!move) return;
+    setBusy(true); setError("");
+    try { onArchived(await (move.archivedAt ? unarchiveMove(move.id) : archiveMove(move.id))); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : "Suplex could not change the move."); }
+    finally { setBusy(false); }
+  };
   const ready = Boolean(draft.projectId && draft.name.trim() && (draft.runner === "pull_request_tasks" || draft.runner === "task" || draft.prompt.trim()));
   return <>
     <Dialog open={open} onOpenChange={next => { if (!busy) onOpenChange(next); }}>
@@ -111,7 +120,7 @@ export function MoveDialog({ companyId, projects, move, open, onOpenChange, onSa
                     {project ? <EntityAvatar kind="project" id={project.id} name={project.name} size="xs" /> : <FolderKanban className="size-3.5 text-muted-foreground" />}<span className="max-w-40 truncate">{project?.name ?? "Project"}</span>
                   </DropdownMenuTrigger><DropdownMenuContent align="start">{projects.map(candidate => <DropdownMenuItem className="text-xs" key={candidate.id} onClick={() => set("projectId", candidate.id)}><EntityAvatar kind="project" id={candidate.id} name={candidate.name} size="xs" /><span className="min-w-0 flex-1 truncate">{candidate.name}</span>{candidate.id === draft.projectId ? <span aria-label="Selected">✓</span> : null}</DropdownMenuItem>)}</DropdownMenuContent></DropdownMenu>
                 </BreadcrumbItem><BreadcrumbSeparator /><BreadcrumbItem><DialogTitle className="font-normal">{move ? "Edit move" : "New move"}</DialogTitle></BreadcrumbItem></BreadcrumbList></Breadcrumb>
-                {move ? <Button type="button" variant="ghost" size="xs" disabled={busy} onClick={() => setDeleting(true)}><Trash2 className="size-3.5" />Delete</Button> : null}
+                {move ? <span className="flex items-center gap-1"><Button type="button" variant="ghost" size="xs" disabled={busy} onClick={() => void toggleArchive()}>{move.archivedAt ? <ArchiveRestore className="size-3.5" /> : <Archive className="size-3.5" />}{move.archivedAt ? "Unarchive" : "Archive"}</Button><Button type="button" variant="ghost" size="xs" disabled={busy} onClick={() => setDeleting(true)}><Trash2 className="size-3.5" />Delete</Button></span> : null}
               </div>
             </DialogHeader>
             <div className="flex-1 space-y-2 px-5 pt-1">

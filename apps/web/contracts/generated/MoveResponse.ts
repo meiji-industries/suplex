@@ -14,4 +14,9 @@ profileId: string | null, confirm: boolean,
 /**
  * The settings of the task that a `task` move starts. Other runners keep the defaults.
  */
-workflow: Workflow, deliveryTarget: DeliveryTarget, runProjectTests: boolean, visualEvidence: VisualEvidence, inputs: Array<MoveInput>, lastRun: MoveRunResponse | null, createdAt: string, updatedAt: string, };
+workflow: Workflow, deliveryTarget: DeliveryTarget, runProjectTests: boolean, visualEvidence: VisualEvidence, inputs: Array<MoveInput>, lastRun: MoveRunResponse | null, createdAt: string, updatedAt: string, 
+/**
+ * When the Move was archived. An archived Move is left out of the lists,
+ * keeps its name and its runs, and cannot start a run.
+ */
+archivedAt: string | null, };

@@ -49,9 +49,9 @@ pub struct SweepReport {
     pub failed: Vec<String>,
 }
 
-/// The newest last activity that a task can have and still be archived, or
-/// `None` when automatic archive is off.
-fn cutoff(days: i64, now: DateTime<Utc>) -> Option<String> {
+/// The newest last activity that a task or a Move can have and still be
+/// archived, or `None` when automatic archive is off.
+pub(crate) fn cutoff(days: i64, now: DateTime<Utc>) -> Option<String> {
     if days <= 0 {
         return None;
     }

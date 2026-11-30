@@ -19,7 +19,8 @@ Use the first transport that is available. All three speak the same API:
    `suplex_update_task`, `suplex_update_project_agents`,
    `suplex_set_task_dependencies`, `suplex_command_task`, `suplex_list_moves`,
    `suplex_get_move`, `suplex_create_move`, `suplex_update_move`,
-   `suplex_delete_move`, `suplex_start_move`, `suplex_list_move_runs`,
+   `suplex_delete_move`, `suplex_archive_move`, `suplex_unarchive_move`,
+   `suplex_start_move`, `suplex_list_move_runs`,
    `suplex_get_move_run`, `suplex_get_move_run_transcript`,
    `suplex_stop_move_run`, `suplex_archive_move_run`, `suplex_list_task_turns`,
    `suplex_get_task_session_history`, `suplex_get_system_health`,
@@ -584,7 +585,9 @@ Do not ask for the grant yourself; tell the person you work for.
 Routes (MCP tool, client method):
 
 - `GET /api/agent/moves?projectId=…` (`suplex_list_moves`, `client.list_moves`) and
-  `GET /api/agent/moves/{moveId}` (`suplex_get_move`, `client.get_move`).
+  `GET /api/agent/moves/{moveId}` (`suplex_get_move`, `client.get_move`). The
+  list leaves out archived Moves; `archived=true` lists only the archived ones.
+  `GET` by ID reads an archived Move too.
 - `POST /api/agent/moves` (`suplex_create_move`, `client.create_move`) with
   `projectId`, `name`, `prompt`, `runner`, `confirm`, and an `idempotencyKey`.
   Optional: `profileId`, `workflow`, `deliveryTarget`, `runProjectTests`,
@@ -594,11 +597,20 @@ Routes (MCP tool, client method):
   `updatedAt`. Omitted fields keep their values. `PUT` on the same path
   replaces the Move: it accepts the Move as `GET` returns it, with `projectId`
   optional. Both ignore the read-only fields `id`, `companyId`, `inputs`,
-  `lastRun`, and `createdAt`, and reject other unknown fields.
+  `lastRun`, `createdAt`, and `archivedAt`, and reject other unknown fields.
   `DELETE /api/agent/moves/{moveId}?updatedAt=…` (`suplex_delete_move`,
   `client.delete_move`) also needs `updatedAt`. A stale `updatedAt` is
   rejected: read the Move again and retry. **Deleting a Move deletes its run
   records.**
+- `POST /api/agent/moves/{moveId}/archive` (`suplex_archive_move`,
+  `client.archive_move`, `moves archive`) hides a Move from the list and keeps
+  its name, its runs, and their worktrees. It answers 409 `move_run_live`
+  while a run of the Move is live: stop the run first. `POST …/unarchive`
+  (`suplex_unarchive_move`, `client.unarchive_move`, `moves unarchive`) returns
+  it. Both return the Move and are idempotent. Starting an archived Move
+  answers 409 `move_archived`. Suplex also archives a Move by itself after the
+  host's automatic archive days without activity, once at least one run of it
+  ended and no run is live.
 - `POST /api/agent/moves/{moveId}/runs` (`suplex_start_move`,
   `client.start_move`) with `inputs`, `excludedPullRequests`, and an
   `idempotencyKey`; `GET …/runs` lists runs. `GET /api/agent/move-runs/{runId}`

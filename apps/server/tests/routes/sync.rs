@@ -132,7 +132,7 @@ mod tests {
         assert_eq!(moved["tasks"], json!([]));
         // The pushed moves are the list that `GET /api/companies/{id}/moves` returns.
         let moves = state
-            .with_database(|database| crate::moves::list(database, "user_development", "company_media"))
+            .with_database(|database| crate::moves::list(database, "user_development", "company_media", false))
             .unwrap();
         assert_eq!(moved["moves"], serde_json::to_value(&moves.moves).unwrap());
 

@@ -22,7 +22,7 @@ vi.mock("../features/tasks/lib/task-sync-api.js", () => ({ openTaskSync: () => (
 const at = "2026-09-08T00:00:00.000Z";
 const moveFor = (id: string, name: string): MoveResponse => ({
   id, companyId: "company-a", projectId: "project", name, prompt: `Prompt for ${name}`, runner: "prompt", profileId: null, confirm: true,
-  workflow: "standard", deliveryTarget: "pull_request_ready", runProjectTests: true, visualEvidence: "off", inputs: [], lastRun: null, createdAt: at, updatedAt: at,
+  workflow: "standard", deliveryTarget: "pull_request_ready", runProjectTests: true, visualEvidence: "off", inputs: [], lastRun: null, createdAt: at, updatedAt: at, archivedAt: null,
 });
 
 /** What the server stores. A save changes it. */
@@ -76,7 +76,7 @@ beforeEach(() => {
       moves = [...moves, created];
       return json(created, 201);
     }
-    if (path === "/api/companies/company-a/moves") return json({ moves });
+    if (path === "/api/companies/company-a/moves") return json({ moves: moves.filter(move => Boolean(move.archivedAt) === url.includes("archived=true")) });
     if (path.endsWith("/runs")) return json({ runs: [] });
     if (path === "/api/companies/company-a/projects") return json({ projects: [{ id: "project", name: "Repository" }] });
     if (path === "/api/profiles") return json({ profiles: [] });
@@ -98,7 +98,7 @@ test("Edit in a row menu opens that move, and a save stays on the index with the
   expect(rows()).toEqual([expect.stringContaining("Deploy"), expect.stringContaining("Review")]);
 
   await click(button("Review actions"));
-  expect(menuItems().map(item => item.textContent)).toEqual(["Edit", "Delete"]);
+  expect(menuItems().map(item => item.textContent)).toEqual(["Edit", "Archive", "Delete"]);
   await click(menuItems()[0]);
   expect(dialogTitle()).toBe("Edit move");
   expect(nameInput()?.value).toBe("Review");

@@ -239,6 +239,39 @@ Sign in the GitHub CLI with `gh auth login -s workflow`, or add the scope with
 `gh auth refresh -h github.com -s workflow`.
 Suplex does not copy provider credentials into task records.
 
+### Pilot a customer-owned GitHub App
+
+An installation access token gives Suplex a separate GitHub API quota. To try
+it on one repository, register an App under the account that owns the repository
+and install it on that repository. For delivery, grant Contents and Pull
+requests write access. Grant Actions read access for CI logs and Checks read
+access for check status. Grant Issues access if the project uses GitHub Issues,
+and Workflows write access if it edits Actions workflow files. Use Actions write
+only if Suplex needs to rerun failed jobs. GitHub still applies the repository's
+branch and merge rules to the App.
+
+As the service account, write `credentials/github-app.json` under the
+installation directory with the following fields:
+
+```json
+{
+  "appId": 123456,
+  "installationId": 654321,
+  "repository": "owner/repository"
+}
+```
+
+Save the App's downloaded private key beside it as `credentials/github-app.pem`
+with mode `0600`. Run `suplex github-app check` as the service account to verify
+repository access and inspect the installation's REST quota. Suplex caches a
+short-lived token scoped to that repository and refreshes it as needed. Remove
+`github-app.json` to return the repository to the existing sign-in, and remove
+the local key and token cache when retiring the App.
+
+From a task worktree, `suplex ci-logs <pull-request-number>` shows failed Actions
+steps and recent output for the PR's current head. It works with both GitHub
+sign-in methods and only reads GitHub.
+
 ## Desktop app
 
 Suplex.app is a Tauri 2 shell written in Rust (`apps/desktop/src-tauri`, crate

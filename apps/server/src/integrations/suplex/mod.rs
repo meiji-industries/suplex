@@ -158,6 +158,12 @@ fn string_field(fields: &Map<String, Value>, name: &str) -> Result<String, Inval
             ])
         })
 }
+/// `{ projectId, archived? }`, strict, as `GET /api/agent/moves` reads it.
+pub fn move_list_arguments(
+    fields: &Map<String, Value>,
+) -> Result<crate::http::contracts::typed::moves::MoveListQuery, InvalidArguments> {
+    parsed(fields)
+}
 pub fn move_id_arguments(fields: &Map<String, Value>) -> Result<String, InvalidArguments> {
     string_field(fields, "moveId")
 }
@@ -250,6 +256,8 @@ mod tests {
                 "suplex_create_move",
                 "suplex_update_move",
                 "suplex_delete_move",
+                "suplex_archive_move",
+                "suplex_unarchive_move",
                 "suplex_start_move",
                 "suplex_list_move_runs",
                 "suplex_get_move_run",
@@ -363,6 +371,7 @@ mod tests {
             last_run: None,
             created_at: "2026-01-01T00:00:00.000Z".into(),
             updated_at: "2026-01-02T00:00:00.000Z".into(),
+            archived_at: None,
         };
         let (id, request, updated) = move_update_arguments(&fields(
             json!({"moveId": "move_1", "updatedAt": "u", "confirm": false}),

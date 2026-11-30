@@ -7,6 +7,8 @@ import { toast } from "sonner";
 import type { Task } from "../contracts/tasks.js";
 import type { TaskChecks } from "../features/tasks/lib/task-checks.js";
 import { AppSidebar } from "../shell/navigation.js";
+import { useCommandMenuActions, type CommandMenuAction } from "../shell/command-menu-actions.js";
+import { Archive } from "lucide-react";
 import { ArchiveTaskDialog } from "../features/tasks/archive-task-dialog.js";
 import { NewTaskDialog } from "../features/tasks/new-task-dialog.js";
 import { addTaskNote, continueTaskDelivery, getTask, renameTask, runTaskAction } from "../features/tasks/lib/task-api.js";
@@ -262,4 +264,26 @@ test("the pull request actions make the same requests as the pull request card",
   await openMenu();
   await choose("Open pull request on GitHub");
   expect(open).toHaveBeenCalledExactlyOnceWith(pullRequest.url, "_blank", "noreferrer");
+});
+
+function ViewWithActions({ actions }: { actions: readonly CommandMenuAction[] }): null {
+  useCommandMenuActions(actions);
+  return null;
+}
+
+test("the actions of the open view and of the current task show together", async () => {
+  const run = vi.fn();
+  vi.mocked(getTask).mockResolvedValue(taskFixture());
+  window.history.replaceState({}, "", "/tasks/task-url");
+  await mount(<ViewWithActions actions={[{ id: "view-action", label: "Archive move", icon: Archive, run }]} />);
+  await openMenu();
+  expect(menu()!.textContent).toContain("Archive move");
+  expect(taskLabels()).toContain("Archive task");
+  const input = document.querySelector<HTMLInputElement>('[aria-label="Search Suplex"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "archive");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(menu()!.textContent).toContain("Archive move");
+  expect(taskLabels()).toEqual(["Archive task"]);
 });

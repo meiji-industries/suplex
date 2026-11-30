@@ -64,7 +64,7 @@ test("projects desktop flow creates a project, opens its configuration, and edit
     await page.getByRole("button", { name: "Summarize changes actions", exact: true }).focus();
     await page.keyboard.press("Enter");
     await page.getByRole("menuitem", { name: "Edit", exact: true }).waitFor();
-    expect(await page.getByRole("menuitem").allInnerTexts()).toEqual(["Edit", "Delete"]);
+    expect(await page.getByRole("menuitem").allInnerTexts()).toEqual(["Edit", "Archive", "Delete"]);
     await page.getByRole("menuitem", { name: "Edit", exact: true }).focus();
     await page.keyboard.press("Enter");
     const dialog = page.getByRole("dialog", { name: "Edit move", exact: true });

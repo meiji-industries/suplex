@@ -6,6 +6,8 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { ShortcutReference } from "../shell/shortcut-reference.js";
 
 import { AppSidebar } from "../shell/navigation.js";
+import { useCommandMenuActions, type CommandMenuAction } from "../shell/command-menu-actions.js";
+import { Archive } from "lucide-react";
 import { chordTimeout, opensCommandMenu, requestShortcutReference, settingsShortcutLabel, useCommandKFocus, useGlobalShortcuts } from "../shell/shortcuts.js";
 
 const sidebar = vi.hoisted(() => ({ role: "admin" as "admin" | "member", navigate: vi.fn<(href: string) => void>() }));
@@ -362,6 +364,31 @@ test("the command menu lists Settings with its shortcut", async () => {
   expect(entry?.querySelector("kbd")?.textContent).toBe("Ctrl+,");
   expect(document.querySelector("[role=dialog]")?.textContent).toContain("Ctrl+, opens Settings.");
   platform.mockRestore();
+});
+
+function ViewWithActions({ actions }: { actions: readonly CommandMenuAction[] }): null {
+  useCommandMenuActions(actions);
+  return null;
+}
+
+test("the command menu lists the actions of the open view and runs one", async () => {
+  const run = vi.fn();
+  const actions = [{ id: "move-archive", label: "Archive move", icon: Archive, run }];
+  await mount(<><AppSidebar /><ViewWithActions actions={actions} /></>);
+  await act(async () => { window.dispatchEvent(new Event("suplex:command-menu")); });
+  const entry = Array.from(document.querySelectorAll<HTMLButtonElement>("[role=dialog] button")).find(item => item.textContent === "Archive move");
+  expect(entry).toBeDefined();
+  await act(async () => { entry?.click(); });
+  expect(run).toHaveBeenCalledTimes(1);
+  expect(document.querySelector("[role=dialog]")).toBeNull();
+});
+
+test("the command menu has no view actions after the view closes", async () => {
+  const actions = [{ id: "move-archive", label: "Archive move", icon: Archive, run: () => undefined }];
+  await mount(<><AppSidebar /><ViewWithActions actions={actions} /></>);
+  await act(async () => { root!.render(<AppSidebar />); });
+  await act(async () => { window.dispatchEvent(new Event("suplex:command-menu")); });
+  expect(document.querySelector("[role=dialog]")?.textContent).not.toContain("Archive move");
 });
 
 test("the user menu lists Support first and links it to the support email", async () => {

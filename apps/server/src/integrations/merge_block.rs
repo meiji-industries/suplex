@@ -1048,6 +1048,7 @@ impl Github {
         for _ in 0..10 {
             let page = self
                 .graphql::<ThreadPage>(
+                    repository,
                     THREADS_QUERY,
                     json!({"owner": owner, "name": name, "number": number, "after": after}),
                     "review thread observation",

@@ -1,6 +1,6 @@
 [package]
 name = "suplex-desktop"
-version = "1.15.0"
+version = "1.16.0"
 edition = "2021"
 license.workspace = true
 publish = false

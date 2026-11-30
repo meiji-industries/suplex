@@ -29,7 +29,7 @@ const at = "2026-09-08T00:00:00.000Z";
 const run = (id: string, live: boolean): MoveRunResponse => ({ id, moveId: "deploy", moveName: "Deploy", runner: "script", prompt: "make deploy", inputs: {}, excludedPullRequests: [], outcomes: [], startedBy: "Agent", startedById: null, startedAt: at, live, status: live ? "running" : "stopped", exitCode: null, endedAt: live ? null : at, error: live ? null : "Suplex closed the terminal before the command ended" });
 const deploy = (confirm: boolean, live: boolean, name = "Deploy"): MoveResponse => ({
   id: "deploy", companyId: "company-a", projectId: "project", name, prompt: "make deploy", runner: "script", profileId: null, confirm,
-  workflow: "standard", deliveryTarget: "pull_request_draft", runProjectTests: true, visualEvidence: "off", inputs: [], lastRun: run("run-2", live), createdAt: at, updatedAt: at,
+  workflow: "standard", deliveryTarget: "pull_request_draft", runProjectTests: true, visualEvidence: "off", inputs: [], lastRun: run("run-2", live), createdAt: at, updatedAt: at, archivedAt: null,
 });
 
 /** What the server returns. A test changes it as an agent API call would. */
@@ -70,6 +70,7 @@ beforeEach(() => {
   fetch = vi.fn(async (url: string, init?: RequestInit) => {
     if (url.includes("/api/move-runs/")) return json(server.runs.find(item => url.endsWith(`/${item.id}`)));
     if (url.endsWith("/api/moves/deploy/runs")) return init?.method === "POST" ? json(run("run-3", true), 201) : json({ runs: server.runs });
+    if (url.includes("/api/companies/company-a/moves?archived=true")) return json({ moves: [] });
     if (url.includes("/api/companies/company-a/moves")) return json({ moves: server.moves });
     if (url.includes("/api/companies/company-a/projects")) return json({ projects: [{ id: "project", name: "Repository" }] });
     if (url.endsWith("/api/profiles")) return json({ profiles: [] });

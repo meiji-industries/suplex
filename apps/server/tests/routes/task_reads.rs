@@ -1296,6 +1296,7 @@ mod tests {
                 acceptance_criteria: &["First\nline two".into(), "Second".into()],
                 instruction: "Build it",
                 visual_evidence: "off",
+                run_project_tests: true,
                 verification_range: None,
                 advisor_report: None,
             },

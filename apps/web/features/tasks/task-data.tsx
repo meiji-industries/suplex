@@ -11,7 +11,7 @@ import { TaskAgentsBatchResponseSchema } from "../../contracts/task-responses.js
 import { readJsonUnchecked } from "../../lib/api.js";
 import { useCompanyContext } from "../../shell/company-context.js";
 import { SyncLiveContext, SyncWatchContext, syncedPolling, useSyncLive, useSyncWatch } from "../../shell/sync.js";
-import { movesKey } from "../moves/lib/move-runs.js";
+import { archivedMovesKey, movesKey } from "../moves/lib/move-runs.js";
 import { projectsKey } from "../projects/lib/projects.js";
 import { playInputSound, tasksEnteringInput } from "./lib/input-sound.js";
 import { taskObservationKey } from "./lib/task-queries.js";
@@ -113,7 +113,11 @@ export function TaskDataProvider({ children }: { children: ReactNode }) {
       if (before && after && (after.length !== ids.size || after.some(task => !ids.has(task.id)))) void client.invalidateQueries({ queryKey: taskListKey(userId, companyId, true), exact: true });
       // The sound follows each applied frame, not a render. It changes no command and no display.
       if (tasksEnteringInput(message.type, before, after).length) playInputSound();
+      const movesBefore = client.getQueryData<Array<{ id: string }>>(movesKey(userId, companyId));
       push(movesKey(userId, companyId), message.moves);
+      // The archived moves change when a move leaves or enters the pushed list.
+      const moveIds = new Set(movesBefore?.map(move => move.id));
+      if (movesBefore && message.moves && (message.moves.length !== moveIds.size || message.moves.some(move => !moveIds.has(move.id)))) void client.invalidateQueries({ queryKey: archivedMovesKey(userId, companyId), exact: true });
       push(taskCostsKey(userId, companyId), message.costs && { tasks: message.costs });
       push(projectsKey(userId, companyId), message.projects);
     }, () => setLive(false));

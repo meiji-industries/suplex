@@ -10,8 +10,10 @@ import type { ApiProfile } from "../../../shell/view-shared.js";
 
 const movePath = (moveId: string, suffix = ""): string => `/api/moves/${encodeURIComponent(moveId)}${suffix}`;
 
-export async function listMoves(companyId: string, signal?: AbortSignal): Promise<MoveResponse[]> {
-  const result = await readJsonUnchecked<MovesResponse>(`/api/companies/${encodeURIComponent(companyId)}/moves`, signal ? { signal } : undefined);
+/** The moves that are not archived, or with `archived` only the archived moves, as the task list reads them. */
+export async function listMoves(companyId: string, options: { archived?: boolean; signal?: AbortSignal } = {}): Promise<MoveResponse[]> {
+  const query = options.archived ? "?archived=true" : "";
+  const result = await readJsonUnchecked<MovesResponse>(`/api/companies/${encodeURIComponent(companyId)}/moves${query}`, options.signal ? { signal: options.signal } : undefined);
   return result.moves;
 }
 
@@ -21,6 +23,15 @@ export function createMove(companyId: string, body: MoveBody): Promise<MoveRespo
 
 export function updateMove(moveId: string, body: MoveBody): Promise<MoveResponse> {
   return readJsonUnchecked<MoveResponse>(movePath(moveId), { method: "PATCH", body: JSON.stringify(body) });
+}
+
+/** Hides the move from the lists. It keeps its name and runs. Suplex refuses while a run of the move is live. */
+export function archiveMove(moveId: string): Promise<MoveResponse> {
+  return readJsonUnchecked<MoveResponse>(movePath(moveId, "/archive"), { method: "POST" });
+}
+
+export function unarchiveMove(moveId: string): Promise<MoveResponse> {
+  return readJsonUnchecked<MoveResponse>(movePath(moveId, "/unarchive"), { method: "POST" });
 }
 
 export async function deleteMove(moveId: string): Promise<void> {

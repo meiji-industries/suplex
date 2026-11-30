@@ -323,7 +323,13 @@ pub(crate) fn project_launch_scope(
     let integration = configuration
         .get("integration")
         .filter(|value| !value.is_null());
-    let has_execution = execution.is_some() || integration.is_some() || !issue_context.is_null();
+    let specialist = configuration
+        .get("specialist")
+        .filter(|value| !value.is_null());
+    let has_execution = execution.is_some()
+        || integration.is_some()
+        || specialist.is_some()
+        || !issue_context.is_null();
     let context_path = has_execution.then(|| {
         database_path
             .parent()

@@ -294,6 +294,41 @@ pub struct LocalProfiles {
     root: TaskProfile,
     worker: TaskProfile,
     advisors: BTreeMap<AdvisorRole, TaskProfile>,
+    /// The routed specialist, captured into the task configuration.
+    specialist: Option<crate::specialists::brief::TaskSpecialist>,
+}
+
+/// Route the request to a specialist and its agents. A request without a match
+/// keeps its requested agents and the project defaults, as before specialists.
+pub(crate) fn route_specialist(
+    database: &SuplexDatabase,
+    project: &Project,
+    input: &TaskCreateBody,
+) -> DatabaseResult<(
+    crate::specialists::routing::SpecialistRouting,
+    Option<crate::specialists::brief::TaskSpecialist>,
+)> {
+    use crate::specialists::{brief::TaskSpecialist, routing::RoutingRequest, service};
+    let routing = service::route(
+        database,
+        project,
+        &RoutingRequest {
+            specialist_id: input.specialist_id.clone(),
+            task_type: input.task_type.clone(),
+            labels: input.labels.clone(),
+            schedule: None,
+            root_profile_id: input.root_profile_id.clone(),
+            worker_profile_id: input.worker_profile_id.clone(),
+        },
+    )?;
+    let specialist = routing.specialist.as_ref().and_then(|routed| {
+        Some(TaskSpecialist {
+            matched_by: routed.matched_by,
+            reason: routing.reason.clone(),
+            definition: crate::specialists::find(&routed.id)?.clone(),
+        })
+    });
+    Ok((routing, specialist))
 }
 
 /// Profile selection precedes the Git fetch in the TypeScript create flow.
@@ -302,18 +337,29 @@ pub fn select_local_profiles(
     project: &Project,
     input: &TaskCreateBody,
 ) -> DatabaseResult<LocalProfiles> {
+    let (routing, specialist) = route_specialist(database, project, input)?;
+    // A requested agent is selected as before. An agent the specialist routes
+    // to is a default: when the project policy refuses it, selection falls back.
+    let routed = |agent: &crate::specialists::routing::RoutedAgent| {
+        (agent.source == crate::specialists::routing::RoutedAgentSource::Specialist)
+            .then(|| agent.profile_id.clone())
+    };
+    let root_default =
+        routed(&routing.coordinator).unwrap_or_else(|| project.root_profile_id.clone());
+    let worker_default =
+        routed(&routing.worker).unwrap_or_else(|| project.worker_profile_id.clone());
     let root = selected_profile(
         database,
         project,
         input.root_profile_id.as_deref(),
-        &project.root_profile_id,
+        &root_default,
         "root",
     )?;
     let worker = selected_profile(
         database,
         project,
         input.worker_profile_id.as_deref(),
-        &project.worker_profile_id,
+        &worker_default,
         "worker",
     )?;
     // Resolve project defaults before capturing profiles for this task.
@@ -330,6 +376,7 @@ pub fn select_local_profiles(
         root,
         worker,
         advisors,
+        specialist,
     })
 }
 
@@ -378,6 +425,10 @@ pub fn prepare_local_user_task(
         ("capturedAt", json!(rfc3339_millis(now))),
     ] {
         configuration.insert(key.to_owned(), value);
+    }
+    // The task keeps this snapshot even if the definition changes later.
+    if let Some(specialist) = &profiles.specialist {
+        configuration.insert("specialist".into(), serde_json::to_value(specialist)?);
     }
     Ok(PreparedTask {
         id,

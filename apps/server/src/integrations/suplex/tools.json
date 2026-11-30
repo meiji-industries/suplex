@@ -447,6 +447,28 @@
           "description": "Validate the request and return its projected result without creating a task or writing any state.",
           "type": "boolean",
           "const": true
+        },
+        "specialistId": {
+          "description": "The specialist to run. It wins over taskType and labels. An unknown id returns 422.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "taskType": {
+          "description": "A task type that routes the task to the specialist whose definition lists it.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "labels": {
+          "description": "Labels that route the task to the specialist whose definition lists one.",
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
         }
       },
       "required": [

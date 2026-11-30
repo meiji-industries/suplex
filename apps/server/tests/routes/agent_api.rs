@@ -3441,7 +3441,7 @@ pub(crate) mod tests {
         let planner = named(&all, "Planner Coordinator").unwrap();
         assert_eq!(
             planner,
-            &json!({"id": "profile_test_planner", "name": "Planner Coordinator", "role": "root", "provider": "codex", "model": "test-model", "reasoningLevel": "medium", "archived": false, "isDefaultForRole": false, "defaultSlots": [], "projects": [{"projectId": "project_api", "allowed": true}]})
+            &json!({"id": "profile_test_planner", "name": "Planner Coordinator", "role": "root", "provider": "codex", "model": "test-model", "reasoningLevel": "medium", "specialistId": null, "archived": false, "isDefaultForRole": false, "defaultSlots": [], "projects": [{"projectId": "project_api", "allowed": true}]})
         );
         assert!(named(&all, "Retired Coordinator").is_none(), "archived profiles are hidden by default");
         let native = all["profiles"].as_array().unwrap().iter().find(|profile| profile["id"] == "profile_native_root").unwrap();

@@ -8,7 +8,11 @@ import type { SessionKind } from "./SessionKind.js";
 /**
  * One agent profile as a paired agent reads it.
  */
-export type AgentProfileSummary = { id: string, name: string, role: SessionKind, provider: HarnessKind, model: string, reasoningLevel: ReasoningLevel, archived: boolean, 
+export type AgentProfileSummary = { id: string, name: string, role: SessionKind, provider: HarnessKind, model: string, reasoningLevel: ReasoningLevel, 
+/**
+ * The specialist definition this agent carries; see `GET /api/agent/specialists`.
+ */
+specialistId: string | null, archived: boolean, 
 /**
  * New projects receive this profile for its role: the Coordinator slot
  * for a `root` profile, the Worker slot for a `worker` profile.

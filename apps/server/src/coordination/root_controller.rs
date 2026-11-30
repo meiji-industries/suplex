@@ -498,6 +498,8 @@ fn require_committed(observed: &ObservedRange) -> DatabaseResult<()> {
 struct AssignmentDraft<'a> {
     assignment: &'a WorkerAssignment,
     visual_evidence: String,
+    /// The specialist brief, with skills checked in the task worktree.
+    specialist: Option<String>,
 }
 
 impl AssignmentDraft<'_> {
@@ -518,6 +520,7 @@ impl AssignmentDraft<'_> {
                 verification_range: range
                     .map(|range| (range.base_sha.as_str(), range.head_sha.as_str())),
                 advisor_report,
+                specialist: self.specialist.as_deref(),
             })
             .map_err(std::io::Error::other)?,
         )
@@ -763,6 +766,10 @@ pub async fn delegate_worker(
             .as_str()
             .unwrap_or("required")
             .to_owned(),
+        specialist: crate::specialists::brief::worker_section(
+            &rows.context["configuration"],
+            rows.control.worktree_path().map(Path::new),
+        ),
     };
     let verification = assignment.purpose == WorkerAssignmentPurpose::Verification;
     if workflow == Workflow::Standard && !verification {

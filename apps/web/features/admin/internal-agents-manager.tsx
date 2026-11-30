@@ -7,13 +7,14 @@ import { Alert, AlertDescription } from "../../components/ui/alert.js";
 import { InternalAgentsSection, DEFAULT_SLOT_LABELS } from "./internal-agents-section.js";
 import { setDefaultAgent, type DefaultSlot } from "./lib/agent-api.js";
 import type { ProfileDefaults } from "../../contracts/generated/ProfileDefaults.js";
+import type { SpecialistSummary } from "../../contracts/generated/SpecialistSummary.js";
 import { toast } from "sonner";
 import {
   InternalAgentDialog,
   type AgentProviderOption,
 } from "./internal-agent-editor-dialog.js";
 
-export function InternalAgentsManager({ agents, defaults = null, onSaved, renderCards }: { agents: readonly ApiProfile[]; defaults?: ProfileDefaults | null; onSaved: () => Promise<void>; renderCards?: (openNewAgent: () => void, openEditAgent: (agent: ApiProfile) => void) => ReactNode }): ReactElement {
+export function InternalAgentsManager({ agents, defaults = null, specialists = [], onSaved, renderCards }: { agents: readonly ApiProfile[]; defaults?: ProfileDefaults | null; specialists?: readonly SpecialistSummary[]; onSaved: () => Promise<void>; renderCards?: (openNewAgent: () => void, openEditAgent: (agent: ApiProfile) => void) => ReactNode }): ReactElement {
   const [agentName, setAgentName] = useState("");
   const [agentRole, setAgentRole] = useState<"root" | "worker">("root");
   const [agentAvatarSeed, setAgentAvatarSeed] = useState("");
@@ -22,6 +23,7 @@ export function InternalAgentsManager({ agents, defaults = null, onSaved, render
   const [agentReasoning, setAgentReasoning] = useState("medium");
   const [agentPriority, setAgentPriority] = useState("default");
   const [agentInstanceId, setAgentInstanceId] = useState<string | null>(null);
+  const [agentSpecialistId, setAgentSpecialistId] = useState<string | null>(null);
   const [providerInstances, setProviderInstances] = useState<z.infer<typeof ProviderInstanceSchema>[]>([]);
   const [agentOpen, setAgentOpen] = useState(false);
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
@@ -76,6 +78,7 @@ export function InternalAgentsManager({ agents, defaults = null, onSaved, render
     setAgentReasoning("medium");
     setAgentPriority("default");
     setAgentInstanceId(null);
+    setAgentSpecialistId(null);
     setAgentOpen(true);
   };
   const openEditAgent = (agent: ApiProfile): void => {
@@ -88,6 +91,7 @@ export function InternalAgentsManager({ agents, defaults = null, onSaved, render
     setAgentReasoning(agent.reasoningLevel);
     setAgentPriority(agent.serviceTier);
     setAgentInstanceId(agent.providerInstanceId ?? null);
+    setAgentSpecialistId(agent.specialistId ?? null);
     setAgentOpen(true);
   };
   const saveAgent = async (): Promise<void> => {
@@ -108,6 +112,7 @@ export function InternalAgentsManager({ agents, defaults = null, onSaved, render
             reasoningLevel: agentReasoning,
             serviceTier: agentPriority,
             providerInstanceId: agentInstanceId,
+            specialistId: agentSpecialistId,
           }),
         },
       );
@@ -181,6 +186,7 @@ export function InternalAgentsManager({ agents, defaults = null, onSaved, render
       agents={agents}
       sortedAgents={sortedAgents}
       defaults={defaults}
+      specialists={specialists}
       onSetDefault={setDefault}
       archiveTarget={archiveTarget}
       onArchiveTargetChange={setArchiveTarget}
@@ -203,8 +209,10 @@ export function InternalAgentsManager({ agents, defaults = null, onSaved, render
       agentReasoning={agentReasoning}
       agentPriority={agentPriority}
       agentInstanceId={agentInstanceId}
+      agentSpecialistId={agentSpecialistId}
       models={models}
       providerOptions={providerOptions}
+      specialists={specialists}
       onOpenChange={(open) => {
         setAgentOpen(open);
         if (!open) setEditingAgentId(null);
@@ -217,6 +225,7 @@ export function InternalAgentsManager({ agents, defaults = null, onSaved, render
       onAgentReasoningChange={setAgentReasoning}
       onAgentPriorityChange={setAgentPriority}
       onAgentInstanceIdChange={setAgentInstanceId}
+      onAgentSpecialistIdChange={setAgentSpecialistId}
       onSave={saveAgent}
     />
     {error ? <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert> : null}

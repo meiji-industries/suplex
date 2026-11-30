@@ -1809,6 +1809,8 @@ impl<D: Db> Pass<'_, D> {
             "rootProfileId": profiles.root.profile_id, "workerProfileId": profiles.worker.profile_id, "advisorProfileIds": advisor_ids,
             "workflow": local.engine, "deliveryTarget": delivery_target, "runProjectTests": local.run_project_tests, "visualEvidence": local.visual_evidence,
             "source": {"kind": "pull_request", "number": pull.number},
+            // The rule's label routes the task to a specialist that takes it.
+            "labels": [rule.label],
         });
         DispatchPrepare {
             rule_id: rule.id.clone(),
@@ -4350,7 +4352,7 @@ mod tests {
         // The stored bytes are the ones the untyped capture wrote.
         assert_eq!(
             request.replace(&dispatch.id, "ID"),
-            r#"{"projectId":"p","title":"Candidate","description":"Apply the selected workflow to this pull request.","idempotencyKey":"github-trigger:ID","images":[],"rootProfileId":"profile_native_root","workerProfileId":"profile_native_worker","startImmediately":false,"deliveryTarget":"pull_request_draft","runProjectTests":true,"visualEvidence":"off","source":{"kind":"pull_request","number":7},"workflow":"competing_plans","advisorProfileIds":{"planner_a":"profile_native_root","planner_b":"profile_native_root"},"dependsOn":[],"blockedByPullRequests":[]}"#
+            r#"{"projectId":"p","title":"Candidate","description":"Apply the selected workflow to this pull request.","idempotencyKey":"github-trigger:ID","images":[],"rootProfileId":"profile_native_root","workerProfileId":"profile_native_worker","startImmediately":false,"deliveryTarget":"pull_request_draft","runProjectTests":true,"visualEvidence":"off","source":{"kind":"pull_request","number":7},"workflow":"competing_plans","advisorProfileIds":{"planner_a":"profile_native_root","planner_b":"profile_native_root"},"dependsOn":[],"blockedByPullRequests":[],"labels":["ready"]}"#
         );
         assert_eq!(
             profiles,

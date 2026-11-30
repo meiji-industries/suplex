@@ -272,6 +272,57 @@ pub struct TaskSourceQuery {
     pub kind: String,
 }
 
+/// The routing inspection query. `labels` is comma-separated.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpecialistRoutingQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specialist_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_profile_id: Option<String>,
+}
+
+impl SpecialistRoutingQuery {
+    pub fn request(&self) -> crate::specialists::routing::RoutingRequest {
+        crate::specialists::routing::RoutingRequest {
+            specialist_id: self.specialist_id.clone(),
+            task_type: self.task_type.clone(),
+            labels: self
+                .labels
+                .iter()
+                .flat_map(|labels| labels.split(','))
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            schedule: self.schedule.clone(),
+            root_profile_id: self.root_profile_id.clone(),
+            worker_profile_id: self.worker_profile_id.clone(),
+        }
+    }
+}
+
+impl Contract for SpecialistRoutingQuery {
+    fn schema(input: Option<&Value>) -> ContractResult<Value> {
+        Fields::new(input)?
+            .opt("specialistId", text(1, 128))
+            .opt("taskType", text(1, 128))
+            .opt("labels", text(1, 4096))
+            .opt("schedule", text(1, 128))
+            .opt("rootProfileId", text(1, 256))
+            .opt("workerProfileId", text(1, 256))
+            .strict()
+    }
+}
+
 /// `includeArchived=true` for the profile and workflow lists.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -832,8 +883,8 @@ fn profile_fields(input: Option<&Value>, patch: bool) -> ContractResult<Fields<'
             "invalid_format",
         )
     }
-    // `providerInstanceId` is always optional; the order is the Zod shape's.
-    let parsers: [(&'static str, bool, Parse); 8] = [
+    // `providerInstanceId` and `specialistId` are always optional; the order is the Zod shape's.
+    let parsers: [(&'static str, bool, Parse); 9] = [
         ("provider", patch, &one_of(HARNESSES)),
         ("model", patch, &|input| {
             super::string(input, true, (1, 256), Some(model))
@@ -848,6 +899,8 @@ fn profile_fields(input: Option<&Value>, patch: bool) -> ContractResult<Fields<'
         ("name", patch, &trimmed(1, MAX)),
         ("role", patch, &one_of(&["root", "worker"])),
         ("avatarSeed", patch, &formatted(0, MAX, avatar)),
+        // Optional and nullable; the profile service rejects an unknown id.
+        ("specialistId", true, &nullable(text(1, 128))),
     ];
     Ok(parsers
         .into_iter()

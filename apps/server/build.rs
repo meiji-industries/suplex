@@ -56,6 +56,7 @@ fn git(manifest: &Path, args: &[&str]) -> Option<String> {
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("Cargo manifest directory"));
     let migrations = embedded_files(&manifest.join("migrations"), Some("sql"));
+    let specialists = embedded_files(&manifest.join("specialists"), Some("toml"));
     println!("cargo:rerun-if-env-changed=SUPLEX_DEV_EMBED_FRONTEND");
     // Release builds always embed the frontend bundle. Debug builds skip embedding by default
     // so dev, lint, and test commands share one build and serve apps/web/dist from disk or Vite;
@@ -76,7 +77,7 @@ fn main() {
         }
     }
     let output = format!(
-        "pub static MIGRATIONS: &[EmbeddedFile] = &[{migrations}];\npub static FRONTEND: &[EmbeddedFile] = &[{frontend}];\n"
+        "pub static MIGRATIONS: &[EmbeddedFile] = &[{migrations}];\npub static SPECIALISTS: &[EmbeddedFile] = &[{specialists}];\npub static FRONTEND: &[EmbeddedFile] = &[{frontend}];\n"
     );
     let embedded_path =
         PathBuf::from(env::var("OUT_DIR").expect("Cargo output directory")).join("embedded.rs");

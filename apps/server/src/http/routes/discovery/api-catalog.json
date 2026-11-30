@@ -92,6 +92,18 @@
       "description": "List agent profiles with role, provider, model, archive state, isDefaultForRole, and which granted projects allow each one. Filter by role, includeArchived, and projectId. Every paired agent can use it."
     },
     {
+      "path": "/api/agent/specialists",
+      "method": "GET",
+      "authentication": "agent credential",
+      "description": "List the specialist definitions with their persona, skills, scope, triggers, output contract, and quality gates, the agents that carry each one, and whether Suplex dispatches each trigger. Every paired agent can use it."
+    },
+    {
+      "path": "/api/agent/projects/{projectId}/specialist-routing",
+      "method": "GET",
+      "authentication": "agent credential",
+      "description": "Inspect which specialist and agents task creation in a granted project would choose for specialistId, taskType, labels, or schedule, with the reason for each match and non-match. It writes nothing."
+    },
+    {
       "path": "/api/agent/health",
       "method": "GET",
       "authentication": "agent credential",

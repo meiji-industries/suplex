@@ -151,6 +151,8 @@ pub struct Preparation<'a> {
     pub execution: &'a Value,
     pub setup_command: &'a str,
     pub excluded_environment_keys: &'a [String],
+    /// The captured specialist, whose skills resolve in `directory`.
+    pub specialist: Option<&'a crate::specialists::brief::TaskSpecialist>,
 }
 
 fn copy_skill(source: &Path, destination: &Path) -> io::Result<()> {
@@ -309,6 +311,24 @@ pub async fn prepare_project_workspace(input: Preparation<'_>) -> io::Result<()>
             Err(error) => context.push(format!("Skill preparation needs repair for {source}: {error}. Resolve the source path or ask for the specific missing access.")),
         }
     }
+    if let Some(specialist) = input.specialist {
+        // A missing skill is reported to the agent; it never blocks the task.
+        let lines = crate::specialists::brief::skill_lines(
+            &specialist.definition,
+            &crate::specialists::brief::SkillResolution::Worktree(input.directory),
+        );
+        if !lines.is_empty() {
+            context.push(format!(
+                "Specialist skills for {}:\n{}",
+                specialist.definition.name,
+                lines
+                    .iter()
+                    .map(|line| format!("- {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ));
+        }
+    }
     if !input.setup_command.trim().is_empty() {
         let log = directory.join("setup.log");
         crate::shared::fs::write_private(
@@ -410,6 +430,7 @@ pub async fn prepare_before_native_work(database_path: &Path, task_id: &str) -> 
         return Ok(());
     };
     let defaults = json!({});
+    let specialist = crate::specialists::brief::TaskSpecialist::of_configuration(&configuration);
     prepare_project_workspace(Preparation {
         database_path,
         task_id,
@@ -420,6 +441,7 @@ pub async fn prepare_before_native_work(database_path: &Path, task_id: &str) -> 
             .unwrap_or(&defaults),
         setup_command: configuration["setupCommand"].as_str().unwrap_or_default(),
         excluded_environment_keys: &scope.excluded_keys,
+        specialist: specialist.as_ref(),
     })
     .await?;
     Ok(())
@@ -528,6 +550,7 @@ mod tests {
             execution: &execution,
             setup_command,
             excluded_environment_keys: &[],
+            specialist: None,
         };
         let setup =
             r#"test "$PREPARATION_SENTINEL" = ok && (test -f prepared || printf ready > prepared)"#;
@@ -565,6 +588,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn specialist_skills_resolve_in_the_worktree_without_blocking_preparation() {
+        let root =
+            std::env::temp_dir().join(format!("suplex-specialist-skill-{}", uuid::Uuid::new_v4()));
+        let worktree = root.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let database_path = root.join("suplex.sqlite");
+        let execution = json!({});
+        let specialist = crate::specialists::brief::TaskSpecialist {
+            matched_by: crate::specialists::routing::SpecialistMatchKind::Explicit,
+            reason: "The request names Content Specialist.".into(),
+            definition: crate::specialists::find("content").unwrap().clone(),
+        };
+        let prepare = || {
+            prepare_project_workspace(Preparation {
+                database_path: &database_path,
+                task_id: "task",
+                directory: &worktree,
+                execution: &execution,
+                setup_command: "",
+                excluded_environment_keys: &[],
+                specialist: Some(&specialist),
+            })
+        };
+        let context_path = task_preparation_directory(&database_path, "task")
+            .unwrap()
+            .join("context.md");
+        // Missing: preparation succeeds and tells the agent to report the gap.
+        prepare().await.unwrap();
+        let context = std::fs::read_to_string(&context_path).unwrap();
+        assert!(context.contains("Specialist skills for Content Specialist"));
+        assert!(context.contains(".agents/skills/blog-authoring/SKILL.md"));
+        assert!(context.contains("missing from this worktree. Report the missing skill"));
+        assert!(context.contains("Do not invent rules"));
+        // Present: the agent reads and follows the file in its worktree.
+        let skill = worktree.join(".agents/skills/blog-authoring/SKILL.md");
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(&skill, "Copy rules").unwrap();
+        prepare().await.unwrap();
+        let context = std::fs::read_to_string(&context_path).unwrap();
+        assert!(context.contains(&format!("present at {}", skill.display())));
+        assert!(context.contains("Read it and follow it"));
+        assert!(!context.contains("missing from this worktree"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn setup_observation_reads_live_completion_and_restart_logs() {
         let root =
             std::env::temp_dir().join(format!("suplex-setup-observation-{}", uuid::Uuid::new_v4()));
@@ -584,6 +653,7 @@ mod tests {
             execution: &execution,
             setup_command: "printf first; sleep 0.1; printf last; exit 7",
             excluded_environment_keys: &[],
+            specialist: None,
         });
         let observe = async {
             for _ in 0..100 {
@@ -610,6 +680,7 @@ mod tests {
             execution: &execution,
             setup_command: "printf success",
             excluded_environment_keys: &[],
+            specialist: None,
         })
         .await
         .unwrap();

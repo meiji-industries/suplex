@@ -1568,6 +1568,8 @@ struct Resolved {
     request: task_contracts::TaskCreateBody,
     selection: Value,
     signature: String,
+    /// Routed from the caller's own request, before workflow profiles fill in.
+    specialist: Option<crate::specialists::brief::TaskSpecialist>,
 }
 
 fn profile_not_available(
@@ -1666,6 +1668,9 @@ fn base_request(raw: &TaskCreateBody, project: &Project) -> task_contracts::Task
         advisor_profile_ids: raw.advisor_profile_ids.clone(),
         depends_on: raw.depends_on.clone().unwrap_or_default(),
         blocked_by_pull_requests: raw.blocked_by_pull_requests.clone().unwrap_or_default(),
+        specialist_id: raw.specialist_id.clone(),
+        task_type: raw.task_type.clone(),
+        labels: raw.labels.clone().unwrap_or_default(),
     }
 }
 
@@ -2152,6 +2157,20 @@ fn resolve(
     raw: &TaskCreateBody,
 ) -> DatabaseResult<Resolved> {
     let project = projects::get_in_company(database, company_id, &raw.project_id)?;
+    // Route on the caller's request. An agent the specialist routes to fills
+    // a role the caller left open, ahead of template and workflow defaults.
+    let (routing, specialist) =
+        commands::route_specialist(database, &project, &base_request(raw, &project))?;
+    let mut routed = raw.clone();
+    for (agent, slot) in [
+        (&routing.coordinator, &mut routed.root_profile_id),
+        (&routing.worker, &mut routed.worker_profile_id),
+    ] {
+        if agent.source == crate::specialists::routing::RoutedAgentSource::Specialist {
+            slot.get_or_insert_with(|| agent.profile_id.clone());
+        }
+    }
+    let raw = &routed;
     let mut request = base_request(raw, &project);
     let (selection, pins) = match &raw.template_id {
         Some(template_id) => (
@@ -2199,6 +2218,7 @@ fn resolve(
         request,
         selection,
         signature,
+        specialist,
     })
 }
 
@@ -2461,6 +2481,15 @@ fn prepare_agent_task(
     prepared.request_hash = pending.hash.clone();
     prepared.copied_from_task_id = copied_from.map(str::to_owned);
     if let Some(configuration) = prepared.configuration.as_object_mut() {
+        // The request now names the routed agents; keep the caller's route.
+        match &pending.resolved.specialist {
+            Some(specialist) => {
+                configuration.insert("specialist".into(), serde_json::to_value(specialist)?);
+            }
+            None => {
+                configuration.remove("specialist");
+            }
+        }
         let source = configuration.remove("source").unwrap_or(Value::Null);
         let captured = configuration.remove("capturedAt").unwrap_or(Value::Null);
         configuration.insert("hermesSelection".into(), pending.resolved.selection.clone());
@@ -3417,6 +3446,9 @@ fn duplicate_request(
         run_project_tests: None,
         visual_evidence: None,
         dry_run: None,
+        specialist_id: None,
+        task_type: None,
+        labels: None,
         extra: Map::new(),
     })
 }

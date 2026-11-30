@@ -21,7 +21,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "../../components/ui/dialog.js";
-import { Field, FieldGroup, FieldLabel } from "../../components/ui/field.js";
+import { Field, FieldDescription, FieldGroup, FieldLabel } from "../../components/ui/field.js";
 import { Input } from "../../components/ui/input.js";
 import { NewButton } from "../../components/ui/new-button.js";
 import {
@@ -32,10 +32,12 @@ import {
   SelectValue,
 } from "../../components/ui/select.js";
 import type { ApiModel } from "../../shell/view-shared.js";
+import type { SpecialistSummary } from "../../contracts/generated/SpecialistSummary.js";
 import type { ReactElement } from "react";
 import { modelHint } from "./model-hints.js";
 
 const SERVICE_PRIORITIES = ["default", "priority"] as const;
+const NO_SPECIALIST = "none";
 
 const modelMatches = (model: ApiModel, query: string): boolean => {
   const normalizedQuery = query.trim().toLocaleLowerCase();
@@ -66,8 +68,10 @@ export function InternalAgentDialog({
   agentReasoning,
   agentPriority,
   agentInstanceId,
+  agentSpecialistId,
   models,
   providerOptions,
+  specialists,
   onOpenChange,
   onAgentNameChange,
   onAgentRoleChange,
@@ -77,6 +81,7 @@ export function InternalAgentDialog({
   onAgentReasoningChange,
   onAgentPriorityChange,
   onAgentInstanceIdChange,
+  onAgentSpecialistIdChange,
   onSave,
 }: {
   open: boolean;
@@ -89,8 +94,10 @@ export function InternalAgentDialog({
   agentReasoning: string;
   agentPriority: string;
   agentInstanceId: string | null;
+  agentSpecialistId: string | null;
   models: ApiModel[];
   providerOptions: AgentProviderOption[];
+  specialists: readonly SpecialistSummary[];
   onOpenChange: (open: boolean) => void;
   onAgentNameChange: (value: string) => void;
   onAgentRoleChange: (value: "root" | "worker") => void;
@@ -100,10 +107,14 @@ export function InternalAgentDialog({
   onAgentReasoningChange: (value: string) => void;
   onAgentPriorityChange: (value: string) => void;
   onAgentInstanceIdChange: (value: string | null) => void;
+  onAgentSpecialistIdChange: (value: string | null) => void;
   onSave: () => Promise<void>;
 }): ReactElement {
   const providerModels = models.filter(
     (model) => model.provider === agentProvider,
+  );
+  const selectedSpecialist = specialists.find(
+    (summary) => summary.definition.id === agentSpecialistId,
   );
   const selectedProviderOption = providerOptions.find(
     (option) =>
@@ -302,6 +313,37 @@ export function InternalAgentDialog({
                 </Select>
               </Field>
             </div>
+            <Field>
+              <FieldLabel htmlFor="agent-specialist">Specialist</FieldLabel>
+              <Select
+                value={agentSpecialistId ?? NO_SPECIALIST}
+                onValueChange={(value) =>
+                  onAgentSpecialistIdChange(
+                    !value || value === NO_SPECIALIST ? null : value,
+                  )
+                }
+              >
+                <SelectTrigger id="agent-specialist">
+                  <SelectValue>
+                    {selectedSpecialist?.definition.name ??
+                      (agentSpecialistId ?? "None")}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={NO_SPECIALIST}>None</SelectItem>
+                  {specialists.map(({ definition }) => (
+                    <SelectItem key={definition.id} value={definition.id}>
+                      {definition.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <FieldDescription>
+                {selectedSpecialist
+                  ? selectedSpecialist.definition.purpose
+                  : "A specialist focuses this agent on one kind of work. Select None for a general agent."}
+              </FieldDescription>
+            </Field>
             <DialogFooter>
               <DialogClose
                 render={<Button type="button" variant="outline" size="sm" />}

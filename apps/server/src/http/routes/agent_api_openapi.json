@@ -1842,6 +1842,11 @@
                           "reasoningLevel": {
                             "type": "string"
                           },
+                          "specialistId": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "The specialist definition this agent carries; see GET /api/agent/specialists."
+                          },
                           "archived": {
                             "type": "boolean"
                           },
@@ -1889,6 +1894,7 @@
                           "provider",
                           "model",
                           "reasoningLevel",
+                          "specialistId",
                           "archived",
                           "isDefaultForRole",
                           "defaultSlots",
@@ -2038,6 +2044,181 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/agent/specialists": {
+      "get": {
+        "operationId": "listAgentApiSpecialists",
+        "summary": "List specialist definitions",
+        "description": "Lists the built-in specialist definitions. Each has its persona, skills, scope, memory and context, triggers, output contract, quality gates, and model recommendation; the agents that carry it; and whether Suplex dispatches each trigger. dispatch is task_creation when task creation routes on the trigger and declared when nothing dispatches it yet. Every paired agent can use it.",
+        "security": [
+          {
+            "AgentApiBearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "specialists": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "definition": {
+                            "type": "object"
+                          },
+                          "agents": {
+                            "type": "array",
+                            "items": {
+                              "type": "object"
+                            }
+                          },
+                          "triggers": {
+                            "type": "array",
+                            "items": {
+                              "type": "object"
+                            }
+                          }
+                        },
+                        "required": [
+                          "definition",
+                          "agents",
+                          "triggers"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "specialists"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/agent/projects/{projectId}/specialist-routing": {
+      "get": {
+        "operationId": "inspectAgentApiSpecialistRouting",
+        "summary": "Inspect specialist routing",
+        "description": "Returns the specialist and the agents that task creation in this granted project would choose, with the reason for the match and for each non-match. Precedence: specialistId, then a requested agent that carries a specialist, then labels, then taskType, then schedule. Inside one step, more matching values win, then the lower definition id. labels is comma-separated. It writes nothing. A project outside the grants returns 404; an unknown specialistId returns 422.",
+        "security": [
+          {
+            "AgentApiBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "specialistId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "taskType",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "labels",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "schedule",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "rootProfileId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "workerProfileId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "specialist": {
+                      "type": "object",
+                      "nullable": true
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "coordinator": {
+                      "type": "object"
+                    },
+                    "worker": {
+                      "type": "object"
+                    },
+                    "candidates": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  },
+                  "required": [
+                    "specialist",
+                    "reason",
+                    "coordinator",
+                    "worker",
+                    "candidates"
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "422": {
+            "description": "The selected specialist does not exist"
           }
         }
       }
@@ -2729,6 +2910,28 @@
                     "enum": [
                       true
                     ]
+                  },
+                  "specialistId": {
+                    "description": "The specialist to run. It wins over taskType and labels. An unknown id returns 422. Read the ids from GET /api/agent/specialists.",
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "taskType": {
+                    "description": "A task type that routes the task to the specialist whose definition lists it.",
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "labels": {
+                    "description": "Labels that route the task to the specialist whose definition lists one. Labels compare without ASCII case.",
+                    "type": "array",
+                    "maxItems": 20,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    }
                   }
                 },
                 "required": [

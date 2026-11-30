@@ -297,8 +297,10 @@ class SuplexClient:
 
     # Moves. Served only when an administrator granted this agent Move access.
 
-    def list_moves(self, project_id: str) -> dict:
-        return self.call("GET", f"/api/agent/moves?{urllib.parse.urlencode({'projectId': project_id})}")
+    def list_moves(self, project_id: str, archived: bool = False) -> dict:
+        """The Moves of a project that are not archived, or with archived=True only the archived ones."""
+        query = {"projectId": project_id, **({"archived": "true"} if archived else {})}
+        return self.call("GET", f"/api/agent/moves?{urllib.parse.urlencode(query)}")
 
     def get_move(self, move_id: str) -> dict:
         return self.call("GET", f"/api/agent/moves/{urllib.parse.quote(move_id)}")
@@ -313,12 +315,20 @@ class SuplexClient:
         """Change only the named fields of a Move, such as update_move(move_id, move["updatedAt"], confirm=False).
 
         Omitted fields keep their values. The Move as get_move returns it is also accepted: id, companyId, inputs,
-        lastRun, and createdAt are ignored. updated_at must be the Move's current updatedAt."""
+        lastRun, createdAt, and archivedAt are ignored. updated_at must be the Move's current updatedAt."""
         return self.call("PATCH", f"/api/agent/moves/{urllib.parse.quote(move_id)}", {**fields, "updatedAt": updated_at})
 
     def delete_move(self, move_id: str, updated_at: str) -> None:
         """Delete a Move and its run records. updated_at must be the Move's current updatedAt."""
         self.call("DELETE", f"/api/agent/moves/{urllib.parse.quote(move_id)}?{urllib.parse.urlencode({'updatedAt': updated_at})}", expect=(204,))
+
+    def archive_move(self, move_id: str) -> dict:
+        """Archive a Move. It leaves the list and keeps its name and runs. Raises move_run_live while a run is live."""
+        return self.call("POST", f"/api/agent/moves/{urllib.parse.quote(move_id)}/archive")
+
+    def unarchive_move(self, move_id: str) -> dict:
+        """Return an archived Move to the list."""
+        return self.call("POST", f"/api/agent/moves/{urllib.parse.quote(move_id)}/unarchive")
 
     def start_move(self, move_id: str, inputs: dict | None = None, excluded_pull_requests: list[int] | None = None, key: str | None = None) -> dict:
         """Start a Move run. Same inputs retried reuse the same idempotency key."""
@@ -531,8 +541,9 @@ def build_parser() -> argparse.ArgumentParser:
     moves = commands.add_parser("moves", help="saved Moves; needs the Move grant").add_subparsers(dest="action", metavar="ACTION", required=True, parser_class=_Parser)
     sub = moves.add_parser("list", help="list Moves in a project")
     sub.add_argument("--project", required=True)
-    for action in ("get", "runs"):
-        sub = moves.add_parser(action, help="read one Move" if action == "get" else "list the runs of a Move")
+    sub.add_argument("--archived", action="store_true", help="list only archived Moves")
+    for action, text in (("get", "read one Move"), ("runs", "list the runs of a Move"), ("archive", "archive a Move"), ("unarchive", "return an archived Move to the list")):
+        sub = moves.add_parser(action, help=text)
         sub.add_argument("move")
     sub = moves.add_parser("create", help="create a Move")
     sub.add_argument("--project", required=True)
@@ -635,9 +646,13 @@ def dispatch(client: SuplexClient, args: argparse.Namespace, stdin=None):
 
     if command == "moves":
         if action == "list":
-            return client.list_moves(args.project)
+            return client.list_moves(args.project, archived=args.archived)
         if action == "get":
             return client.get_move(args.move)
+        if action == "archive":
+            return client.archive_move(args.move)
+        if action == "unarchive":
+            return client.unarchive_move(args.move)
         if action == "runs":
             return client.list_move_runs(args.move)
         if action == "create":
@@ -828,6 +843,9 @@ def _self_check() -> None:
         (["moves", "list", "--project", "p1"], "GET", "/api/agent/moves?projectId=p1", None),
         (["moves", "get", "m1"], "GET", "/api/agent/moves/m1", None),
         (["moves", "runs", "m1"], "GET", "/api/agent/moves/m1/runs", None),
+        (["moves", "list", "--project", "p1", "--archived"], "GET", "/api/agent/moves?projectId=p1&archived=true", None),
+        (["moves", "archive", "m1"], "POST", "/api/agent/moves/m1/archive", None),
+        (["moves", "unarchive", "m1"], "POST", "/api/agent/moves/m1/unarchive", None),
         (["moves", "create", "--project", "p1", "--name", "Fix", "--prompt", "Do it", "--runner", "prompt", "--key", "k"], "POST", "/api/agent/moves",
          {"projectId": "p1", "name": "Fix", "prompt": "Do it", "runner": "prompt", "confirm": True, "idempotencyKey": "k"}),
         (["moves", "update", "m1", "--updated-at", "u1", "--fields", '{"name": "Fix"}'], "PATCH", "/api/agent/moves/m1", {"name": "Fix", "updatedAt": "u1"}),
@@ -846,7 +864,7 @@ def _self_check() -> None:
         status, out, err = run(argv, "Long text\n")
         assert status == 0 and err == "", (argv, status, err)
         assert seen == [(method, path, body)], (argv, seen)
-        assert json.loads(out) == ({"ok": True} if argv[1:2] in (["delete"], ["stop"], ["archive"]) else {}), (argv, out)
+        assert json.loads(out) == ({"ok": True} if argv[1:2] in (["delete"], ["stop"]) or argv[:2] == ["runs", "archive"] else {}), (argv, out)
 
     client.call = lambda method, path, *rest, **kw: seen.append((method, path)) or {"agent": {}, "projects": [{"id": "p1"}]}
     status, out, err = run(["projects"])

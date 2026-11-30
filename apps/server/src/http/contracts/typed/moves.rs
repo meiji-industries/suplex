@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    Contract, ContractResult, Fields, MAX, choice, coerced, flag, int, list, nullable, record,
-    text, trimmed,
+    Contract, ContractResult, Fields, MAX, choice, coerced, flag, int, list, nullable, one_of,
+    record, text, trimmed,
 };
 use crate::{
     coordination::workflows::Workflow,
@@ -89,6 +89,32 @@ pub struct CompanyMovesParams {
 impl Contract for CompanyMovesParams {
     fn schema(input: Option<&Value>) -> ContractResult<Value> {
         super::params(input, &["companyId"], (1, 256))
+    }
+}
+
+/// `GET /api/agent/moves` query and the `suplex_list_moves` arguments: the
+/// granted project, and `archived=true` to list only archived Moves, as the
+/// task list does.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveListQuery {
+    pub project_id: String,
+    #[serde(default)]
+    pub archived: Option<String>,
+}
+
+impl MoveListQuery {
+    pub fn archived(&self) -> bool {
+        self.archived.as_deref() == Some("true")
+    }
+}
+
+impl Contract for MoveListQuery {
+    fn schema(input: Option<&Value>) -> ContractResult<Value> {
+        Fields::new(input)?
+            .req("projectId", text(1, 128))
+            .opt("archived", one_of(&["true", "false"]))
+            .strict()
     }
 }
 

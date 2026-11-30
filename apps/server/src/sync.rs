@@ -561,7 +561,7 @@ fn publish(
     company_id: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let tasks = repository::list_active(database, company_id)?;
-    let moves: Vec<MoveResponse> = moves::list_company(database, company_id)?
+    let moves: Vec<MoveResponse> = moves::list_company(database, company_id, false)?
         .into_iter()
         .map(|item| moves::observed_move(terminals, item))
         .collect();

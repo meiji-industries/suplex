@@ -15,8 +15,8 @@ identity projection returns it as `null` when it is absent.
 
 Moves are available only when an administrator grants the agent Move access and
 the agent currently has a grant to the Move's project. The runtime exposes list,
-read, create, update, delete, start, run inspection, output, stop, and
-archive routes under `/api/agent/moves` and `/api/agent/move-runs` (with the
+read, create, update, delete, archive, unarchive, start, run inspection,
+output, stop, and run archive routes under `/api/agent/moves` and `/api/agent/move-runs` (with the
 same `/api/hermes` aliases). Create and start use idempotency keys; update and
 delete require the current `updatedAt`. A stale `updatedAt` returns `412`
 `revision_stale`: read the Move again and retry. Deleting a Move deletes its
@@ -34,7 +34,7 @@ example, this request turns off the start confirmation:
 `GET` returns it, with your changes. `projectId` is optional and keeps the
 Move in its project. Another omitted optional field takes its create default.
 `PUT` and `PATCH` ignore the read-only fields `id`, `companyId`, `inputs`,
-`lastRun`, and `createdAt`, and reject other unknown fields with `400`. The
+`lastRun`, `createdAt`, and `archivedAt`, and reject other unknown fields with `400`. The
 writable fields are `projectId`, `name`, `prompt`, `runner`, `profileId`,
 `confirm`, `workflow`, `deliveryTarget`, `runProjectTests`, and
 `visualEvidence`; `/api/agent/openapi.json` publishes their types. A `task`
@@ -42,6 +42,27 @@ Move always starts without confirmation, so Suplex stores `confirm: false` for
 it.
 Prompt Moves can require a person at their interactive terminal. The Agent API
 does not expose remote terminal interaction.
+
+### Archived Moves
+
+`POST /api/agent/moves/{moveId}/archive` sets the Move's `archivedAt` and
+returns the Move. `POST /api/agent/moves/{moveId}/unarchive` clears it, sets
+`updatedAt`, and returns the Move. Both need the Move grant and the project
+grant, as delete does, and a repeated call changes nothing.
+
+- `GET /api/agent/moves?projectId=…` leaves out archived Moves.
+  `archived=true` lists only the archived ones, as `GET /api/agent/tasks`
+  does. `archived=false` is the default. `GET /api/agent/moves/{moveId}` reads
+  an archived Move too.
+- Archive answers `409` `move_run_live` while a run of the Move is live in
+  the host terminal registry. Stop the run first. Archive closes no terminal,
+  deletes no run, and keeps every run worktree.
+- Starting an archived Move answers `409` `move_archived`. Unarchive it first.
+- An archived Move keeps its name. Creating or renaming another Move in the
+  project to that name answers `409`.
+- Suplex archives a Move by itself after the host's automatic archive days
+  (`autoArchiveAfterDays`) without activity, once it has at least one run and
+  no live run. See [Moves](architecture/moves.md#archive).
 
 A Move run reports `live`, `status`, `exitCode`, `endedAt`, and `error`. `live` is
 whether the run's host terminal is open now. A prompt or script run is

@@ -1,4 +1,6 @@
 import { setTaskDependencies, setTaskIssue, runTaskAction, type TaskAction } from "./lib/task-api.js";
+import { isTaskEditable, showsPullRequestCard, taskActionLabel, taskQueueActions, taskRouteAction, type TaskActionId } from "./lib/task-actions.js";
+import { useTaskActions } from "./task-action-host.js";
 import { useEffect, useState, type ReactElement } from "react";
 import { ArrowLeft, ChevronRight, ClipboardCopy, Info, X } from "lucide-react";
 import { Collapsible } from "../../components/ui/collapsible.js";
@@ -11,8 +13,6 @@ import { IssuePicker } from "./issue-picker.js";
 import { TaskQuestion } from "./task-question.js";
 import { TaskAgent } from "./task-agent.js";
 import type { TaskAgentRole } from "./lib/task-role-profile.js";
-import { NewTaskDialog } from "./new-task-dialog.js";
-import { editTaskDraft, type NewTaskDraft } from "./lib/duplicate-task-prefill.js";
 import { Badge } from "../../components/ui/badge.js";
 import { Alert, AlertDescription } from "../../components/ui/alert.js";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "../../components/ui/dialog.js";
@@ -64,10 +64,12 @@ export function backlogText(task: Pick<Task, "status" | "queue">): string {
 /** Queue or backlog status, the prerequisite waits, and the queue actions of an editable task. */
 export function TaskQueueStatus({ task, editable, busy, onEdit, onAction }: { task: Pick<Task, "companyId" | "status" | "queue">; editable: boolean; busy: boolean; onEdit: () => void; onAction: (action: TaskAction) => void }): ReactElement {
   const queued = task.status === "queued";
+  // Send to backlog only leaves the queue here: the queue status shows for queued tasks that are not archived.
+  const queueAction = (id: TaskActionId): void => { if (id === "edit") onEdit(); else { const action = id === "backlog" ? "disarm" : taskRouteAction(id); if (action) onAction(action); } };
   return <Alert data-task-queue-status><Info /><AlertDescription><div className="flex flex-col gap-2">
     <div>{backlogText(task)}</div>
     {task.queue.waitingOn.length ? <TaskQueueWaits task={task} /> : null}
-    {editable ? <div className="flex flex-wrap items-center gap-2"><Button size="sm" variant="outline" disabled={busy} onClick={onEdit}>Edit task</Button>{queued ? <><Button size="sm" variant="outline" disabled={busy} onClick={() => onAction("move-to-front")}>Move to front</Button><Button size="sm" variant="outline" disabled={busy} onClick={() => onAction("disarm")}>Send to backlog</Button><Button size="sm" variant="outline" disabled={busy} onClick={() => onAction("force-start")}>Start anyway</Button></> : <Button size="sm" disabled={busy} onClick={() => onAction("start")}>{task.queue.waitingOn.length ? "Queue task" : "Start task"}</Button>}</div> : null}
+    {editable ? <div className="flex flex-wrap items-center gap-2">{taskQueueActions(task).map(id => <Button key={id} size="sm" variant={queued || id === "edit" ? "outline" : "default"} disabled={busy} onClick={() => queueAction(id)}>{taskActionLabel(id)}</Button>)}</div> : null}
   </div></AlertDescription></Alert>;
 }
 
@@ -97,20 +99,14 @@ export function TaskDetailsPage({ task, project, onChange, backHref, titleAction
   const activityQuery = useTaskActivity(task.id);
   const activity = activityQuery.data ?? emptyActivity;
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const actions = useTaskActions({ task, onChange, onError: setError });
+  const busy = actions.busy;
   const [image, setImage] = useState<Task["images"][number] | null>(null);
-  const [edit, setEdit] = useState<NewTaskDraft | null>(null);
   const blockedBy = <TaskBlockedByProperty task={task} onChange={onChange} />;
   const issue = <div className="space-y-1.5"><dt className="text-muted-foreground text-sm dark:text-[#d1d1d1]">Issue</dt><dd><IssuePicker projectId={task.projectId} issue={task.issue} onChange={async issue => onChange(await setTaskIssue(task.id, issue))} /></dd></div>;
-  const editable = ["backlog", "queued"].includes(task.status) && !task.archivedAt;
+  const editable = isTaskEditable(task);
   const readError = error || activityQuery.error?.message || "";
-  const act = async (action: TaskAction, body?: unknown) => {
-    if (busy) return;
-    setBusy(true); setError("");
-    try { onChange(await runTaskAction(task.id, action, body)); }
-    catch (error) { setError(error instanceof Error ? error.message : "The action failed"); }
-    finally { setBusy(false); }
-  };
+  const act = (action: TaskAction, body?: unknown) => actions.perform(() => runTaskAction(task.id, action, body), "The action failed");
   return <article data-task-detail className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
     <div data-task-body className="grid min-h-0 min-w-0 flex-1 overflow-y-auto lg:grid-cols-[minmax(0,1fr)_260px]">
       <div data-task-main className="flex min-w-0 flex-col">
@@ -121,7 +117,7 @@ export function TaskDetailsPage({ task, project, onChange, backHref, titleAction
           {task.images.length ? <ul className="flex flex-wrap gap-2" aria-label="Task images">{task.images.map(item => <li key={item.artifactId}><button type="button" className="size-16 overflow-hidden rounded-field border bg-muted/30 focus-visible:outline" aria-label={`Open ${item.filename}`} onClick={() => setImage(item)}><img className="size-full object-cover" src={`/api/tasks/${task.id}/images/${item.artifactId}`} alt={item.filename} /></button></li>)}</ul> : null}
           {task.workflow !== "standard" ? <WorkflowHistory task={task} activity={activity} /> : null}
           <TaskWork task={task} activity={activity} onChange={onChange} current={task.status !== "active" || task.pullRequest || task.humanQuestion ? <div data-task-current className="-mx-4 px-4 py-3 sm:-mx-6 sm:px-6 lg:-mx-10 lg:px-10"><div className="mx-auto max-w-4xl space-y-3">
-            {task.pullRequest || task.status === "delivered" && ["pull_request_draft", "pull_request_ready", "merged"].includes(task.deliveryTarget) ? <TaskPullRequestCard task={task} onChange={onChange} /> : task.status === "active" ? null : ["backlog", "queued"].includes(task.status) ? <TaskQueueStatus task={task} editable={editable} busy={busy} onEdit={() => setEdit(editTaskDraft(task))} onAction={action => void act(action)} /> : <p className="text-xs text-muted-foreground">{task.status === "delivered" ? "The delivery target is complete." : task.status === "cancelled" ? "The task is cancelled." : "Coordinator needs your answer."}</p>}
+            {showsPullRequestCard(task) ? <TaskPullRequestCard task={task} onChange={onChange} /> : task.status === "active" ? null : ["backlog", "queued"].includes(task.status) ? <TaskQueueStatus task={task} editable={editable} busy={busy} onEdit={() => actions.run("edit")} onAction={action => void act(action)} /> : <p className="text-xs text-muted-foreground">{task.status === "delivered" ? "The delivery target is complete." : task.status === "cancelled" ? "The task is cancelled." : "Coordinator needs your answer."}</p>}
             {task.pullRequest && ["backlog", "queued"].includes(task.status) && task.queue.waitingOn.length ? <TaskQueueWaits task={task} /> : null}
             {task.humanQuestion ? <TaskQuestion key={task.humanQuestion.id} question={task.humanQuestion} busy={busy} watchingPullRequest={task.workflowState.deliveryWait?.reason === "question"} onAnswer={answer => act("answer", { questionId: task.humanQuestion?.id, ...answer })} onLimitDecision={limitDecision => act("answer", { questionId: task.humanQuestion?.id, limitDecision })} /> : null}
           </div></div> : null} />
@@ -162,7 +158,7 @@ export function TaskDetailsPage({ task, project, onChange, backHref, titleAction
         </dl>
       </aside>
     </div>
-    {edit ? <NewTaskDialog open editTask={task} initialDraft={edit} companyId={task.companyId} onOpenChange={open => { if (!open) setEdit(null); }} onCreated={saved => { setEdit(null); onChange(saved); }} /> : null}
+    {actions.dialogs}
     <LivePaneDock taskId={task.id} activity={activity} />
     <Dialog open={image !== null} onOpenChange={open => { if (!open) setImage(null); }}><DialogContent className="w-auto max-w-[calc(100vw-2rem)] sm:max-w-[calc(100vw-2rem)]"><DialogHeader><DialogTitle>{image?.filename ?? "Image preview"}</DialogTitle></DialogHeader>{image ? <img className="mx-auto h-auto max-h-[calc(100dvh-12rem)] w-auto max-w-full object-contain" src={`/api/tasks/${task.id}/images/${image.artifactId}`} alt={image.filename} /> : null}</DialogContent></Dialog>
   </article>;

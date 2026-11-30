@@ -17,6 +17,7 @@ import { useOptionalCompanyContext } from "./company-context.js";
 import { CompanySwitcher } from "./company-switcher.js";
 import { EntityAvatar } from "../components/app/entity-avatar.js";
 import { RecentTasks } from "../features/tasks/recent-tasks.js";
+import { currentTaskId, useCurrentTaskActions, type CurrentTaskTarget } from "../features/tasks/current-task-actions.js";
 import { SystemHealthIndicator } from "../components/app/system-health.js";
 import { requestNewTask, useHasProjects } from "./global-new-task-dialog.js";
 import { requestShortcutReference, settingsShortcutLabel, useGlobalShortcuts } from "./shortcuts.js";
@@ -73,6 +74,8 @@ function NavigationSearch({ close }: { close?: () => void }): ReactElement {
   const context = useOptionalCompanyContext();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [target, setTarget] = useState<CurrentTaskTarget | null>(null);
+  const current = useCurrentTaskActions(target, open);
   const companyId = context?.currentCompany?.id;
   const hasProjects = useHasProjects(companyId);
   const todayPage = useExperiments()?.todayPage ?? false;
@@ -85,15 +88,18 @@ function NavigationSearch({ close }: { close?: () => void }): ReactElement {
     { href: withCompany("/tasks", companyId), label: "Tasks", icon: ClipboardList }, { href: withCompany("/board", companyId), label: "Board", icon: Columns3 }, { href: withCompany("/moves", companyId), label: "Moves", icon: Zap }, { href: withCompany("/health", companyId), label: "Host health", icon: Shield },
     ...(context?.user ? [{ href: settingsHref, label: "Settings", icon: Settings, shortcut: settingsShortcut }] : []),
   ];
-  const visible = items.filter((item) => item.label.toLowerCase().includes(query.trim().toLowerCase()));
+  const matches = (label: string): boolean => label.toLowerCase().includes(query.trim().toLowerCase());
+  const visible = items.filter((item) => matches(item.label));
   // The open view adds its own actions, such as Archive move on a move page.
-  const actions = useRegisteredCommandMenuActions().filter((action) => action.label.toLowerCase().includes(query.trim().toLowerCase()));
+  const actions = useRegisteredCommandMenuActions().filter((action) => matches(action.label));
+  const taskEntries = current.entries.filter(entry => matches(entry.label));
   useEffect(() => {
-    const openMenu = (): void => { setQuery(""); setOpen(true); };
+    // The menu takes the focus when it opens, so the focused task row is read first.
+    const openMenu = (): void => { const id = currentTaskId(); setTarget(id ? { id } : null); setQuery(""); setOpen(true); };
     window.addEventListener("suplex:command-menu", openMenu);
     return () => window.removeEventListener("suplex:command-menu", openMenu);
   }, []);
-  return <><Dialog open={open} onOpenChange={setOpen}><DialogContent><DialogHeader><DialogTitle>Command menu</DialogTitle></DialogHeader><Input autoFocus aria-label="Search Suplex" placeholder="Search the views" value={query} onChange={(event) => setQuery(event.target.value)} /><div className="space-y-1 -ml-[11px] -mr-[11px]"><button type="button" className={cn(buttonVariants({ variant: "ghost", className: "w-full justify-start focus-visible:border-foreground/25 focus-visible:ring-0 text-sm gap-x-[12px]" }))} onClick={() => { setOpen(false); close?.(); requestNewTask(); }}><Plus />{hasProjects === false ? "Add project" : "New task"} <kbd className="ml-auto text-xs text-muted-foreground">C</kbd></button>{actions.map(({ id, label, icon: Icon, run }) => <button type="button" className={cn(buttonVariants({ variant: "ghost", className: "w-full justify-start focus-visible:border-foreground/25 focus-visible:ring-0 text-sm gap-x-[12px]" }))} onClick={() => { setOpen(false); close?.(); run(); }} key={id}><Icon />{label}</button>)}{visible.map(({ href, label, icon: Icon, shortcut }) => <a className={cn(buttonVariants({ variant: "ghost", className: "w-full justify-start focus-visible:border-foreground/25 focus-visible:ring-0 text-sm gap-x-[12px]" }))} href={href} onClick={() => { setOpen(false); close?.(); }} key={href}><Icon />{label}{shortcut ? <kbd className="ml-auto text-xs text-muted-foreground">{shortcut}</kbd> : null}</a>)}{"keyboard shortcuts".includes(query.trim().toLowerCase()) ? <button type="button" className={cn(buttonVariants({ variant: "ghost", className: "w-full justify-start focus-visible:border-foreground/25 focus-visible:ring-0 text-sm gap-x-[12px]" }))} onClick={() => { setOpen(false); close?.(); requestShortcutReference(); }}><Keyboard />Keyboard shortcuts <kbd className="ml-auto text-xs text-muted-foreground">?</kbd></button> : null}</div><p className="text-xs text-muted-foreground">⌘K or / opens the search. G then H, T, B, M, L, or A opens a view. C starts a new task.{context?.user ? ` ${settingsShortcut} opens Settings.` : ""} ? shows all shortcuts.</p></DialogContent></Dialog></>;
+  return <><Dialog open={open} onOpenChange={setOpen}><DialogContent><DialogHeader><DialogTitle>Command menu</DialogTitle></DialogHeader><Input autoFocus aria-label="Search Suplex" placeholder="Search the views" value={query} onChange={(event) => setQuery(event.target.value)} /><div className="space-y-1 -ml-[11px] -mr-[11px]"><button type="button" className={cn(buttonVariants({ variant: "ghost", className: "w-full justify-start focus-visible:border-foreground/25 focus-visible:ring-0 text-sm gap-x-[12px]" }))} onClick={() => { setOpen(false); close?.(); requestNewTask(); }}><Plus />{hasProjects === false ? "Add project" : "New task"} <kbd className="ml-auto text-xs text-muted-foreground">C</kbd></button>{actions.map(({ id, label, icon: Icon, run }) => <button type="button" className={cn(buttonVariants({ variant: "ghost", className: "w-full justify-start focus-visible:border-foreground/25 focus-visible:ring-0 text-sm gap-x-[12px]" }))} onClick={() => { setOpen(false); close?.(); run(); }} key={id}><Icon />{label}</button>)}{current.task && taskEntries.length ? <div role="group" aria-label="Current task" className="space-y-1"><p className="truncate px-[11px] pt-2 text-xs text-muted-foreground" title={current.task.title}>{current.task.title}</p>{taskEntries.map(({ id, label, icon: Icon }) => <button type="button" key={id} disabled={current.busy} className={cn(buttonVariants({ variant: "ghost", className: "w-full justify-start focus-visible:border-foreground/25 focus-visible:ring-0 text-sm gap-x-[12px]" }))} onClick={() => { setOpen(false); close?.(); current.run(id); }}><Icon />{label}</button>)}</div> : null}{visible.map(({ href, label, icon: Icon, shortcut }) => <a className={cn(buttonVariants({ variant: "ghost", className: "w-full justify-start focus-visible:border-foreground/25 focus-visible:ring-0 text-sm gap-x-[12px]" }))} href={href} onClick={() => { setOpen(false); close?.(); }} key={href}><Icon />{label}{shortcut ? <kbd className="ml-auto text-xs text-muted-foreground">{shortcut}</kbd> : null}</a>)}{"keyboard shortcuts".includes(query.trim().toLowerCase()) ? <button type="button" className={cn(buttonVariants({ variant: "ghost", className: "w-full justify-start focus-visible:border-foreground/25 focus-visible:ring-0 text-sm gap-x-[12px]" }))} onClick={() => { setOpen(false); close?.(); requestShortcutReference(); }}><Keyboard />Keyboard shortcuts <kbd className="ml-auto text-xs text-muted-foreground">?</kbd></button> : null}</div><p className="text-xs text-muted-foreground">⌘K or / opens the search. G then H, T, B, M, L, or A opens a view. C starts a new task.{context?.user ? ` ${settingsShortcut} opens Settings.` : ""} ? shows all shortcuts.</p></DialogContent></Dialog>{current.dialogs}</>;
 }
 
 function SecondaryNavigation(): ReactElement {

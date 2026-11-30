@@ -310,10 +310,12 @@ impl Bridge {
                 .await
             }
             "suplex_list_moves" => {
-                let project_id = super::project_arguments(args).map_err(invalid)?;
+                let list = super::move_list_arguments(args).map_err(invalid)?;
+                let mut pairs = vec![("projectId", list.project_id)];
+                pairs.extend(list.archived.map(|archived| ("archived", archived)));
                 self.request(
                     Method::GET,
-                    &format!("/api/agent/moves?{}", query(&[("projectId", project_id)])),
+                    &format!("/api/agent/moves?{}", query(&pairs)),
                     None,
                     &[],
                 )
@@ -357,6 +359,21 @@ impl Bridge {
                         encode(&id),
                         query(&[("updatedAt", updated)])
                     ),
+                    None,
+                    &[],
+                )
+                .await
+            }
+            "suplex_archive_move" | "suplex_unarchive_move" => {
+                let id = super::move_id_arguments(args).map_err(invalid)?;
+                let action = if name == "suplex_archive_move" {
+                    "archive"
+                } else {
+                    "unarchive"
+                };
+                self.request(
+                    Method::POST,
+                    &format!("/api/agent/moves/{}/{action}", encode(&id)),
                     None,
                     &[],
                 )
@@ -941,10 +958,66 @@ mod tests {
             call("suplex_archive_move_run", json!({"runId":run_id})).await["status"],
             204
         );
+        // Archive hides the Move from the default list; archived=true lists it.
+        let names = |listed: &Value| {
+            listed["body"]["moves"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let archived = call("suplex_archive_move", json!({"moveId":move_id})).await;
+        assert_eq!(archived["status"], 200, "{archived}");
+        assert!(archived["body"]["archivedAt"].is_string(), "{archived}");
+        assert_eq!(
+            call("suplex_archive_move", json!({"moveId":move_id})).await["body"]["archivedAt"],
+            archived["body"]["archivedAt"]
+        );
+        assert_eq!(
+            names(&call("suplex_list_moves", json!({"projectId":"project_api"})).await),
+            ["Bridge review"]
+        );
+        assert_eq!(
+            names(
+                &call(
+                    "suplex_list_moves",
+                    json!({"projectId":"project_api", "archived":"true"})
+                )
+                .await
+            ),
+            ["Bridge move updated"]
+        );
+        // The filter takes the task list's strings, so a boolean is invalid.
+        assert!(
+            bridge
+                .call(
+                    "suplex_list_moves",
+                    &arguments(json!({"projectId":"project_api", "archived":true}))
+                )
+                .await
+                .is_err()
+        );
+        let refused = call("suplex_start_move", json!({"moveId":move_id, "idempotencyKey":"bridge-move-run-2", "inputs":{}, "excludedPullRequests":[]})).await;
+        assert_eq!(
+            (refused["status"].as_u64(), refused["body"]["code"].as_str()),
+            (Some(409), Some("move_archived")),
+            "{refused}"
+        );
+        let restored = call("suplex_unarchive_move", json!({"moveId":move_id})).await;
+        assert_eq!(
+            (restored["status"].as_u64(), &restored["body"]["archivedAt"]),
+            (Some(200), &Value::Null),
+            "{restored}"
+        );
+        assert_eq!(
+            names(&call("suplex_list_moves", json!({"projectId":"project_api"})).await),
+            ["Bridge move updated", "Bridge review"]
+        );
         assert_eq!(
             call(
                 "suplex_delete_move",
-                json!({"moveId":move_id, "updatedAt":updated["body"]["updatedAt"]})
+                json!({"moveId":move_id, "updatedAt":restored["body"]["updatedAt"]})
             )
             .await["status"],
             204
@@ -960,6 +1033,10 @@ mod tests {
         });
         // Without the grant, a deleted Move and an unknown Move answer alike,
         // and the answer names the setting an administrator turns on.
+        for tool in ["suplex_archive_move", "suplex_unarchive_move"] {
+            let denied = call(tool, json!({"moveId":"move_unknown"})).await;
+            assert_eq!(denied["body"]["code"], "moves_grant_required", "{tool}");
+        }
         for id in [move_id.as_str(), "move_unknown"] {
             let denied = call("suplex_get_move", json!({"moveId":id})).await;
             assert_eq!(denied["status"], 403);

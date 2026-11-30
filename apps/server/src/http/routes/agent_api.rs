@@ -105,6 +105,8 @@ pub fn capabilities(
             "update_move",
             "patch_move",
             "delete_move",
+            "archive_move",
+            "unarchive_move",
             "start_move",
             "list_move_runs",
             "get_move_run",
@@ -184,6 +186,14 @@ pub fn router() -> Router<AppState> {
                     .put(update_move)
                     .patch(patch_move)
                     .delete(delete_move),
+            )
+            .route(
+                &format!("{prefix}/moves/{{move_id}}/archive"),
+                post(archive_move),
+            )
+            .route(
+                &format!("{prefix}/moves/{{move_id}}/unarchive"),
+                post(unarchive_move),
             )
             .route(
                 &format!("{prefix}/moves/{{move_id}}/runs"),
@@ -267,7 +277,7 @@ async fn list_moves(
         Err(response) => return *response,
     };
     let query = match validated(
-        contracts::ProjectDiscoveryQuery::parse(Some(&contracts::query_object(query.as_deref()))),
+        typed::moves::MoveListQuery::parse(Some(&contracts::query_object(query.as_deref()))),
         true,
     ) {
         Ok(value) => value,
@@ -279,6 +289,7 @@ async fn list_moves(
                 database,
                 &principal,
                 &query.project_id,
+                query.archived(),
                 &state.host_terminals,
             )
             .map(|value| json!(value))
@@ -527,6 +538,39 @@ async fn delete_move(
             moves::agent_delete(database, &principal, &move_id, &updated).map(|_| json!({}))
         }),
         StatusCode::NO_CONTENT,
+        true,
+    )
+}
+
+/// Archive answers 409 `move_run_live` while a run of the Move is live.
+async fn archive_move(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(move_id): Path<String>,
+) -> Response {
+    let principal = attempt!(bearer(&state, &headers, true));
+    respond(
+        state.with_database(|database| {
+            moves::agent_archive_move(database, &principal, &move_id, &state.host_terminals)
+                .map(|value| json!(value))
+        }),
+        StatusCode::OK,
+        true,
+    )
+}
+
+async fn unarchive_move(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(move_id): Path<String>,
+) -> Response {
+    let principal = attempt!(bearer(&state, &headers, true));
+    respond(
+        state.with_database(|database| {
+            moves::agent_unarchive_move(database, &principal, &move_id, &state.host_terminals)
+                .map(|value| json!(value))
+        }),
+        StatusCode::OK,
         true,
     )
 }

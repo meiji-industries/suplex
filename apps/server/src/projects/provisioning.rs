@@ -363,10 +363,10 @@ pub async fn ensure(
                 finding("repository-unavailable", "repositoryUrl", error.to_string()),
             )
         })?;
-        let token = if git::repository_coordinate(clone_url)
-            .is_some_and(|coordinate| coordinate.host == "github")
+        let token = if let Some(coordinate) = git::repository_coordinate(clone_url)
+            && coordinate.host == "github"
         {
-            github.token().await
+            github.token(&coordinate.repository).await
         } else {
             None
         };

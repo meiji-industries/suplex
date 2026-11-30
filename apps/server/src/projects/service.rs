@@ -1050,7 +1050,7 @@ pub async fn validate_patched_repository(
         access = if bitbucket {
             None
         } else {
-            github.access().await.ok()
+            github.repository_access(&identity).await.ok()
         };
         match checks::inspect_with(access.as_ref(), &repository_path, base_branch, host).await {
             Err(errors) => findings.extend(errors),

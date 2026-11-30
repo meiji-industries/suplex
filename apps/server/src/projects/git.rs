@@ -53,10 +53,17 @@ impl Github {
         }
     }
 
+    pub(super) async fn repository_access(&self, repository: &str) -> AccessResult<Access> {
+        match &self.api {
+            Some(_) => self.access().await,
+            None => Access::for_repository(repository).await,
+        }
+    }
+
     /// The token for Git and API requests. Without one, Git still tries the SSH
     /// agent and GitHub reports the missing authentication.
-    pub(super) async fn token(&self) -> Option<String> {
-        self.access()
+    pub(super) async fn token(&self, repository: &str) -> Option<String> {
+        self.repository_access(repository)
             .await
             .ok()
             .and_then(|access| access.token().map(str::to_owned))
@@ -379,8 +386,10 @@ pub async fn capture_local_task_heads(
     expected_host: &str,
 ) -> Result<String, Vec<Finding>> {
     let token = if expected_host == "github" {
+        let repository = crate::integrations::github_delivery::remote_repository(repository_path)
+            .unwrap_or_default();
         github
-            .access()
+            .repository_access(&repository)
             .await
             .map_err(|_| {
                 vec![finding(
@@ -659,7 +668,7 @@ pub async fn prepare_local_project(
     // A failed credential load leaves Git to try the SSH agent; GitHub
     // verification then reports the missing authentication.
     let access = if host == "github" {
-        github.access().await.ok()
+        github.repository_access(&repository).await.ok()
     } else {
         None
     };

@@ -13,6 +13,32 @@ use serde::{Deserialize, Serialize};
 
 pub type AccessResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
+pub async fn check_app() -> AccessResult<()> {
+    let repository = Access::app_repository()?.ok_or("GitHub App is not configured")?;
+    let access = Access::app_for_repository(&repository)
+        .await?
+        .ok_or("GitHub App configuration changed")?;
+    let _: serde_json::Value = access
+        .client()
+        .get(format!("/repos/{repository}"), None::<&()>)
+        .await?;
+    #[derive(Deserialize)]
+    struct Limit {
+        limit: u64,
+        remaining: u64,
+    }
+    #[derive(Deserialize)]
+    struct RateLimit {
+        rate: Limit,
+    }
+    let budget: RateLimit = access.client().get("/rate_limit", None::<&()>).await?;
+    println!(
+        "GitHub App can read {repository}. REST quota: {} of {} requests remaining.",
+        budget.rate.remaining, budget.rate.limit
+    );
+    Ok(())
+}
+
 const HOST: &str = "github.com";
 const SUPLEX_SERVICE: &str = "suplex:github.com";
 const SUPLEX_ACCOUNT: &str = "default";
@@ -61,7 +87,7 @@ fn credential_lock_path() -> AccessResult<PathBuf> {
     Ok(home.join("Library/Caches/Suplex/github-credential.lock"))
 }
 
-async fn credential_lock(path: &Path) -> AccessResult<std::fs::File> {
+pub(super) async fn credential_lock(path: &Path) -> AccessResult<std::fs::File> {
     let path = path.to_owned();
     let file = tokio::task::spawn_blocking(move || -> io::Result<std::fs::File> {
         if let Some(directory) = path.parent() {
@@ -524,6 +550,39 @@ async fn read_gh_token(mut command: tokio::process::Command) -> AccessResult<Opt
 }
 
 impl Access {
+    pub fn app_repository() -> AccessResult<Option<String>> {
+        let Some(directory) = CREDENTIAL_FILE.get().and_then(|path| path.parent()) else {
+            return Ok(None);
+        };
+        Ok(super::github_app::Settings::read(directory)?.map(|settings| settings.repository))
+    }
+
+    pub(crate) async fn app_for_repository(repository: &str) -> AccessResult<Option<Self>> {
+        let Some(directory) = CREDENTIAL_FILE.get().and_then(|path| path.parent()) else {
+            return Ok(None);
+        };
+        let Some(settings) = super::github_app::Settings::read(directory)? else {
+            return Ok(None);
+        };
+        if !settings.repository.eq_ignore_ascii_case(repository) {
+            return Ok(None);
+        }
+        settings.access(directory).await.map(Some)
+    }
+
+    pub(crate) async fn for_repository(repository: &str) -> AccessResult<Self> {
+        if let Some(access) = Self::app_for_repository(repository).await? {
+            return Ok(access);
+        }
+        Self::load().await
+    }
+
+    pub(super) fn for_app(token: String, request_identity: String) -> AccessResult<Self> {
+        let mut access = Self::for_api("https://api.github.com", Some(token))?;
+        access.request_identity = request_identity;
+        Ok(access)
+    }
+
     pub async fn load() -> AccessResult<Self> {
         // Debug builds can use an isolated loopback API without consulting a
         // user's keychain. Release builds never read this variable.

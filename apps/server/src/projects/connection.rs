@@ -99,7 +99,7 @@ pub async fn check(
             "Open a local checkout with a GitHub origin. Correct the repository path below.";
         return result;
     };
-    let access = match github.access().await {
+    let access = match github.repository_access(identity).await {
         Ok(access) if access.token().is_some() => access,
         _ => {
             result.status = "sign_in_required";

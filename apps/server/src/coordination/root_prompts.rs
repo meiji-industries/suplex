@@ -226,7 +226,9 @@ pub fn worker_prompt(mode: &str, purpose: &str, assignment_text: &str) -> Result
         (_, "implementation") => include_str!("root_standard_worker_implementation_preamble.txt"),
         _ => return Err("Worker assignment purpose is invalid".into()),
     };
-    Ok(format!("{preamble}\n\nAssignment:\n{assignment_text}"))
+    Ok(format!(
+        "{preamble}\n\nFor a failing GitHub Actions run, use `suplex ci-logs <pull-request-number>` from the task worktree to read failed jobs for the current pull request head. Use remote CI as evidence when project tests are off.\n\nAssignment:\n{assignment_text}"
+    ))
 }
 
 pub struct AdvisorAssignment<'a> {

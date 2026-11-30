@@ -1399,6 +1399,55 @@ pub fn set_agents_from_agent(
     get_in_company(database, company_id, project_id).map(Some)
 }
 
+/// A paired agent's project delivery-defaults write. The caller checks its
+/// separate administrator grant before this revision-checked update.
+pub fn set_delivery_defaults_from_agent(
+    database: &mut SuplexDatabase,
+    agent_id: &str,
+    company_id: &str,
+    project_id: &str,
+    defaults: &ProjectDeliveryDefaults,
+    expected_updated_at: &str,
+    now: DateTime<Utc>,
+) -> DatabaseResult<Option<Project>> {
+    let stamp = rfc3339_millis(now);
+    let written = database.transaction(true, |database| {
+        let Some(stored) =
+            stored_row(database, project_id)?.filter(|row| row.company_id == company_id)
+        else {
+            return Err(failure("Not found", 404, vec![]));
+        };
+        if stored.updated_at != expected_updated_at {
+            return Ok(false);
+        }
+        write_delivery_defaults(database, project_id, defaults)?;
+        database.connection().execute(
+            "UPDATE suplex_projects SET updated_at = ?1 WHERE id = ?2",
+            params![stamp, project_id],
+        )?;
+        crate::identity::audit::record(
+            database,
+            &crate::identity::audit::AuditEvent {
+                id: &random_hex_id("audit")?,
+                actor_user_id: None,
+                actor_agent_id: Some(agent_id),
+                action: "project_updated",
+                target_user_id: None,
+                company_id: Some(company_id),
+                metadata_json: &crate::shared::js_json::stringify(
+                    &json!({"projectId": project_id}),
+                ),
+                created_at: &stamp,
+            },
+        )?;
+        Ok(true)
+    })?;
+    if !written {
+        return Ok(None);
+    }
+    get_in_company(database, company_id, project_id).map(Some)
+}
+
 fn repository_connection(body: &ProjectCreateBody) -> Option<&RepositoryConnection> {
     match body {
         ProjectCreateBody::Local(value) => value.integration.as_ref(),

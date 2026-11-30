@@ -476,9 +476,9 @@ pub(crate) mod tests {
         let (_, capabilities) = agent
             .call(reqwest::Method::GET, "/api/agent/capabilities", None)
             .await;
-        assert_eq!(capabilities, super::capabilities(true, false, false, false, false, false, false));
+        assert_eq!(capabilities, super::capabilities(true, false, false, false, false, false, false, false));
         assert_eq!(
-            super::capabilities(false, false, false, false, false, false, false)["unavailableCommands"],
+            super::capabilities(false, false, false, false, false, false, false, false)["unavailableCommands"],
             json!([
                 "answer_human_question",
                 "deliver_task",
@@ -2589,7 +2589,7 @@ pub(crate) mod tests {
         let (_, capabilities) = agent
             .call(reqwest::Method::GET, "/api/agent/capabilities", None)
             .await;
-        assert_eq!(capabilities, super::capabilities(true, false, false, false, false, false, false));
+        assert_eq!(capabilities, super::capabilities(true, false, false, false, false, false, false, false));
         assert!(capabilities["unavailableCommands"]
             .as_array()
             .unwrap()
@@ -2642,7 +2642,7 @@ pub(crate) mod tests {
         let (_, capabilities) = agent
             .call(reqwest::Method::GET, "/api/agent/capabilities", None)
             .await;
-        assert_eq!(capabilities, super::capabilities(true, true, false, false, false, false, false));
+        assert_eq!(capabilities, super::capabilities(true, true, false, false, false, false, false, false));
         assert!(capabilities["autonomousCommands"]
             .as_array()
             .unwrap()
@@ -2852,7 +2852,7 @@ pub(crate) mod tests {
         );
         grant_answers(server, &oauth_agent, true).await;
         let capabilities = rpc("tools/call", tool("suplex_capabilities", json!({}))).await;
-        assert_eq!(capabilities["body"], super::capabilities(true, true, false, false, false, false, false));
+        assert_eq!(capabilities["body"], super::capabilities(true, true, false, false, false, false, false, false));
         // The grant adds answer_human_question to permittedCommands, so the revision moves.
         let read = rpc("tools/call", tool("suplex_get_task", json!({"taskId": task_id}))).await;
         let mut answer = answer;
@@ -3576,6 +3576,54 @@ pub(crate) mod tests {
         set_project_agents_grant(&agent, false);
         let (status, revoked) = write("project_api", body).await;
         assert_eq!((status, revoked["code"].as_str()), (404, Some("project_agents_grant_required")));
+    }
+
+    #[tokio::test]
+    async fn project_delivery_defaults_write_is_granted_revisioned_and_applies_to_future_tasks() {
+        let agent = agent().await;
+        let (_, identity) = agent.call(reqwest::Method::GET, "/api/agent/me", None).await;
+        let token = identity["projects"][0]["updatedAt"].as_str().unwrap().to_owned();
+        let original = &identity["projects"][0]["deliveryDefaults"];
+        let existing = agent.create("Keeps original defaults", "delivery-defaults-existing").await;
+        assert_eq!(existing["runProjectTests"], original["runProjectTests"]);
+        assert_eq!(original["runProjectTests"], true);
+        let request_agent = &agent;
+        let write = move |project_id: String, body: Value| async move {
+            let path = format!("/api/agent/projects/{project_id}/delivery-defaults");
+            request_agent
+                .call(
+                reqwest::Method::PATCH,
+                &path,
+                Some(body),
+            )
+            .await
+        };
+        let body = json!({"updatedAt": token, "idempotencyKey": "delivery-defaults-001", "runProjectTests": false});
+        let (status, denied) = write("project_api".into(), body.clone()).await;
+        assert_eq!((status, denied["code"].as_str()), (404, Some("project_delivery_defaults_grant_required")), "{denied}");
+        agent.server.state.with_database(|database| database.connection().execute(
+            "UPDATE suplex_external_agents SET project_delivery_defaults_granted_at = ?1 WHERE id = ?2",
+            params![Utc::now().to_rfc3339(), agent.agent_id],
+        ).unwrap());
+        let (status, hidden) = write("project_api_2".into(), body.clone()).await;
+        assert_eq!((status, hidden["code"].as_str()), (404, Some("not_found")));
+        let (status, stale) = write("project_api".into(), json!({"updatedAt": "2020-01-01T00:00:00.000Z", "idempotencyKey": "delivery-defaults-stale", "runProjectTests": false})).await;
+        assert_eq!((status, stale["code"].as_str()), (412, Some("revision_stale")));
+        let (status, invalid) = write("project_api".into(), json!({"updatedAt": token, "idempotencyKey": "delivery-defaults-invalid", "visualEvidence": "unknown"})).await;
+        assert_eq!((status, invalid["code"].as_str()), (400, Some("request_invalid")));
+        let (status, written) = write("project_api".into(), body.clone()).await;
+        assert_eq!(status, 200, "{written}");
+        assert_eq!(written["deliveryDefaults"], json!({
+            "deliveryTarget": original["deliveryTargets"][0],
+            "runProjectTests": false,
+            "visualEvidence": original["visualEvidence"],
+        }));
+        assert_ne!(written["updatedAt"], token);
+        assert_eq!(write("project_api".into(), body).await, (200, written.clone()));
+        let (_, read) = agent.call(reqwest::Method::GET, &format!("/api/agent/tasks/{}", existing["id"].as_str().unwrap()), None).await;
+        assert_eq!(read["runProjectTests"], true);
+        let (status, created) = agent.call(reqwest::Method::POST, "/api/agent/tasks", Some(json!({"projectId":"project_api","title":"Uses updated defaults","idempotencyKey":"delivery-defaults-task"}))).await;
+        assert_eq!((status, created["runProjectTests"].clone()), (201, json!(false)), "{created}");
     }
 
     /// An agent finds profiles by name, puts them on a backlog task, and reads the names back.

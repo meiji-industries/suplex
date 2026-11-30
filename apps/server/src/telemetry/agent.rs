@@ -87,7 +87,7 @@ pub fn profile_hash(profile_id: &str) -> String {
 }
 
 /// Error codes that an agent surface returns. Any other code is `other`.
-const ERROR_CODES: [&str; 55] = [
+const ERROR_CODES: [&str; 56] = [
     "active_tasks_running",
     "advisor_profile_not_found",
     "advisor_role_not_in_workflow",
@@ -118,6 +118,7 @@ const ERROR_CODES: [&str; 55] = [
     "plan_limit_reached",
     "profile_not_allowed",
     "project_agents_grant_required",
+    "project_delivery_defaults_grant_required",
     "project_not_found",
     "question_stale",
     "request_invalid",

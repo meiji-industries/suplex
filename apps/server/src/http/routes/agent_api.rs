@@ -83,6 +83,7 @@ pub fn capabilities(
     moves_grant: bool,
     transcripts_grant: bool,
     project_agents_grant: bool,
+    project_delivery_defaults_grant: bool,
     system_health_grant: bool,
     apply_update_grant: bool,
 ) -> Value {
@@ -119,6 +120,9 @@ pub fn capabilities(
     if project_agents_grant {
         autonomous.push("update_project_agents");
     }
+    if project_delivery_defaults_grant {
+        autonomous.push("update_project_delivery_defaults");
+    }
     if system_health_grant {
         autonomous.push("get_system_health");
     }
@@ -144,6 +148,7 @@ pub fn capabilities(
         "capabilities": {
             "read": {"task": true, "workflows": true, "templates": true, "moves": moves_grant, "transcripts": transcripts_grant, "profiles": true, "systemHealth": system_health_grant},
             "projectAgents": project_agents_grant,
+            "projectDeliveryDefaults": project_delivery_defaults_grant,
             "applyUpdate": apply_update_grant,
             "create": {"backlogTask": true, "queuedTask": true, "deliveryTargets": ["local_worktree", "remote_branch", "pull_request_draft", "pull_request_ready", "merged"]},
             "taskControl": true, "delivery": agent_delivery, "merge": agent_delivery, "humanDecisions": answers,
@@ -173,6 +178,10 @@ pub fn router() -> Router<AppState> {
             .route(
                 &format!("{prefix}/projects/{{project_id}}/agents"),
                 patch(update_project_agents),
+            )
+            .route(
+                &format!("{prefix}/projects/{{project_id}}/delivery-defaults"),
+                patch(update_project_delivery_defaults),
             )
             .route(
                 &format!("{prefix}/moves"),
@@ -731,6 +740,7 @@ async fn capabilities_route(State(state): State<AppState>, headers: HeaderMap) -
             principal.moves_grant,
             principal.transcripts_grant,
             principal.project_agents_grant,
+            principal.project_delivery_defaults_grant,
             principal.system_health_grant,
             principal.apply_update_grant,
         ),
@@ -903,6 +913,36 @@ async fn update_project_agents(
     respond(
         state.with_database(|database| {
             agent_profiles::update_project_agents(
+                database,
+                &principal,
+                &params.project_id,
+                &request,
+            )
+        }),
+        StatusCode::OK,
+        true,
+    )
+}
+
+async fn update_project_delivery_defaults(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let body = attempt!(parsed_body(&headers, body, true));
+    let principal = attempt!(bearer(&state, &headers, true));
+    let params = attempt!(validated(
+        contracts::ProjectDiscoveryQuery::parse(Some(&json!({"projectId": project_id}))),
+        true
+    ));
+    let request = attempt!(validated(
+        contracts::ProjectDeliveryDefaultsBody::parse(body.as_ref()),
+        true
+    ));
+    respond(
+        state.with_database(|database| {
+            agent_profiles::update_project_delivery_defaults(
                 database,
                 &principal,
                 &params.project_id,

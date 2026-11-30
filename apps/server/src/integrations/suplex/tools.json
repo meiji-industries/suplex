@@ -607,6 +607,25 @@
     }
   },
   {
+    "name": "suplex_update_project_delivery_defaults",
+    "description": "Change one or more delivery defaults of a granted project. New tasks use these defaults when their request, template, and workflow leave a value unspecified; existing tasks keep their settings. It needs the administrator's project delivery defaults grant: suplex_whoami reports it as projectDeliveryDefaultsGrant. Send the project's updatedAt from suplex_whoami or the last write. A stale updatedAt is refused with revision_stale. The same idempotencyKey and arguments return the first result without a second write.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "projectId": {"type": "string", "minLength": 1, "maxLength": 128},
+        "updatedAt": {"type": "string", "minLength": 1, "maxLength": 64},
+        "idempotencyKey": {"type": "string", "minLength": 1, "maxLength": 128},
+        "deliveryTarget": {"type": "string", "enum": ["local_worktree", "remote_branch", "pull_request_draft", "pull_request_ready", "merged"]},
+        "runProjectTests": {"type": "boolean"},
+        "visualEvidence": {"type": "string", "enum": ["off", "capture", "required"]}
+      },
+      "required": ["projectId", "updatedAt", "idempotencyKey"],
+      "minProperties": 4,
+      "additionalProperties": false
+    }
+  },
+  {
     "name": "suplex_set_task_dependencies",
     "description": "Replace task prerequisites in dependsOn and pull request prerequisites in blockedByPullRequests with the complete sets given. An empty array removes every prerequisite. A prerequisite can be any task the agent can read in a granted project. The task waits for the prerequisite. A prerequisite task is complete when it is delivered. For a pull_request_draft, pull_request_ready, or merged target, its pull request must also merge. A self-reference, a cycle, or a task outside a granted project is rejected. Pull request errors name the rejected field, value, and reason. dryRun true validates the replacement without changing state. suplex_get_task reads dependsOn and blockedBy.",
     "inputSchema": {

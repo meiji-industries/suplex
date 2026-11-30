@@ -55,6 +55,7 @@ impl SuplexMcpRuntime {
                     principal.moves_grant,
                     principal.transcripts_grant,
                     principal.project_agents_grant,
+                    principal.project_delivery_defaults_grant,
                     principal.system_health_grant,
                     principal.apply_update_grant,
                 ),
@@ -97,6 +98,18 @@ impl SuplexMcpRuntime {
                 let (project_id, body) = super::project_agents_arguments(args)?;
                 let project = state.with_database(|database| {
                     agent_profiles::update_project_agents(database, principal, &project_id, &body)
+                })?;
+                Ok((200, project))
+            }
+            "suplex_update_project_delivery_defaults" => {
+                let (project_id, body) = super::project_delivery_defaults_arguments(args)?;
+                let project = state.with_database(|database| {
+                    agent_profiles::update_project_delivery_defaults(
+                        database,
+                        principal,
+                        &project_id,
+                        &body,
+                    )
                 })?;
                 Ok((200, project))
             }
@@ -494,6 +507,34 @@ mod tests {
             denied["result"]["structuredContent"]["body"]["code"],
             "project_agents_grant_required"
         );
+        let defaults_request = json!({"name": "suplex_update_project_delivery_defaults", "arguments": {
+            "projectId": "project_api", "updatedAt": token, "idempotencyKey": "oauth-delivery-defaults", "runProjectTests": false
+        }});
+        let denied = rpc("tools/call", defaults_request.clone()).await;
+        assert_eq!(
+            denied["result"]["structuredContent"]["body"]["code"],
+            "project_delivery_defaults_grant_required"
+        );
+        server.state.with_database(|database| {
+            database.connection().execute(
+                "UPDATE suplex_external_agents SET project_delivery_defaults_granted_at = '2026-10-05T00:00:00.000Z' WHERE id = ?1",
+                [&oauth_agent_id],
+            ).unwrap();
+        });
+        let updated = rpc("tools/call", defaults_request).await;
+        assert_eq!(
+            updated["result"]["structuredContent"]["status"], 200,
+            "{updated}"
+        );
+        let refreshed = rpc(
+            "tools/call",
+            json!({"name": "suplex_whoami", "arguments": {}}),
+        )
+        .await;
+        assert_eq!(
+            refreshed["result"]["structuredContent"]["body"]["projects"][0]["deliveryDefaults"]["runProjectTests"],
+            false
+        );
         // OAuth has its own paired principal.  Grant that principal, rather
         // than the bridge fixture, and prove the next tool call observes it.
         agent.server.state.with_database(|database| {
@@ -656,7 +697,7 @@ mod tests {
         assert_eq!(
             capabilities["result"]["structuredContent"]["body"],
             crate::http::routes::agent_api::capabilities(
-                true, false, true, false, false, false, false
+                true, false, true, false, false, true, false, false
             )
         );
     }

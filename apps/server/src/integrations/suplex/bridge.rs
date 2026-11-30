@@ -201,6 +201,21 @@ impl Bridge {
                 )
                 .await
             }
+            "suplex_update_project_delivery_defaults" => {
+                let (project_id, body) =
+                    super::project_delivery_defaults_arguments(args).map_err(invalid)?;
+                let body = serde_json::to_value(body).map_err(|error| error.to_string())?;
+                self.request(
+                    Method::PATCH,
+                    &format!(
+                        "/api/agent/projects/{}/delivery-defaults",
+                        encode(&project_id)
+                    ),
+                    Some(body),
+                    &[],
+                )
+                .await
+            }
             "suplex_list_tasks" => {
                 let parsed = super::list_arguments(args).map_err(invalid)?;
                 let mut fields = serde_json::to_value(&parsed)

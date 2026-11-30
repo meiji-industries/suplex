@@ -116,6 +116,12 @@
       "description": "Change a granted project's default Coordinator, Worker, or Alt Coordinator with its updatedAt and an idempotency key. It needs the administrator's project agents grant; without it every project answers 404 with project_agents_grant_required. Rejected profiles report root_profile_not_found, worker_profile_not_found, alt_profile_not_found, or profile_not_allowed with field, value, and reason."
     },
     {
+      "path": "/api/agent/projects/{projectId}/delivery-defaults",
+      "method": "PATCH",
+      "authentication": "agent credential",
+      "description": "Update a granted project's defaults for new tasks using its updatedAt and an idempotency key. The administrator must grant Change project delivery defaults. Omitted fields retain their values."
+    },
+    {
       "path": "/api/agent/tasks",
       "method": "GET",
       "authentication": "agent credential",

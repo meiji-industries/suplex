@@ -48,6 +48,7 @@ export function ExternalAgentsSection({
   onSetMovesGrant,
   onSetTranscriptsGrant,
   onSetProjectAgentsGrant,
+  onSetProjectDeliveryDefaultsGrant,
   onSetSystemHealthGrant,
   onSetApplyUpdateGrant,
   onRevokeAgent,
@@ -65,6 +66,7 @@ export function ExternalAgentsSection({
   onSetMovesGrant: (agent: ApiExternalAgent, granted: boolean) => Promise<void>;
   onSetTranscriptsGrant: (agent: ApiExternalAgent, granted: boolean) => Promise<void>;
   onSetProjectAgentsGrant: (agent: ApiExternalAgent, granted: boolean) => Promise<void>;
+  onSetProjectDeliveryDefaultsGrant: (agent: ApiExternalAgent, granted: boolean) => Promise<void>;
   onSetSystemHealthGrant: (agent: ApiExternalAgent, granted: boolean) => Promise<void>;
   onSetApplyUpdateGrant: (agent: ApiExternalAgent, granted: boolean) => Promise<void>;
   onRevokeAgent: (agent: ApiExternalAgent) => Promise<void>;
@@ -91,6 +93,7 @@ export function ExternalAgentsSection({
             const movesGrantedAt = agent.movesGrantedAt;
             const transcriptsGrantedAt = agent.transcriptsGrantedAt;
             const projectAgentsGrantedAt = agent.projectAgentsGrantedAt;
+            const projectDeliveryDefaultsGrantedAt = agent.projectDeliveryDefaultsGrantedAt;
             const systemHealthGrantedAt = agent.systemHealthGrantedAt;
             const applyUpdateGrantedAt = agent.applyUpdateGrantedAt;
             return (
@@ -235,6 +238,12 @@ export function ExternalAgentsSection({
                           onCheckedChange={(checked) => void onSetProjectAgentsGrant(agent, checked)}
                         >
                           Change project agents
+                        </DropdownMenuCheckboxItem>
+                        <DropdownMenuCheckboxItem
+                          checked={projectDeliveryDefaultsGrantedAt !== null && projectDeliveryDefaultsGrantedAt !== undefined}
+                          onCheckedChange={(checked) => void onSetProjectDeliveryDefaultsGrant(agent, checked)}
+                        >
+                          Change project delivery defaults
                         </DropdownMenuCheckboxItem>
                         <DropdownMenuItem
                           variant="destructive"

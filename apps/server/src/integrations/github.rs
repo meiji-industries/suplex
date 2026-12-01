@@ -192,6 +192,10 @@ pub fn use_installation(database_path: &Path) {
     let _ = CREDENTIAL_FILE.set(root.join("credentials/github-hosts.yml"));
 }
 
+pub(super) fn credentials_directory() -> Option<&'static Path> {
+    CREDENTIAL_FILE.get().and_then(|path| path.parent())
+}
+
 fn disconnected_path() -> AccessResult<PathBuf> {
     Ok(CREDENTIAL_FILE
         .get()
@@ -424,6 +428,7 @@ where
     Ok(Some(stored))
 }
 
+#[derive(Clone)]
 pub struct Access {
     client: Octocrab,
     token: Option<String>,
@@ -570,8 +575,24 @@ impl Access {
         settings.access(directory).await.map(Some)
     }
 
-    pub(crate) async fn for_repository(repository: &str) -> AccessResult<Self> {
-        if let Some(access) = Self::app_for_repository(repository).await? {
+    pub(super) async fn scoped_app(
+        company: Option<&str>,
+        repository: &str,
+    ) -> AccessResult<Option<Self>> {
+        if let Some(company) = company
+            && let Some(app) = super::company_github_app::CompanyApp::open(company)?
+            && let Some(access) = app.access(repository).await?
+        {
+            return Ok(Some(access));
+        }
+        Self::app_for_repository(repository).await
+    }
+
+    pub(crate) async fn for_repository(
+        company: Option<&str>,
+        repository: &str,
+    ) -> AccessResult<Self> {
+        if let Some(access) = Self::scoped_app(company, repository).await? {
             return Ok(access);
         }
         Self::load().await

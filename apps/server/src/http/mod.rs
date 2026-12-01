@@ -46,6 +46,7 @@ pub mod routes {
     pub mod avatars;
     pub mod billing;
     pub mod companies;
+    pub mod company_github_app;
     pub mod company_invitations;
     pub mod discovery;
     pub mod external_agent_administration;
@@ -254,6 +255,7 @@ pub fn router(state: AppState) -> Router {
         .merge(routes::agent_api::router())
         .merge(routes::companies::router())
         .merge(routes::github_auth::router())
+        .merge(routes::company_github_app::router())
         .merge(routes::github_triggers::router())
         .merge(routes::health::router())
         .merge(routes::local_endpoints::router())

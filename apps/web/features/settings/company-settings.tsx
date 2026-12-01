@@ -1,3 +1,4 @@
+import { CompanyGithubApp } from "./company-github-app.js";
 import { Alert, AlertDescription } from "../../components/ui/alert.js";
 import { Button } from "../../components/ui/button.js";
 import { Input } from "../../components/ui/input.js";
@@ -105,6 +106,7 @@ export function CompanySettingsView(): ReactElement {
         </SettingRow>
        </SettingsSection>
        {error ? <div className="mb-4 text-xs text-destructive"><Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert></div> : null}
+      <CompanyGithubApp key={company.id} companyId={company.id} />
       <SettingsSection title="Lifecycle">
         {company.status === "active" ? <SettingRow label="Pause company"><Button variant="outline" size="sm" onClick={() => void mutateStatus("paused")} disabled={busy !== ""}><Pause className="size-3.5" />{busy === "paused" ? "Pausing…" : "Pause company"}</Button></SettingRow> : null}
         {company.status === "paused" ? <SettingRow label="Reactivate company"><Button size="sm" onClick={() => void mutateStatus("active")} disabled={busy !== ""}><RotateCcw className="size-3.5" />{busy === "active" ? "Reactivating…" : "Reactivate company"}</Button></SettingRow> : null}

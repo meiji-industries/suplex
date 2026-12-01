@@ -43,9 +43,17 @@ pub struct Github {
     pub api: Option<(String, String)>,
     /// Git base URL that stands in for `https://github.com/`.
     pub git: Option<String>,
+    pub company: Option<String>,
 }
 
 impl Github {
+    pub fn for_company(&self, company: &str) -> Self {
+        Self {
+            company: Some(company.to_owned()),
+            ..self.clone()
+        }
+    }
+
     pub(super) async fn access(&self) -> AccessResult<Access> {
         match &self.api {
             Some((base, token)) => Access::for_api(base, Some(token.clone())),
@@ -56,7 +64,7 @@ impl Github {
     pub(super) async fn repository_access(&self, repository: &str) -> AccessResult<Access> {
         match &self.api {
             Some(_) => self.access().await,
-            None => Access::for_repository(repository).await,
+            None => Access::for_repository(self.company.as_deref(), repository).await,
         }
     }
 
@@ -1509,6 +1517,7 @@ mod tests {
         let github = Github {
             api: Some((base.clone(), "fixture-token".to_owned())),
             git: None,
+            company: None,
         };
 
         let inspected = inspect(&local, "main", "github", None).unwrap();

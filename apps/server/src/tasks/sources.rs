@@ -270,11 +270,16 @@ pub async fn discover(
     let bitbucket = bitbucket(project)?;
     let github = match bitbucket {
         Some(_) => None,
-        None => Github::load().await.ok(),
+        None => Github::load()
+            .await
+            .ok()
+            .map(|github| github.for_company(&project.company_id)),
     };
     let port = match bitbucket {
         Some(client) => Some(ReleasePort::Bitbucket(client)),
-        None => github.as_ref().map(ReleasePort::Github),
+        None => github
+            .as_ref()
+            .map(|client| ReleasePort::Github(std::borrow::Cow::Borrowed(client))),
     };
     match kind {
         "issue" => {
@@ -304,9 +309,12 @@ pub async fn discover(
         _ => {
             let path = project.repository_path.clone();
             let base = project.base_branch.clone();
-            let token = github
-                .as_ref()
-                .and_then(|github| github.token().map(str::to_owned));
+            let token = match (&github, project.repository.as_deref()) {
+                (Some(github), Some(repository)) => {
+                    github.token_for(repository).await.ok().flatten()
+                }
+                _ => None,
+            };
             let sources = tokio::task::spawn_blocking(move || {
                 remote_branches(Path::new(&path), &base, token.as_deref())
                     .map_err(|error| error.to_string())
@@ -345,7 +353,10 @@ pub async fn resolve(
         Some("issue") => {
             let github = match bitbucket {
                 Some(_) => None,
-                None => Github::load().await.ok(),
+                None => Github::load()
+                    .await
+                    .ok()
+                    .map(|github| github.for_company(&project.company_id)),
             };
             let (Some(repository), Some(github)) = (&project.repository, github) else {
                 return Err(failure(
@@ -375,14 +386,17 @@ pub async fn resolve(
             let port = match bitbucket {
                 Some(client) => ReleasePort::Bitbucket(client),
                 None => {
-                    github = Github::load().await.map_err(|_| {
-                        failure(
-                            "source-provider-unavailable",
-                            "The pull request provider is temporarily unavailable",
-                            503,
-                        )
-                    })?;
-                    ReleasePort::Github(&github)
+                    github = Github::load()
+                        .await
+                        .map_err(|_| {
+                            failure(
+                                "source-provider-unavailable",
+                                "The pull request provider is temporarily unavailable",
+                                503,
+                            )
+                        })?
+                        .for_company(&project.company_id);
+                    ReleasePort::Github(std::borrow::Cow::Borrowed(&github))
                 }
             };
             resolve_pull_request(repository, &project.base_branch, number, &port).await
@@ -390,11 +404,16 @@ pub async fn resolve(
         _ => {
             let branch = selector["branch"].as_str().unwrap_or("").to_owned();
             safe_branch(project, &branch)?;
-            let token = match bitbucket {
-                Some(_) => None,
-                None => Github::load().await.ok(),
-            }
-            .and_then(|github| github.token().map(str::to_owned));
+            let token = match (bitbucket, project.repository.as_deref()) {
+                (None, Some(repository)) => crate::integrations::github::Access::for_repository(
+                    Some(&project.company_id),
+                    repository,
+                )
+                .await
+                .ok()
+                .and_then(|access| access.token().map(str::to_owned)),
+                _ => None,
+            };
             let path = project.repository_path.clone();
             let fetched = branch.clone();
             let head = tokio::task::spawn_blocking(move || -> Result<String, git2::Error> {
@@ -462,9 +481,12 @@ pub async fn creation_source(
             if let Some(integration) = &project.integration {
                 configuration["integration"] = serde_json::to_value(integration)?;
             }
-            let tracker = IssueTracker::new(&issue_context::task_tracker(&configuration)?)
-                .await
-                .map_err(|error| error.to_string())?;
+            let tracker = IssueTracker::new(
+                &project.company_id,
+                &issue_context::task_tracker(&configuration)?,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
             Some(
                 tracker
                     .read(issue)
@@ -594,7 +616,7 @@ mod tests {
             crate::integrations::github::Access::for_api(&base, Some("test-token".into())).unwrap();
         let mut github = Github::new(access);
         github.retry_pauses.clear();
-        let port = ReleasePort::Github(&github);
+        let port = ReleasePort::Github(std::borrow::Cow::Borrowed(&github));
         assert_eq!(
             discover_pull_requests("owner/repo", "main", &port).await,
             json!({"available":false,"reason":"Pull requests are temporarily unavailable","sources":[]})

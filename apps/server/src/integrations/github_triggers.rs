@@ -1295,7 +1295,8 @@ pub async fn process_enabled_rules<D: Db>(
     };
     for rule in rules {
         // Each repository has its own retry state.
-        let _ = dispatch_rule(database, github, &rule, wake).await;
+        let github = github.clone().for_company(&rule.company_id);
+        let _ = dispatch_rule(database, &github, &rule, wake).await;
     }
 }
 
@@ -1315,13 +1316,14 @@ pub async fn process_changed_rules<D: Db>(
         let Ok(path) = labelled_change_path(&rule.repository_name, &rule.label) else {
             continue;
         };
+        let github = github.clone().for_company(&rule.company_id);
         let known = etags.get(&rule.id).map(String::as_str);
         if let Ok(Some(etag)) = github
             .changed_since(&path, known, "labelled pull request change check")
             .await
         {
             etags.insert(rule.id.clone(), etag);
-            let _ = dispatch_rule(database, github, &rule, wake).await;
+            let _ = dispatch_rule(database, &github, &rule, wake).await;
         }
     }
 }

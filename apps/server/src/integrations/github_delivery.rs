@@ -1101,10 +1101,12 @@ fn diagnostic(body: &str) -> String {
     redact_summary(&message)
 }
 
+#[derive(Clone)]
 pub struct Github {
     access: Access,
     rate_limits: Arc<RateLimits>,
     route_app: bool,
+    company: Option<String>,
     pub retry_pauses: Vec<Duration>,
 }
 
@@ -1114,6 +1116,7 @@ impl Github {
             rate_limits: RateLimits::shared(access.request_identity()),
             access,
             route_app: false,
+            company: None,
             retry_pauses: vec![Duration::from_secs(2), Duration::from_secs(6)],
         }
     }
@@ -1133,11 +1136,16 @@ impl Github {
         Ok(github)
     }
 
+    pub fn for_company(mut self, company: &str) -> Self {
+        self.company = Some(company.to_owned());
+        self
+    }
+
     async fn app_access(&self, repository: &str) -> GithubResult<Option<Access>> {
         if !self.route_app {
             return Ok(None);
         }
-        Access::app_for_repository(repository)
+        Access::scoped_app(self.company.as_deref(), repository)
             .await
             .map_err(|error| {
                 failure(
@@ -2102,40 +2110,44 @@ impl Github {
             unique.retain(|known| *known != identity);
             unique.push(identity);
         }
-        let pilot = if self.route_app {
-            Access::app_repository().map_err(|error| {
-                failure(
-                    "authentication-required",
-                    redact_summary(&error.to_string()),
-                )
-            })?
-        } else {
-            None
-        };
-        let (app, personal): (Vec<_>, Vec<_>) = unique
-            .iter()
-            .cloned()
-            .partition(|(repository, _)| pilot.as_deref() == Some(repository));
+        let mut by_repository = std::collections::HashMap::<&str, Option<Github>>::new();
+        let mut groups = std::collections::BTreeMap::<Option<&str>, Vec<&(String, u64)>>::new();
+        for entry in &unique {
+            let repository = entry.0.as_str();
+            if let std::collections::hash_map::Entry::Vacant(slot) = by_repository.entry(repository)
+            {
+                slot.insert(self.app_access(repository).await?.map(Self::new));
+            }
+            // An App token minted for one repository cannot read another.
+            let app_repository = by_repository[repository].as_ref().map(|_| repository);
+            groups.entry(app_repository).or_default().push(entry);
+        }
         let mut result = Vec::new();
-        for batch in app.chunks(50).chain(personal.chunks(50)) {
-            let app = self.app_access(&batch[0].0).await?.map(Self::new);
+        let mut batches = Vec::new();
+        for (repository, entries) in &groups {
+            for batch in entries.chunks(50) {
+                batches.push((*repository, batch));
+            }
+        }
+        for (repository, batch) in batches {
+            let client = repository
+                .and_then(|name| by_repository[name].as_ref())
+                .unwrap_or(self);
             let fields = batch
-                .iter()
-                .enumerate()
-                .map(|(index, (repository, number))| {
-                    let (owner, name) = repository.split_once('/').expect("validated");
-                    format!(
-                        "p{index}: repository(owner: {}, name: {}) {{ pullRequest(number: {number}) {{ number url headRefOid state mergedAt }} }}",
-                        json!(owner),
-                        json!(name)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
+            .iter()
+            .enumerate()
+            .map(|(index, (repository, number))| {
+                let (owner, name) = repository.split_once('/').expect("validated");
+                format!(
+                    "p{index}: repository(owner: {}, name: {}) {{ pullRequest(number: {number}) {{ number url headRefOid state mergedAt }} }}",
+                    json!(owner),
+                    json!(name)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
             let body = json!({"query": format!("query {{ {fields} }}")});
-            let reply = app
-                .as_ref()
-                .unwrap_or(self)
+            let reply = client
                 .send(
                     "POST",
                     "/graphql",
@@ -2197,7 +2209,7 @@ impl Github {
                 }));
             }
         }
-        if !app.is_empty() && !personal.is_empty() {
+        if groups.len() > 1 {
             result.sort_by_key(|value| {
                 unique.iter().position(|(repository, number)| {
                     value["repository"] == *repository && value["number"] == *number

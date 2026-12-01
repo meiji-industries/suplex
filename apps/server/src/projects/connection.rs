@@ -150,7 +150,9 @@ pub async fn check(
             "GitHub could not check the base branch. Try again.",
         ),
     };
-    if result.status == "connected" {
+    if result.status == "connected" && access.request_identity().starts_with("github-app:") {
+        result.method = "github_app";
+    } else if result.status == "connected" {
         match access.current_user_login().await {
             Ok(login) => result.login = Some(login),
             Err(_) => {
@@ -210,6 +212,7 @@ mod tests {
         let github = Github {
             api: Some((base, "fixture".into())),
             git: None,
+            company: None,
         };
         let path = root.to_str().unwrap();
         let connected = check(&github, path, Some("acme/renamed"), "main").await;
@@ -267,6 +270,7 @@ mod tests {
         let github = Github {
             api: None,
             git: None,
+            company: None,
         };
         let root = temporary("connection-checkout");
         let missing = root.join("missing");

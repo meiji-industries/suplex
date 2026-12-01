@@ -11,14 +11,14 @@ use super::github::{Access, AccessResult};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct Settings {
-    app_id: u64,
-    installation_id: u64,
+    pub(super) app_id: u64,
+    pub(super) installation_id: u64,
     pub(super) repository: String,
 }
 
 #[derive(Deserialize, Serialize)]
-struct Token {
-    token: String,
+pub(super) struct Token {
+    pub(super) token: String,
     expires_at: DateTime<Utc>,
 }
 
@@ -43,11 +43,11 @@ impl Settings {
         Ok(Some(settings))
     }
 
-    fn identity(&self) -> String {
+    pub(super) fn identity(&self) -> String {
         format!("github-app:{}:{}", self.app_id, self.installation_id)
     }
 
-    fn jwt(&self, pem: &str) -> AccessResult<String> {
+    pub(super) fn jwt(&self, pem: &str) -> AccessResult<String> {
         let key = RS256KeyPair::from_pem(pem).map_err(|_| "Invalid GitHub App RSA private key")?;
         let mut claims = Claims::create(JwtDuration::from_mins(8)).with_issuer(self.app_id);
         claims.issued_at = claims
@@ -64,10 +64,7 @@ impl Settings {
             .repository
             .split_once('/')
             .ok_or("Invalid GitHub App repository")?;
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(15))
-            .build()?;
+        let client = client()?;
         let jwt = self.jwt(&key)?;
         let installation = client
             .get(format!("{api}/repos/{owner}/{repository}/installation"))
@@ -84,14 +81,27 @@ impl Settings {
         {
             return Err("GitHub App is not installed on the configured repository".into());
         }
+        self.token(&client, api, &jwt, Some(repository)).await
+    }
+
+    pub(super) async fn token(
+        &self,
+        client: &reqwest::Client,
+        api: &str,
+        jwt: &str,
+        repository: Option<&str>,
+    ) -> AccessResult<Token> {
+        let body = repository.map_or_else(
+            || serde_json::json!({}),
+            |name| serde_json::json!({"repositories": [name]}),
+        );
         let response = client
             .post(format!(
                 "{api}/app/installations/{}/access_tokens",
                 self.installation_id
             ))
             .bearer_auth(jwt)
-            .header("User-Agent", "Suplex")
-            .json(&serde_json::json!({"repositories": [repository]}))
+            .json(&body)
             .send()
             .await?;
         if response.status() != reqwest::StatusCode::CREATED {
@@ -114,8 +124,22 @@ impl Settings {
     pub(super) async fn access(&self, directory: &Path) -> AccessResult<Access> {
         let _lock = super::github::credential_lock(&directory.join("github-app.lock")).await?;
         let path = directory.join("github-app-token.json");
+        self.cached(&path, async {
+            self.exchange(directory, "https://api.github.com")
+                .await
+                .map(Some)
+        })
+        .await?
+        .ok_or_else(|| "GitHub App is not installed on the configured repository".into())
+    }
+
+    pub(super) async fn cached(
+        &self,
+        path: &Path,
+        exchange: impl Future<Output = AccessResult<Option<Token>>>,
+    ) -> AccessResult<Option<Access>> {
         let identity = format!("{}:{}", self.identity(), self.repository);
-        let cached = crate::shared::fs::read_optional(&path)?
+        let cached = crate::shared::fs::read_optional(path)?
             .and_then(|raw| serde_json::from_str::<Cached>(&raw).ok())
             .filter(|cached| {
                 cached.identity == identity
@@ -125,16 +149,24 @@ impl Settings {
         let cached = match cached {
             Some(cached) => cached,
             None => {
-                let cached = Cached {
-                    identity,
-                    grant: self.exchange(directory, "https://api.github.com").await?,
+                let Some(grant) = exchange.await? else {
+                    return Ok(None);
                 };
-                crate::shared::fs::write_private(&path, &serde_json::to_vec(&cached)?)?;
+                let cached = Cached { identity, grant };
+                crate::shared::fs::write_private(path, &serde_json::to_vec(&cached)?)?;
                 cached
             }
         };
-        Access::for_app(cached.grant.token, self.identity())
+        Access::for_app(cached.grant.token, self.identity()).map(Some)
     }
+}
+
+pub(super) fn client() -> AccessResult<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent("Suplex")
+        .build()?)
 }
 
 #[cfg(test)]

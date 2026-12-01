@@ -720,6 +720,7 @@ pub async fn prepare_task_worktree(
             .to_owned(),
     };
     let token = crate::integrations::github::Access::for_repository(
+        rows.context["companyId"].as_str(),
         configuration["repository"].as_str().unwrap_or_default(),
     )
     .await

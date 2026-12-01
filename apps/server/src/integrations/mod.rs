@@ -1,4 +1,5 @@
 pub mod bitbucket;
+pub(crate) mod company_github_app;
 pub mod github;
 mod github_app;
 pub(crate) mod github_ci;

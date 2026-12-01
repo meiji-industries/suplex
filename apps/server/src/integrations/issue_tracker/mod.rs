@@ -185,7 +185,7 @@ pub enum IssueTracker {
 }
 
 impl IssueTracker {
-    pub async fn new(connection: &Value) -> TrackerResult<Self> {
+    pub async fn new(company: &str, connection: &Value) -> TrackerResult<Self> {
         match Connection::deserialize(connection)
             .unwrap_or_default()
             .kind
@@ -193,7 +193,7 @@ impl IssueTracker {
         {
             "github" => Ok(Self::Github(github::GithubTracker::new(
                 connection,
-                Some(Github::load().await?),
+                Some(Github::load().await?.for_company(company)),
             ))),
             "jira" => Ok(Self::Jira(jira::JiraTracker::new(connection))),
             "linear" => Ok(Self::Linear(linear::LinearTracker::new(connection))),

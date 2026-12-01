@@ -473,8 +473,10 @@ async fn require_open_source_pull_request(
     let Some((repository, number)) = source_pull_request(database, task_id)? else {
         return Ok(true);
     };
+    let company = super::repository::task_company(database, task_id)?;
     let pull = crate::integrations::github_delivery::Github::load()
         .await?
+        .for_company(&company)
         .get_pull_request(&repository, number)
         .await?;
     settle_source_pull_request(database, task_id, number, &pull.state)

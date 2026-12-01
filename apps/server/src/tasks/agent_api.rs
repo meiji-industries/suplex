@@ -1147,6 +1147,7 @@ async fn observe(
             };
         }
     };
+    let client = client.clone().for_company(&task.company_id);
     let configuration = &task.configuration;
     let number = task.pull_request.as_ref().map(|pull| pull.number);
     match client
@@ -2692,9 +2693,10 @@ pub async fn create(
         .map(|dependency| dependency.number)
         .collect::<Vec<_>>();
     let repository = pending.project.repository.clone().unwrap_or_default();
-    pending.pull_requests = pull_request_dependencies::observe(&repository, &numbers)
-        .await
-        .map_err(pull_request_unavailable)?;
+    pending.pull_requests =
+        pull_request_dependencies::observe(&pending.project.company_id, &repository, &numbers)
+            .await
+            .map_err(pull_request_unavailable)?;
     let captured = super::creation::capture(
         state,
         &pending.project,

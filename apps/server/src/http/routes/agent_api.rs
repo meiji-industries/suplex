@@ -1183,7 +1183,12 @@ async fn dependencies(
         .iter()
         .map(|dependency| dependency.number)
         .collect::<Vec<_>>();
-    let observed = crate::tasks::pull_request_dependencies::observe(&repository, &numbers).await;
+    let observed = crate::tasks::pull_request_dependencies::observe(
+        &principal.company_id,
+        &repository,
+        &numbers,
+    )
+    .await;
     let result = match observed {
         Err(rejection) => Err(agent_api::pull_request_unavailable(rejection)),
         Ok(pull_requests) => state.with_database(|database| {

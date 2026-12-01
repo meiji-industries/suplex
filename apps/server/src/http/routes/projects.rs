@@ -89,7 +89,7 @@ async fn repository_status(
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(20),
         crate::projects::connection::check(
-            &state.project_github,
+            &state.project_github.for_company(&project.company_id),
             &project.repository_path,
             project.repository.as_deref(),
             &project.base_branch,
@@ -164,7 +164,7 @@ async fn issues(
         return with_cookies(axum::Json(json!({"issues": []})).into_response(), cookies);
     }
     let found = async {
-        crate::integrations::issue_tracker::IssueTracker::new(&tracker)
+        crate::integrations::issue_tracker::IssueTracker::new(&project.company_id, &tracker)
             .await?
             .search(&query)
             .await

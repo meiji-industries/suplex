@@ -89,8 +89,12 @@ pub async fn run(command: &str, arguments: &[String]) -> CliResult {
                 .ok_or("Pull request number must be positive")?;
             let installation = Installation::load()?;
             crate::integrations::github::use_installation(&installation.database);
-            crate::integrations::github_ci::print_failures(&std::env::current_dir()?, number)
-                .await?;
+            crate::integrations::github_ci::print_failures(
+                &installation.database,
+                &std::env::current_dir()?,
+                number,
+            )
+            .await?;
             Ok(0)
         }
         "github-app" => {

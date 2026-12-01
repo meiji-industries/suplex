@@ -108,9 +108,53 @@ async fn log_excerpt(client: &reqwest::Client, url: &str, token: &str) -> Access
     })
 }
 
-pub(crate) async fn print_failures(directory: &Path, number: u64) -> AccessResult<()> {
+fn worktree_company(database_path: &Path, directory: &Path) -> AccessResult<Option<String>> {
+    use crate::platform::database::{OpenMode, SuplexDatabase};
+    if !database_path.is_file() {
+        return Ok(None);
+    }
+    let checkout = git2::Repository::discover(directory)?;
+    let Some(worktree) = checkout.workdir() else {
+        return Ok(None);
+    };
+    let canonical = worktree.canonicalize()?;
+    let db = SuplexDatabase::open(database_path, OpenMode::ReadOnly)?;
+    // Use the recorded worktree, never the remote name alone. A repository
+    // can belong to projects in multiple companies on the same host.
+    let mut query = db.connection().prepare(
+        "SELECT DISTINCT t.company_id, json_extract(c.worktree_json, '$.path')
+         FROM suplex_task_controls c JOIN suplex_tasks t ON t.id = c.task_id
+         WHERE c.worktree_json IS NOT NULL AND t.archived_at IS NULL",
+    )?;
+    let mut companies = std::collections::BTreeSet::new();
+    for row in query.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })? {
+        let (company, path) = row?;
+        if path
+            .and_then(|path| Path::new(&path).canonicalize().ok())
+            .is_some_and(|path| path == canonical)
+        {
+            companies.insert(company);
+        }
+    }
+    Ok(if companies.len() == 1 {
+        companies.pop_first()
+    } else {
+        None
+    })
+}
+
+pub(crate) async fn print_failures(
+    database_path: &Path,
+    directory: &Path,
+    number: u64,
+) -> AccessResult<()> {
     let repository = remote_repository(directory)?;
-    let github = Github::load().await?;
+    let mut github = Github::load().await?;
+    if let Some(company) = worktree_company(database_path, directory)? {
+        github = github.for_company(&company);
+    }
     let pull = github.get_pull_request(&repository, number).await?;
     let head = pull.head_sha;
     let route = format!("/repos/{repository}/actions");

@@ -162,6 +162,7 @@ pub fn root_observation_rows(
     let context = json_rows(
         database,
         r#"SELECT json_object(
+            'companyId',company_id,
             'configuration',json(configuration_json),
             'images',json(COALESCE((
                 SELECT json_group_array(json_object('artifactId',id,'filename',filename))

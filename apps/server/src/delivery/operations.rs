@@ -578,12 +578,17 @@ impl DeliveryOperations {
         {
             return Ok(ReleasePort::Bitbucket(client));
         }
-        Ok(ReleasePort::Github(
-            self.github
-                .get_or_try_init(Github::load)
-                .await
-                .map_err(Box::new)?,
-        ))
+        let github = self
+            .github
+            .get_or_try_init(Github::load)
+            .await
+            .map_err(Box::new)?;
+        let company = context["companyId"]
+            .as_str()
+            .ok_or("Task company is missing")?;
+        Ok(ReleasePort::Github(std::borrow::Cow::Owned(
+            github.clone().for_company(company),
+        )))
     }
 
     pub fn recheck(&self, recheck: &Recheck<'_>) -> DatabaseResult<()> {

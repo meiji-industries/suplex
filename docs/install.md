@@ -239,6 +239,16 @@ Sign in the GitHub CLI with `gh auth login -s workflow`, or add the scope with
 `gh auth refresh -h github.com -s workflow`.
 Suplex does not copy provider credentials into task records.
 
+### Connect a company GitHub App
+
+In Suplex, open Company Settings, enter the GitHub organization login in the
+GitHub App section, and select **Add GitHub App**. Approve the App on GitHub,
+install it on the organization, and select the repositories Suplex can access.
+Suplex verifies the installation when you return and stores its private key on
+the host. Company projects share the App's API quota for the selected
+repositories. Select **Open GitHub** to change repository access. Select
+**Remove connection** to return the company to its previous GitHub credential.
+
 ### Pilot a customer-owned GitHub App
 
 An installation access token gives Suplex a separate GitHub API quota. To try

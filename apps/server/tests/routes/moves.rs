@@ -405,6 +405,7 @@ mod tests {
             .with_project_github(crate::projects::git::Github {
                 api: Some(("https://api.github.com".into(), "fixture-token".into())),
                 git: None,
+            company: None,
             });
         let now = Utc::now();
         let (admin, company_id) = state.with_database(|database| {

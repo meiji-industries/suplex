@@ -10302,7 +10302,7 @@
       "post": {
         "operationId": "commandAgentApiTask",
         "summary": "Apply an authorized task lifecycle command",
-        "description": "A paired agent can command tasks in its granted projects, including GitHub label trigger tasks. Every command requires the current task revision and an idempotency key. A change to only updatedAt or delivery does not make a revision stale. answer_human_question also needs questionId and exactly one of optionId or answer. It fails with answer_grant_required until an administrator grants the agent permission, with question_stale for an old questionId, with task_not_waiting when the task has no question, and with human_decision_required for a task limit decision or command cleanup. start_task queues a manual backlog task: it starts now when every prerequisite is complete and never bypasses one. move_to_front puts a queued task ahead of other queued tasks without bypassing prerequisites or concurrency limits. Each later promotion takes the front position. disarm_task returns a queued task to the manual backlog. taskCommands lists exactly the lifecycle commands accepted by suplex_command_task. autonomousCommands also includes task creation and, when enabled, runtime delivery commands. A paired agent can answer a task's Coordinator question with answer_human_question only after an administrator lets it answer on their behalf. Task limit decisions and command cleanup confirmations stay with a person. The runtime API exposes delivery and merge commands only when capabilities reports them. Suplex can perform delivery for a task's configured target, including a merge after review, without an agent command.",
+        "description": "A paired agent can command tasks in its granted projects, including GitHub label trigger tasks. Every command requires the current task revision and an idempotency key. A change to only updatedAt or delivery does not make a revision stale. answer_human_question also needs questionId and exactly one of optionId or answer. It fails with answer_grant_required until an administrator grants the agent permission, with question_stale for an old questionId, with task_not_waiting when the task has no question, and with human_decision_required for a task limit decision or command cleanup. start_task queues a manual backlog task: it starts now when every prerequisite is complete and never bypasses one. move_to_front puts a queued task ahead of other queued tasks without bypassing prerequisites or concurrency limits. Each later promotion takes the front position. disarm_task returns a queued task to the manual backlog. taskCommands lists exactly the lifecycle commands accepted by suplex_command_task. autonomousCommands also includes task creation and, when enabled, runtime delivery commands. A paired agent can answer a task's Coordinator question with answer_human_question only after an administrator lets it answer on their behalf. Task limit decisions and command cleanup confirmations stay with a person. The runtime API exposes delivery and merge commands only when capabilities reports them. Suplex can perform delivery for a task's configured target, including a merge after review, without an agent command. A command outside the task's permittedCommands returns 409 illegal_command with command, taskStatus, archived, and permittedCommands. Do not send the refused command again: choose a command from permittedCommands, or report the refusal to the person.",
         "security": [
           {
             "AgentApiBearer": []
@@ -11445,6 +11445,46 @@
                         },
                         "reason": {
                           "type": "string"
+                        },
+                        "command": {
+                          "type": "string",
+                          "description": "The refused command. Every illegal_command refusal names it.",
+                          "enum": [
+                            "start_task",
+                            "move_to_front",
+                            "force_start",
+                            "disarm_task",
+                            "cancel_task",
+                            "archive_task",
+                            "unarchive_task",
+                            "duplicate_task",
+                            "send_task_note",
+                            "recheck_delivery_wait",
+                            "answer_human_question"
+                          ]
+                        },
+                        "taskStatus": {
+                          "type": "string",
+                          "description": "The task status that the command was refused for, when the task does not list the command in permittedCommands.",
+                          "enum": [
+                            "backlog",
+                            "queued",
+                            "active",
+                            "waiting_human",
+                            "cancelled",
+                            "delivered"
+                          ]
+                        },
+                        "archived": {
+                          "type": "boolean",
+                          "description": "Whether the task is archived, with taskStatus."
+                        },
+                        "permittedCommands": {
+                          "type": "array",
+                          "description": "The commands the task permits now, with taskStatus. Choose one of them or report the refusal; do not send the refused command again.",
+                          "items": {
+                            "type": "string"
+                          }
                         },
                         "findings": {
                           "type": "array",

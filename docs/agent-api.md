@@ -426,6 +426,28 @@ runtime API exposes delivery and merge commands only when capabilities reports
 them. Suplex can perform a task's configured delivery, including a merge after
 review, without an agent command.
 
+Every `illegal_command` refusal from this route names the refused `command`.
+A command outside `permittedCommands` also returns the task's `taskStatus`,
+`archived`, and current `permittedCommands`, and its `error` names the command,
+the state, and the permitted commands:
+
+```json
+{
+  "error": "start_task is not permitted for a task with status active. Permitted commands: cancel_task, duplicate_task, send_task_note. Do not send start_task again; choose a permitted command or report this to the person.",
+  "code": "illegal_command",
+  "command": "start_task",
+  "taskStatus": "active",
+  "archived": false,
+  "permittedCommands": ["cancel_task", "duplicate_task", "send_task_note"]
+}
+```
+
+Do not send a refused command again: the same command in the same state fails
+again. Choose a command from `permittedCommands`, or read the task again, or
+report the refusal to the person. A refusal writes no receipt and no audit
+event. A stale `revision` returns `412 revision_stale` before legality is
+checked.
+
 `move_to_front` promotes a queued task ahead of other queued tasks. A later
 promotion takes the front position. It keeps the task queued and does not
 bypass prerequisites or project and plan limits. Task reads include

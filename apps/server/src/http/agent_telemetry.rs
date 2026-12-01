@@ -3,8 +3,9 @@
 //! `suplex-mcp/<version>` client header. A handler names the authenticated
 //! agent with [`authenticated`]; this layer records what the response shows.
 //! It reads only the method, the matched route template, the status, the
-//! client header shape, and the response `code`. Recording never changes the
-//! response.
+//! client header shape, and the response `code`. On the task commands route,
+//! [`task_command`] and [`task_state`] also name the allowlisted command and the
+//! state of the task it read. Recording never changes the response.
 
 use std::cell::RefCell;
 
@@ -31,19 +32,58 @@ struct Agent {
     profile_id: Option<String>,
 }
 
+/// The command a task commands request sent and the task state it read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TaskCommand {
+    command: Option<&'static str>,
+    task_status: Option<&'static str>,
+    task_archived: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Context {
+    agent: Option<Agent>,
+    task_command: TaskCommand,
+}
+
 tokio::task_local! {
-    static AGENT: RefCell<Option<Agent>>;
+    static CONTEXT: RefCell<Context>;
 }
 
 /// Names the agent that this request authenticated as, for the events of this request.
 pub(crate) fn authenticated(agent_id: &str, company_id: &str, profile_id: Option<&str>) {
-    let _ = AGENT.try_with(|agent| {
-        *agent.borrow_mut() = Some(Agent {
+    let _ = CONTEXT.try_with(|context| {
+        context.borrow_mut().agent = Some(Agent {
             agent_id: agent_id.to_owned(),
             company_id: company_id.to_owned(),
             profile_id: profile_id.map(str::to_owned),
         });
     });
+}
+
+/// Names the command that a task commands request sent: a `TASK_COMMANDS`
+/// value, or `other` for any other text.
+pub(crate) fn task_command(command: &str) {
+    let _ = CONTEXT.try_with(|context| {
+        context.borrow_mut().task_command.command = Some(agent::task_command(command));
+    });
+}
+
+/// Names the state of the task that a task command read.
+pub(crate) fn task_state(status: crate::tasks::control::TaskStatus, archived: bool) {
+    let _ = CONTEXT.try_with(|context| {
+        let mut context = context.borrow_mut();
+        context.task_command.task_status = Some(status.as_str());
+        context.task_command.task_archived = Some(archived);
+    });
+}
+
+/// The task commands route template of each agent API prefix.
+fn commands_route(route: &str) -> bool {
+    matches!(
+        route,
+        "/api/agent/tasks/{task_id}/commands" | "/api/hermes/tasks/{task_id}/commands"
+    )
 }
 
 const PAIRING_ROUTES: [&str; 4] = [
@@ -99,13 +139,18 @@ pub(crate) async fn observe(
             .map(MatchedPath::as_str),
     );
     let cli_version = agent::client_version(user_agent.as_deref());
-    let (response, identity) = AGENT
-        .scope(RefCell::new(None), async move {
+    let (response, context) = CONTEXT
+        .scope(RefCell::new(Context::default()), async move {
             let response = next.run(request).await;
-            let identity = AGENT.with(|agent| agent.borrow().clone());
-            (response, identity)
+            let context = CONTEXT.with(|context| context.borrow().clone());
+            (response, context)
         })
         .await;
+    let task_command = if commands_route(&route) {
+        context.task_command
+    } else {
+        TaskCommand::default()
+    };
     let status = response.status().as_u16();
     // Only a body known to be small is read, so the response always reaches the client whole.
     let small = response
@@ -132,7 +177,8 @@ pub(crate) async fn observe(
         status,
         code: agent::error_code(code.as_deref()),
         cli_version,
-        agent: identity,
+        task_command,
+        agent: context.agent,
     };
     if observation.worth_recording() {
         state.with_database(|database| observation.record(database));
@@ -147,6 +193,7 @@ struct Observation {
     status: u16,
     code: &'static str,
     cli_version: Option<String>,
+    task_command: TaskCommand,
     agent: Option<Agent>,
 }
 
@@ -249,13 +296,37 @@ impl Observation {
         if let Some(version) = &self.cli_version {
             properties.insert("cli_version".into(), json!(version));
         }
+        let task_command = self.task_command;
+        if let Some(command) = task_command.command {
+            properties.insert("command".into(), json!(command));
+        }
+        if let Some(status) = task_command.task_status {
+            properties.insert("task_status".into(), json!(status));
+        }
+        if let Some(archived) = task_command.task_archived {
+            properties.insert("task_archived".into(), json!(archived));
+        }
+        // Each refused command and task state is its own event within the hour.
+        let command_key = task_command.command.map_or_else(String::new, |command| {
+            format!(
+                ":{command}:{}:{}",
+                task_command.task_status.unwrap_or("unread"),
+                task_command
+                    .task_archived
+                    .map_or("unread", |archived| if archived {
+                        "archived"
+                    } else {
+                        "open"
+                    })
+            )
+        });
         agent::record(
             database,
             "agent_request_failed",
             company_id,
             properties,
             &format!(
-                "agent_request_failed:{}:{}:{}:{}:{}:{agent_key}:{hour}",
+                "agent_request_failed:{}:{}:{}:{}:{}{command_key}:{agent_key}:{hour}",
                 self.surface.as_str(),
                 self.method,
                 self.route,

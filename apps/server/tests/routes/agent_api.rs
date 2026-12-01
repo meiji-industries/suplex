@@ -1871,6 +1871,103 @@ pub(crate) mod tests {
         assert_eq!(serde_json::from_str::<Value>(&queues[0]).unwrap()["projectConcurrencyLimited"], true);
     }
 
+    /// An unpermitted command names itself, the task state, and the permitted
+    /// commands, changes nothing, and is counted with allowlisted values only.
+    #[tokio::test]
+    async fn an_unpermitted_command_names_the_task_state_and_the_permitted_commands() {
+        let agent = &agent().await;
+        let task = agent.create("Refusal target", "refusal-001").await;
+        let id = task["id"].as_str().unwrap().to_owned();
+        let path = format!("/api/agent/tasks/{id}/commands");
+        let command = |body: Value| agent.call(reqwest::Method::POST, &path, Some(body));
+        let effects = || -> (i64, i64, i64) {
+            agent.server.state.with_database(|database| database.connection().query_row(
+                "SELECT command_revision, (SELECT COUNT(*) FROM suplex_hermes_task_command_receipts WHERE task_id = ?1), (SELECT COUNT(*) FROM suplex_audit_events WHERE actor_agent_id = ?2) FROM suplex_tasks WHERE id = ?1",
+                params![id, agent.agent_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).unwrap())
+        };
+        let (status, started) = command(json!({"command": "start_task", "revision": task["revision"], "idempotencyKey": "refusal-start"})).await;
+        assert_eq!((status, started["status"].as_str()), (200, Some("active")), "{started}");
+        telemetry_sent(agent);
+
+        let before = effects();
+        let (status, refused) = command(json!({"command": "start_task", "revision": started["revision"], "idempotencyKey": "refusal-again"})).await;
+        assert_eq!(status, 409, "{refused}");
+        assert_eq!(refused["code"], "illegal_command");
+        assert_eq!(refused["command"], "start_task");
+        assert_eq!(refused["taskStatus"], "active");
+        assert_eq!(refused["archived"], false);
+        assert_eq!(refused["permittedCommands"], started["permittedCommands"]);
+        assert_eq!(refused["permittedCommands"], json!(["cancel_task", "duplicate_task", "send_task_note"]));
+        assert_eq!(
+            refused["error"],
+            "start_task is not permitted for a task with status active. Permitted commands: cancel_task, duplicate_task, send_task_note. Do not send start_task again; choose a permitted command or report this to the person."
+        );
+        assert_eq!(effects(), before, "a refusal writes no revision, receipt, or audit event");
+        // A stale revision is refused before legality.
+        let (status, stale) = command(json!({"command": "start_task", "revision": task["revision"], "idempotencyKey": "refusal-stale"})).await;
+        assert_eq!((status, stale["code"].as_str()), (412, Some("revision_stale")), "{stale}");
+        assert_eq!(effects(), before);
+
+        let (status, cancelled) = command(json!({"command": "cancel_task", "revision": started["revision"], "idempotencyKey": "refusal-cancel"})).await;
+        assert_eq!((status, cancelled["status"].as_str()), (200, Some("cancelled")), "{cancelled}");
+        let before = effects();
+        let (status, refused) = command(json!({"command": "send_task_note", "revision": cancelled["revision"], "idempotencyKey": "refusal-note", "note": "Too late"})).await;
+        assert_eq!(status, 409, "{refused}");
+        assert_eq!(refused["code"], "illegal_command");
+        assert_eq!(refused["command"], "send_task_note");
+        assert_eq!(refused["taskStatus"], "cancelled");
+        assert_eq!(refused["archived"], false);
+        assert_eq!(refused["permittedCommands"], json!(["archive_task", "duplicate_task"]));
+        assert!(refused["error"].as_str().unwrap().starts_with("send_task_note is not permitted for a task with status cancelled."), "{refused}");
+        assert_eq!(effects(), before);
+        // Another refused command in the same state and hour is its own event.
+        let (status, _) = command(json!({"command": "force_start", "revision": cancelled["revision"], "idempotencyKey": "refusal-force"})).await;
+        assert_eq!(status, 409);
+        // A command outside the contract fails validation and reaches telemetry only as `other`.
+        let (status, _) = command(json!({"command": "start_task_for_ada_secret", "revision": cancelled["revision"], "idempotencyKey": "refusal-unknown"})).await;
+        assert_eq!(status, 400);
+        let (status, _) = agent.call(reqwest::Method::GET, "/api/agent/tasks/task_missing", None).await;
+        assert_eq!(status, 404);
+
+        let sent = telemetry_sent(agent);
+        let failed = sent
+            .iter()
+            .filter(|event| event["event"] == "agent_request_failed")
+            .map(|event| &event["properties"])
+            .collect::<Vec<_>>();
+        let on_commands = |command: &str, status: u16| {
+            failed
+                .iter()
+                .find(|properties| properties["command"] == command && properties["status"] == status)
+                .unwrap_or_else(|| panic!("{command} {status} in {failed:?}"))
+        };
+        let illegal = on_commands("start_task", 409);
+        assert_eq!(illegal["http_route"], "/api/agent/tasks/{task_id}/commands");
+        assert_eq!(illegal["error_code"], "illegal_command");
+        assert_eq!((&illegal["task_status"], &illegal["task_archived"]), (&json!("active"), &json!(false)));
+        let stale = on_commands("start_task", 412);
+        assert_eq!((&stale["task_status"], &stale["error_code"]), (&json!("active"), &json!("revision_stale")));
+        let note = on_commands("send_task_note", 409);
+        assert_eq!((&note["task_status"], &note["task_archived"]), (&json!("cancelled"), &json!(false)));
+        assert_eq!(on_commands("force_start", 409)["task_status"], "cancelled");
+        let unknown = on_commands("other", 400);
+        assert!(unknown.get("task_status").is_none() && unknown.get("task_archived").is_none(), "{unknown}");
+        let read = failed
+            .iter()
+            .find(|properties| properties["http_route"] == "/api/agent/tasks/{task_id}")
+            .unwrap();
+        for property in ["command", "task_status", "task_archived"] {
+            assert!(read.get(property).is_none(), "{property} on {read}");
+        }
+        assert_eq!(failed.len(), 6, "{failed:?}");
+        let text = serde_json::to_string(&failed).unwrap();
+        for leak in ["secret", "Too late", "Refusal target", id.as_str()] {
+            assert!(!text.contains(leak), "{leak} in {text}");
+        }
+    }
+
     #[tokio::test]
     async fn dependencies_are_replaced_previewed_and_reject_cycles_and_foreign_tasks() {
         let agent = agent().await;

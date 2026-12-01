@@ -1097,6 +1097,13 @@ async fn command(
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let body = attempt!(parsed_body(&headers, body, true));
+    if let Some(command) = body
+        .as_ref()
+        .and_then(|body| body.get("command"))
+        .and_then(Value::as_str)
+    {
+        crate::http::agent_telemetry::task_command(command);
+    }
     let principal = attempt!(bearer(&state, &headers, true));
     let id = attempt!(task_id(&id, true));
     let request = attempt!(validated(

@@ -158,7 +158,7 @@
       "path": "/api/agent/tasks/{taskId}/commands",
       "method": "POST",
       "authentication": "agent credential",
-      "description": "Apply one lifecycle command with the current revision and an idempotency key. start_task queues a task and disarm_task returns it to the manual backlog."
+      "description": "Apply one lifecycle command with the current revision and an idempotency key. start_task queues a task and disarm_task returns it to the manual backlog. A command outside permittedCommands returns 409 illegal_command with the permitted commands; do not send it again."
     }
   ],
   "administration": {

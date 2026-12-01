@@ -150,7 +150,7 @@ pub async fn check(
             "GitHub could not check the base branch. Try again.",
         ),
     };
-    if result.status == "connected" && access.request_identity().starts_with("github-app:") {
+    if result.status == "connected" && access.is_app() {
         result.method = "github_app";
     } else if result.status == "connected" {
         match access.current_user_login().await {

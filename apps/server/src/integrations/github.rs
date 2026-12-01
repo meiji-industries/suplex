@@ -704,6 +704,10 @@ impl Access {
         &self.client
     }
 
+    pub(crate) fn is_app(&self) -> bool {
+        self.request_identity.starts_with("github-app:")
+    }
+
     pub(crate) fn request_identity(&self) -> &str {
         &self.request_identity
     }

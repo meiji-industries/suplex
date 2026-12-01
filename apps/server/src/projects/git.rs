@@ -135,6 +135,32 @@ const GITHUB_TOKEN_HELPER_CONFIG: &str = concat!(
     r#"!f() { if test "$1" = get; then printf 'username=x-access-token\npassword=%s\n' "$SUPLEX_GIT_TOKEN"; fi; }; f"#
 );
 
+fn configure_git_token(command: &mut Command, token: &str) {
+    // Both GitHub installation token formats start with ghs_. In an App
+    // operation, existing credential helpers or an SSH origin would otherwise
+    // use the host's GitHub user instead of the selected App.
+    if token.starts_with("ghs_") {
+        command.args([
+            "-c",
+            "credential.helper=",
+            "-c",
+            "http.https://github.com/.followRedirects=false",
+        ]);
+        for prefix in [
+            "git@github.com:",
+            "ssh://git@github.com/",
+            "ssh://git@github.com:22/",
+        ] {
+            command
+                .arg("-c")
+                .arg(format!("url.https://github.com/.insteadOf={prefix}"));
+        }
+    }
+    command
+        .args(["-c", GITHUB_TOKEN_HELPER_CONFIG])
+        .env("SUPLEX_GIT_TOKEN", token);
+}
+
 /// Run `git` with the machine's credentials, then the GitHub token. Prompts
 /// are off so a missing credential fails at once. Failure becomes a `git2::Error`. The Root MCP
 /// server runs delivery inside the agent environment, where `git` on PATH is
@@ -143,9 +169,7 @@ fn run_git(args: &[&str], token: Option<&str>) -> Result<(), git2::Error> {
     let git = std::env::var_os("SUPLEX_GIT_REAL_BIN").unwrap_or_else(|| "git".into());
     let mut command = Command::new(git);
     if let Some(token) = token {
-        command
-            .args(["-c", GITHUB_TOKEN_HELPER_CONFIG])
-            .env("SUPLEX_GIT_TOKEN", token);
+        configure_git_token(&mut command, token);
     }
     let output = command
         .args(args)
@@ -910,7 +934,8 @@ pub async fn verify_github(access: Option<&Access>, repository: &str) -> Result<
     let access = access
         .filter(|access| access.token().is_some())
         .ok_or_else(|| failure("github-auth-unavailable"))?;
-    access
+    if !access.is_app() {
+        access
         .current_user_login()
         .await
         .map_err(|error| {
@@ -920,6 +945,7 @@ pub async fn verify_github(access: Option<&Access>, repository: &str) -> Result<
                 "github-repository-unavailable"
             })
         })?;
+    }
     let value: serde_json::Value = access
         .client()
         .get(format!("/repos/{repository}"), None::<&()>)
@@ -1069,6 +1095,24 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{fixtures::*, *};
+
+    #[test]
+    fn installation_git_operations_use_https_and_override_personal_helpers() {
+        let mut app = Command::new("git");
+        configure_git_token(&mut app, "ghs_fixture");
+        let args = app.get_args().collect::<Vec<_>>();
+        assert_eq!(args[1], "credential.helper=");
+        assert!(args.contains(&std::ffi::OsStr::new(
+            "url.https://github.com/.insteadOf=git@github.com:"
+        )));
+        assert_eq!(
+            args.last().copied(),
+            Some(std::ffi::OsStr::new(GITHUB_TOKEN_HELPER_CONFIG))
+        );
+        let mut personal = Command::new("git");
+        configure_git_token(&mut personal, "ghp_fixture");
+        assert_eq!(personal.get_args().count(), 2);
+    }
 
     #[test]
     fn a_workflow_scope_rejection_outranks_the_last_stderr_line() {

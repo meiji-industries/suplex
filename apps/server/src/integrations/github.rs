@@ -192,6 +192,10 @@ pub fn use_installation(database_path: &Path) {
     let _ = CREDENTIAL_FILE.set(root.join("credentials/github-hosts.yml"));
 }
 
+pub(super) fn credentials_directory() -> Option<&'static Path> {
+    CREDENTIAL_FILE.get().and_then(|path| path.parent())
+}
+
 fn disconnected_path() -> AccessResult<PathBuf> {
     Ok(CREDENTIAL_FILE
         .get()
@@ -424,11 +428,13 @@ where
     Ok(Some(stored))
 }
 
+#[derive(Clone)]
 pub struct Access {
     client: Octocrab,
     token: Option<String>,
     source: CredentialSource,
     request_identity: String,
+    bot_login: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -570,17 +576,44 @@ impl Access {
         settings.access(directory).await.map(Some)
     }
 
-    pub(crate) async fn for_repository(repository: &str) -> AccessResult<Self> {
-        if let Some(access) = Self::app_for_repository(repository).await? {
+    pub(super) async fn scoped_app(
+        company: Option<&str>,
+        repository: &str,
+    ) -> AccessResult<Option<Self>> {
+        if let Some(company) = company.filter(|company| !company.is_empty())
+            && let Some(app) = super::company_github_app::CompanyApp::open(company)?
+            && let Some(access) = app.access(repository).await?
+        {
+            return Ok(Some(access));
+        }
+        Self::app_for_repository(repository).await
+    }
+
+    pub(crate) async fn for_repository(
+        company: Option<&str>,
+        repository: &str,
+    ) -> AccessResult<Self> {
+        if let Some(access) = Self::scoped_app(company, repository).await? {
             return Ok(access);
         }
         Self::load().await
     }
 
-    pub(super) fn for_app(token: String, request_identity: String) -> AccessResult<Self> {
+    pub(super) fn for_app(
+        token: String,
+        request_identity: String,
+        bot_login: Option<String>,
+    ) -> AccessResult<Self> {
         let mut access = Self::for_api("https://api.github.com", Some(token))?;
         access.request_identity = request_identity;
+        access.bot_login = bot_login;
         Ok(access)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_bot_login(mut self, login: impl Into<String>) -> Self {
+        self.bot_login = Some(login.into());
+        self
     }
 
     pub async fn load() -> AccessResult<Self> {
@@ -672,6 +705,7 @@ impl Access {
             ),
             token,
             source: CredentialSource::None,
+            bot_login: None,
         })
     }
 
@@ -681,6 +715,14 @@ impl Access {
 
     pub(crate) fn client(&self) -> &Octocrab {
         &self.client
+    }
+
+    pub(crate) fn is_app(&self) -> bool {
+        self.request_identity.starts_with("github-app:")
+    }
+
+    pub(crate) fn bot_login(&self) -> Option<&str> {
+        self.bot_login.as_deref()
     }
 
     pub(crate) fn request_identity(&self) -> &str {

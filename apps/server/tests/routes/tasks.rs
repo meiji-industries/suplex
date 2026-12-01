@@ -164,6 +164,7 @@ mod tests {
         let github = git::Github {
             api: Some(("https://api.github.com".into(), "fixture-token".into())),
             git: None,
+            company: None,
         };
         assert_eq!(
             git::capture_local_task_heads(&github, &local, "main", "github")

@@ -761,6 +761,14 @@ pub(crate) fn list_active(
     list_items(statement.query([company_id])?)
 }
 
+pub(crate) fn task_company(database: &SuplexDatabase, task_id: &str) -> DatabaseResult<String> {
+    Ok(database.connection().query_row(
+        "SELECT company_id FROM suplex_tasks WHERE id = ?1",
+        [task_id],
+        |row| row.get(0),
+    )?)
+}
+
 /// The authorized task's company and its current worktree path.
 pub(crate) fn task_worktree(
     database: &SuplexDatabase,

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::git::{Github, github_status, repository_coordinate, valid_repository};
-use crate::integrations::github::Access;
+use crate::integrations::{company_github_app::CompanyGithubAppReference, github::Access};
 
 crate::shared::wire_enum! {
     pub enum CheckoutStatus {
@@ -20,6 +20,7 @@ pub struct ConnectionStatus {
     pub checkout: CheckoutStatus,
     pub origin_repository: Option<String>,
     pub login: Option<String>,
+    pub company_github_app: Option<CompanyGithubAppReference>,
 }
 
 #[derive(Deserialize)]
@@ -56,6 +57,7 @@ pub async fn check(
         checkout: CheckoutStatus::Ready,
         origin_repository: None,
         login: None,
+        company_github_app: github.company_github_app(),
     };
     // Observe the checkout before the identity check so the field stays truthful.
     let path = path.to_owned();
@@ -150,7 +152,9 @@ pub async fn check(
             "GitHub could not check the base branch. Try again.",
         ),
     };
-    if result.status == "connected" {
+    if result.status == "connected" && access.is_app() {
+        result.method = "github_app";
+    } else if result.status == "connected" {
         match access.current_user_login().await {
             Ok(login) => result.login = Some(login),
             Err(_) => {
@@ -210,6 +214,7 @@ mod tests {
         let github = Github {
             api: Some((base, "fixture".into())),
             git: None,
+            company: None,
         };
         let path = root.to_str().unwrap();
         let connected = check(&github, path, Some("acme/renamed"), "main").await;
@@ -267,6 +272,7 @@ mod tests {
         let github = Github {
             api: None,
             git: None,
+            company: None,
         };
         let root = temporary("connection-checkout");
         let missing = root.join("missing");

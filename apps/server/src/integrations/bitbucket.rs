@@ -644,7 +644,7 @@ impl BitbucketClient {
 /// TypeScript `forTask`: the release port of a task or project. Bitbucket
 /// repositories use `createBitbucketReleasePort`; every other repository uses GitHub.
 pub enum ReleasePort<'a> {
-    Github(&'a Github),
+    Github(std::borrow::Cow<'a, Github>),
     Bitbucket(BitbucketClient),
 }
 

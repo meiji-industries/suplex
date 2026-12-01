@@ -52,7 +52,17 @@ pub fn factory_reset(
         .unwrap_or(Path::new("."))
         .join("provider-instances");
     match fs::remove_dir_all(provider_instances) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
-        _ => Ok(()),
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
     }
+    if database_path.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new("data"))
+        && let Some(root) = database_path.parent().and_then(Path::parent)
+    {
+        let company_apps = root.join("credentials/company-github-apps");
+        match fs::remove_dir_all(company_apps) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+    }
+    Ok(())
 }

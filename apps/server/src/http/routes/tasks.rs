@@ -545,27 +545,34 @@ async fn set_dependencies(
         Err(response) => return *response,
     };
     // GitHub observes each pull request prerequisite before any write.
-    let repository =
-        match state.with_database(|database| -> Result<String, Box<dyn Error + Send + Sync>> {
+    let (company, repository) = match state.with_database(
+        |database| -> Result<(String, String), Box<dyn Error + Send + Sync>> {
             for dependency in &request.depends_on {
                 commands::user_task_configuration(database, &user_id, dependency)?;
             }
             let configuration = commands::user_task_configuration(database, &user_id, &id)?;
-            Ok(configuration["repository"]
-                .as_str()
-                .unwrap_or("")
-                .to_owned())
-        }) {
-            Ok(repository) => repository,
-            Err(error) => return with_cookies(ApiError::response(error), cookies),
-        };
+            let company = crate::tasks::authorize_task(database, &user_id, &id)?;
+            Ok((
+                company,
+                configuration["repository"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned(),
+            ))
+        },
+    ) {
+        Ok(repository) => repository,
+        Err(error) => return with_cookies(ApiError::response(error), cookies),
+    };
     let numbers = request
         .blocked_by_pull_requests
         .iter()
         .map(|dependency| dependency.number)
         .collect::<Vec<_>>();
     let pull_requests =
-        match crate::tasks::pull_request_dependencies::observe(&repository, &numbers).await {
+        match crate::tasks::pull_request_dependencies::observe(&company, &repository, &numbers)
+            .await
+        {
             Ok(pull_requests) => pull_requests,
             Err(rejection) => {
                 return with_cookies(
@@ -605,13 +612,16 @@ async fn set_issue(
         None => None,
         Some(issue) => {
             let read = async {
-                let configuration = state.with_database(|database| {
-                    commands::user_task_configuration(database, &user_id, &id)
+                let (company, configuration) = state.with_database(|database| {
+                    let company = crate::tasks::authorize_task(database, &user_id, &id)?;
+                    let configuration = commands::user_task_configuration(database, &user_id, &id)?;
+                    Ok::<_, Box<dyn Error + Send + Sync>>((company, configuration))
                 })?;
                 let tracker = crate::tasks::issue_context::task_tracker(&configuration)?;
-                let tracker = crate::integrations::issue_tracker::IssueTracker::new(&tracker)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let tracker =
+                    crate::integrations::issue_tracker::IssueTracker::new(&company, &tracker)
+                        .await
+                        .map_err(|error| error.to_string())?;
                 let context = tracker
                     .read(&serde_json::to_value(issue)?)
                     .await

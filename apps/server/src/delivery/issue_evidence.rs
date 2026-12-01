@@ -730,7 +730,9 @@ impl Publisher<'_> {
                     .map_err(Into::into)
             })
         };
-        let tracker = IssueTracker::new(&publication.tracker).await?;
+        let company = crate::tasks::repository::task_company(&self.database(), self.task_id)
+            .map_err(|error| error.to_string())?;
+        let tracker = IssueTracker::new(&company, &publication.tracker).await?;
         let rendered = self
             .write_evidence(&tracker, publication, &before_write)
             .await?;
@@ -943,7 +945,7 @@ mod tests {
             recheck: None,
             repository: "owner/repo".into(),
             configuration: json!({}),
-            github: ReleasePort::Github(&github),
+            github: ReleasePort::Github(std::borrow::Cow::Borrowed(&github)),
             database: Mutex::new(database),
         };
         let first = publisher

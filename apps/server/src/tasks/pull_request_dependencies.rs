@@ -23,7 +23,11 @@ pub enum Rejection {
 }
 
 /// Observe each distinct requested pull request, in first-request order.
-pub async fn observe(repository: &str, numbers: &[u64]) -> Result<Vec<Value>, Rejection> {
+pub async fn observe(
+    company: &str,
+    repository: &str,
+    numbers: &[u64],
+) -> Result<Vec<Value>, Rejection> {
     let mut unique = Vec::new();
     for number in numbers {
         if !unique.contains(number) {
@@ -35,7 +39,8 @@ pub async fn observe(repository: &str, numbers: &[u64]) -> Result<Vec<Value>, Re
     };
     let github = Github::load()
         .await
-        .map_err(|_| Rejection::Unobservable(first))?;
+        .map_err(|_| Rejection::Unobservable(first))?
+        .for_company(company);
     observe_with(&github, repository, &unique).await
 }
 
@@ -98,7 +103,7 @@ pub(crate) async fn refresh_with(
     let database = SuplexDatabase::open(database_path, OpenMode::ReadWrite)?;
     let rows = {
         let mut statement = database.connection().prepare(
-            "SELECT d.task_id, d.pull_request_number, d.title, json_extract(t.configuration_json, '$.repository') FROM suplex_task_pull_request_dependencies d JOIN suplex_tasks t ON t.id = d.task_id JOIN suplex_task_controls c ON c.task_id = t.id WHERE t.archived_at IS NULL AND c.status = 'queued' ORDER BY d.task_id, d.pull_request_number",
+            "SELECT d.task_id, d.pull_request_number, d.title, json_extract(t.configuration_json, '$.repository'), t.company_id FROM suplex_task_pull_request_dependencies d JOIN suplex_tasks t ON t.id = d.task_id JOIN suplex_task_controls c ON c.task_id = t.id WHERE t.archived_at IS NULL AND c.status = 'queued' ORDER BY d.task_id, d.pull_request_number",
         )?;
         statement
             .query_map([], |row| {
@@ -107,6 +112,7 @@ pub(crate) async fn refresh_with(
                     row.get::<_, i64>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
@@ -122,8 +128,10 @@ pub(crate) async fn refresh_with(
             &loaded_github
         }
     };
-    for (task_id, number, title, repository) in rows {
+    for (task_id, number, title, repository, company) in rows {
         let observed = github
+            .clone()
+            .for_company(&company)
             .observe_pull_request(repository.as_deref().unwrap_or(""), "", Some(number as u64))
             .await;
         let observed = match observed {
@@ -154,7 +162,10 @@ mod tests {
     #[tokio::test]
     async fn prerequisites_come_from_the_github_observation_of_each_number() {
         use axum::{Json, Router};
-        assert_eq!(observe("owner/repo", &[]).await, Ok(Vec::new()));
+        assert_eq!(
+            observe("company_fixture", "owner/repo", &[]).await,
+            Ok(Vec::new())
+        );
         let pull = json!({"data": {"repository": {"pullRequest": {
             "number": 7, "url": "https://github.com/owner/repo/pull/7", "state": "MERGED", "isDraft": false,
             "headRefOid": "a".repeat(40), "baseRefOid": "b".repeat(40), "mergeable": "UNKNOWN", "mergeStateStatus": "UNKNOWN",

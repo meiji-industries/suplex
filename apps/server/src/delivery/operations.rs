@@ -563,27 +563,23 @@ impl DeliveryOperations {
         )
     }
 
-    fn context(&self, task_id: &str) -> DatabaseResult<Value> {
-        Ok(
-            root_session_store::root_observation_rows(&self.open(OpenMode::ReadOnly)?, task_id)?
-                .context,
-        )
-    }
-
     /// TypeScript `forTask`: Bitbucket repositories use their own provider.
     pub async fn for_task(&self, task_id: &str) -> DatabaseResult<ReleasePort<'_>> {
-        let context = self.context(task_id)?;
+        let rows =
+            root_session_store::root_observation_rows(&self.open(OpenMode::ReadOnly)?, task_id)?;
         if let Some(client) =
-            ReleasePort::bitbucket(&context["configuration"]["integration"]["repository"])
+            ReleasePort::bitbucket(&rows.context["configuration"]["integration"]["repository"])
         {
             return Ok(ReleasePort::Bitbucket(client));
         }
-        Ok(ReleasePort::Github(
-            self.github
-                .get_or_try_init(Github::load)
-                .await
-                .map_err(Box::new)?,
-        ))
+        let github = self
+            .github
+            .get_or_try_init(Github::load)
+            .await
+            .map_err(Box::new)?;
+        Ok(ReleasePort::Github(std::borrow::Cow::Owned(
+            github.clone().for_company(&rows.company_id),
+        )))
     }
 
     pub fn recheck(&self, recheck: &Recheck<'_>) -> DatabaseResult<()> {

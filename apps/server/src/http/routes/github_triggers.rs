@@ -54,14 +54,14 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 pub(crate) static TEST_GITHUB_API: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-async fn github() -> Result<Github, Failure> {
+async fn github(company: &str) -> Result<Github, Failure> {
     #[cfg(test)]
     if let Some(base) = TEST_GITHUB_API.lock().unwrap().clone() {
         let access = crate::integrations::github::Access::for_api(&base, Some("test-token".into()))
             .map_err(|error| error.to_string())?;
         return Ok(Github::new(access));
     }
-    Ok(Github::load().await?)
+    Ok(Github::load().await?.for_company(company))
 }
 
 fn respond(result: Result<Value, Failure>, status: StatusCode, cookies: Vec<String>) -> Response {
@@ -97,7 +97,7 @@ async fn create(
         Err(response) => return *response,
     };
     let result = async {
-        let github = github().await?;
+        let github = github(&company_id).await?;
         let rule = triggers::create(&state, &github, &user_id, &company_id, input).await?;
         Ok(serde_json::to_value(rule)?)
     }
@@ -119,7 +119,7 @@ async fn update(
         Err(response) => return *response,
     };
     let result = async {
-        let github = github().await?;
+        let github = github(&company_id).await?;
         let rule =
             triggers::update(&state, &github, &user_id, &company_id, &rule_id, patch).await?;
         Ok(serde_json::to_value(rule)?)
@@ -141,7 +141,7 @@ async fn check(
         Err(response) => return *response,
     };
     let result = async {
-        let github = github().await?;
+        let github = github(&company_id).await?;
         let activity = triggers::check(&state, &github, &user_id, &company_id, &rule_id).await?;
         Ok(json!({"activity": activity}))
     }
@@ -179,7 +179,7 @@ async fn labels(
         Err(response) => return *response,
     };
     let result = async {
-        let github = github().await?;
+        let github = github(&company_id).await?;
         let labels = triggers::labels(&state, &github, &user_id, &company_id, &project_id).await?;
         Ok(serde_json::to_value(labels)?)
     }

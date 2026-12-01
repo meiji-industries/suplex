@@ -249,6 +249,7 @@ mod tests {
 
     fn rows(sessions: Vec<SessionRow>, turns: Vec<TurnRow>) -> RootObservationRows {
         RootObservationRows {
+            company_id: "company_fixture".into(),
             control: TaskControlRow::fixture(),
             context: serde_json::Value::Null,
             dependencies: Vec::new(),

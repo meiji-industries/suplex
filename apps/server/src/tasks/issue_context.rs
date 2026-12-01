@@ -69,7 +69,11 @@ pub async fn prepare_issue_context(
     }
     let configuration: Value = serde_json::from_str(&configuration)?;
     let issue: Value = serde_json::from_str(&issue_json)?;
-    let tracker = IssueTracker::new(&task_tracker(&configuration)?).await?;
+    let tracker = IssueTracker::new(
+        &super::repository::task_company(database, task_id).map_err(|error| error.to_string())?,
+        &task_tracker(&configuration)?,
+    )
+    .await?;
     let mut context = tracker.read(&issue).await?;
     let count = image_count(database, task_id).map_err(|error| error.to_string())?;
     let intake = tracker

@@ -14,6 +14,7 @@ use crate::{
 
 struct Candidate {
     task_id: String,
+    company_id: String,
     pull_json: Option<String>,
     repository: String,
     number: u64,
@@ -22,7 +23,7 @@ struct Candidate {
 
 fn candidates(database: &SuplexDatabase) -> DatabaseResult<Vec<Candidate>> {
     let mut statement = database.connection().prepare(
-        "SELECT c.task_id, c.pull_request_json, c.delivery_intent_json, json_extract(t.configuration_json, '$.integration.repository')
+        "SELECT c.task_id, c.pull_request_json, c.delivery_intent_json, json_extract(t.configuration_json, '$.integration.repository'), t.company_id
          FROM suplex_task_controls c JOIN suplex_tasks t ON t.id = c.task_id
          WHERE c.status = 'delivered' AND t.archived_at IS NULL
            AND (json_extract(c.pull_request_json, '$.state') != 'merged'
@@ -35,11 +36,12 @@ fn candidates(database: &SuplexDatabase) -> DatabaseResult<Vec<Candidate>> {
                 row.get::<_, Option<String>>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut result = Vec::new();
-    for (task_id, pull_json, intent, connection) in rows {
+    for (task_id, pull_json, intent, connection, company_id) in rows {
         let pull: Value = pull_json
             .as_deref()
             .map(serde_json::from_str)
@@ -59,6 +61,7 @@ fn candidates(database: &SuplexDatabase) -> DatabaseResult<Vec<Candidate>> {
         };
         result.push(Candidate {
             task_id,
+            company_id,
             pull_json,
             repository,
             number,
@@ -76,25 +79,30 @@ fn candidates(database: &SuplexDatabase) -> DatabaseResult<Vec<Candidate>> {
 pub async fn refresh(database_path: &Path, github: Option<&Github>) -> DatabaseResult<()> {
     let mut database = SuplexDatabase::open(database_path, OpenMode::ReadWrite)?;
     let candidates = candidates(&database)?;
-    let mut groups: Vec<(&Value, Vec<&Candidate>)> = Vec::new();
+    let mut groups: Vec<(&Candidate, Vec<&Candidate>)> = Vec::new();
     for candidate in &candidates {
-        match groups
-            .iter_mut()
-            .find(|(connection, _)| **connection == candidate.connection)
-        {
+        match groups.iter_mut().find(|(first, _)| {
+            first.company_id == candidate.company_id && first.connection == candidate.connection
+        }) {
             Some((_, group)) => group.push(candidate),
-            None => groups.push((&candidate.connection, vec![candidate])),
+            None => groups.push((candidate, vec![candidate])),
         }
     }
     let mut loaded = None;
-    for (connection, group) in groups {
-        let bitbucket = ReleasePort::bitbucket(connection);
+    for (first, group) in groups {
+        let bitbucket = ReleasePort::bitbucket(&first.connection);
         if bitbucket.is_none() && github.is_none() && loaded.is_none() {
             loaded = Some(Github::load().await?);
         }
         let port = match bitbucket {
             Some(client) => ReleasePort::Bitbucket(client),
-            None => ReleasePort::Github(github.or(loaded.as_ref()).expect("loaded GitHub")),
+            None => ReleasePort::Github(std::borrow::Cow::Owned(
+                github
+                    .or(loaded.as_ref())
+                    .expect("loaded GitHub")
+                    .clone()
+                    .for_company(&first.company_id),
+            )),
         };
         observe_group(&mut database, &port, &group).await?;
     }
@@ -235,7 +243,7 @@ mod tests {
             let port = if candidate.connection["kind"] == "bitbucket" {
                 ReleasePort::Bitbucket(BitbucketClient::with_origin(&candidate.connection, &origin))
             } else {
-                ReleasePort::Github(&github)
+                ReleasePort::Github(std::borrow::Cow::Borrowed(&github))
             };
             observe_group(&mut database, &port, &[candidate])
                 .await

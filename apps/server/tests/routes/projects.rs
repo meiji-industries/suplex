@@ -386,6 +386,7 @@ mod tests {
         .with_project_github(crate::projects::git::Github {
             api: Some((api_base, "fixture-token".to_owned())),
             git: Some(format!("file://{}/", root.display())),
+            company: None,
         });
         let body = Bytes::from(
             serde_json::to_vec(&json!({
@@ -853,6 +854,7 @@ mod tests {
         .with_project_github(crate::projects::git::Github {
             api: Some((api_base, "fixture-token".to_owned())),
             git: None,
+            company: None,
         });
         let mut headers = HeaderMap::new();
         headers.insert(crate::http::session::VERIFIED_HTTPS_HEADER, "1".parse().unwrap());

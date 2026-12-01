@@ -6,7 +6,7 @@ import type { UpdateChannel } from "./UpdateChannel.js";
  */
 export type EnvironmentSettingsResponse = { minFreeDiskGb: number, defaultBudgetUsd: number, defaultMaxTurns: number, todayPageEnabled: boolean, hostTerminalEnabled: boolean, git2Enabled: boolean, telemetryEnabled: boolean, 
 /**
- * Days after its last activity that a delivered task is
+ * Days after its last activity that a delivered or cancelled task is
  * archived. 0 turns automatic archiving off.
  */
 autoArchiveAfterDays: number, updateChannel: UpdateChannel, };

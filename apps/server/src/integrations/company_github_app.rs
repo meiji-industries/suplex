@@ -61,6 +61,13 @@ struct Connection {
     installation_id: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyGithubAppReference {
+    pub organization: String,
+    pub manage_url: String,
+}
+
 #[derive(Debug, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -134,12 +141,9 @@ impl CompanyApp {
 
     pub fn status(&self, user: &str) -> AccessResult<CompanyGithubAppStatus> {
         let connection = self.read::<Connection>("connection.json")?;
-        let manage_url = connection.as_ref().map(|c| {
-            format!(
-                "https://github.com/organizations/{}/settings/installations/{}",
-                c.organization, c.installation_id
-            )
-        });
+        let manage_url = connection
+            .as_ref()
+            .map(|c| manage_url(&c.organization, c.installation_id));
         let organization = connection.map(|c| c.organization);
         let install_url = self
             .pending(user)?
@@ -149,6 +153,15 @@ impl CompanyApp {
             install_url,
             manage_url,
         })
+    }
+
+    pub fn connected_reference(&self) -> AccessResult<Option<CompanyGithubAppReference>> {
+        Ok(self
+            .read::<Connection>("connection.json")?
+            .map(|connection| CompanyGithubAppReference {
+                manage_url: manage_url(&connection.organization, connection.installation_id),
+                organization: connection.organization,
+            }))
     }
 
     pub async fn start(
@@ -471,6 +484,12 @@ fn install_url(slug: &str) -> String {
     format!("https://github.com/apps/{slug}/installations/new")
 }
 
+fn manage_url(organization: &str, installation_id: u64) -> String {
+    format!(
+        "https://github.com/organizations/{organization}/settings/installations/{installation_id}"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,11 +635,20 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        assert!(company.connected_reference().unwrap().is_none());
         state_flag.store(3, Ordering::Relaxed);
         company
             .connect_at("admin", Some(setup.state), &api)
             .await
             .unwrap();
+        assert_eq!(
+            company.connected_reference().unwrap(),
+            Some(CompanyGithubAppReference {
+                organization: "example-org".into(),
+                manage_url:
+                    "https://github.com/organizations/example-org/settings/installations/20".into(),
+            })
+        );
         assert_eq!(
             company
                 .start(
@@ -672,6 +700,7 @@ mod tests {
                 .is_some()
         );
         company.disconnect().await.unwrap();
+        assert!(company.connected_reference().unwrap().is_none());
         assert!(
             company
                 .access_at("example-org/selected", &api)

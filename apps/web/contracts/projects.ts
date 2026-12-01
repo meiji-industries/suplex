@@ -75,6 +75,10 @@ export const ProjectRepositoryStatusSchema = z.object({
   checkout: z.enum(["missing", "not_a_repository", "ready"]),
   originRepository: z.string().nullable(),
   login: z.string().nullable().optional(),
+  companyGithubApp: z.object({
+    organization: z.string(),
+    manageUrl: z.string(),
+  }).nullable().optional(),
 });
 
 export type ProjectRepositoryStatus = z.infer<typeof ProjectRepositoryStatusSchema>;

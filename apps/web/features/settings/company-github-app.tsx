@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactElement } from "react";
 import type { CompanyGithubAppStatus } from "../../contracts/generated/CompanyGithubAppStatus.js";
 import { Alert, AlertDescription } from "../../components/ui/alert.js";
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "../../components/ui/alert-dialog.js";
+import { Badge } from "../../components/ui/badge.js";
 import { Button } from "../../components/ui/button.js";
 import { Input } from "../../components/ui/input.js";
 import { SettingRow, SettingsSection } from "./settings-layout.js";
@@ -83,12 +84,30 @@ export function CompanyGithubApp({ companyId }: { companyId: string }): ReactEle
     }
   }
 
+  const statusBadge = status?.organization
+    ? <Badge variant="green">Connected</Badge>
+    : status?.installUrl
+      ? <Badge variant="amber">Setup started</Badge>
+      : status
+        ? <div className="flex items-center gap-1.5"><Badge variant="secondary">Recommended</Badge><Badge variant="outline">Optional</Badge></div>
+        : undefined;
+
   return (
     <div id="github-app">
-      <SettingsSection title="GitHub App">
-        <SettingRow label={status?.organization ?? "Company connection"} {...(status && !status.organization && !status.installUrl ? { htmlFor: "company-github-organization" } : {})} description={status?.organization
-          ? "Connected. Company projects use the App quota for repositories you select in GitHub."
-          : "Share a dedicated GitHub API quota across company projects."}>
+      <SettingsSection
+        title="GitHub App"
+        description="Optional. Recommended for organization repositories. Selected repositories use the App quota instead of your personal GitHub sign-in."
+        {...(statusBadge ? { actions: statusBadge } : {})}
+      >
+        <SettingRow
+          label={status?.organization ?? "Company connection"}
+          {...(status && !status.organization && !status.installUrl ? { htmlFor: "company-github-organization" } : {})}
+          description={status?.organization
+            ? "Company projects use this App for repositories you select in GitHub. Unselected repositories keep your personal GitHub sign-in."
+            : status?.installUrl
+              ? "Install the App on your organization and select repositories in GitHub, then check the connection."
+              : "Projects use your personal GitHub sign-in by default. Enter an organization login to add a GitHub App."}
+        >
           {status?.organization ? (
             <div className="flex flex-wrap gap-2">
               {status.manageUrl ? <Button variant="outline" size="sm" nativeButton={false} render={<a href={status.manageUrl} target="_blank" rel="noreferrer" />}>Open GitHub</Button> : null}

@@ -111,6 +111,7 @@ async fn repository_status(
             checkout: crate::projects::connection::CheckoutStatus::Ready,
             origin_repository: None,
             login: None,
+            company_github_app: None,
         })
         .into_response(),
     };

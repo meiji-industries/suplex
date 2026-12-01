@@ -241,13 +241,9 @@ Suplex does not copy provider credentials into task records.
 
 ### Connect a company GitHub App
 
-In Suplex, open Company Settings, enter the GitHub organization login in the
-GitHub App section, and select **Add GitHub App**. Approve the App on GitHub,
-install it on the organization, and select the repositories Suplex can access.
-Suplex verifies the installation when you return and stores its private key on
-the host. Company projects share the App's API quota for the selected
-repositories. Select **Open GitHub** to change repository access. Select
-**Delete connection** to return the company to its previous GitHub credential.
+Personal GitHub sign-in from onboarding (`gh` or device sign-in) is the default setup and requires no GitHub App. A company GitHub App under **Settings → Workspace** (linked from **Settings → Onboarding** and **Project Settings**) is optional and recommended for organization repositories.
+
+Enter the GitHub organization login in the GitHub App section and select **Add GitHub App**. Approve the App on GitHub, install it on the organization, and select the repositories Suplex can access. Suplex verifies the installation when you return and stores its private key on the host. Company projects share the App's API quota for selected repositories, while unselected repositories keep using the host's personal GitHub sign-in. Select **Open GitHub** to change repository access, or **Delete connection** to return all company projects to the personal GitHub credential.
 
 ### Pilot a customer-owned GitHub App
 

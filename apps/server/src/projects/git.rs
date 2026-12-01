@@ -61,6 +61,19 @@ impl Github {
         }
     }
 
+    pub(super) fn company_github_app(
+        &self,
+    ) -> Option<crate::integrations::company_github_app::CompanyGithubAppReference> {
+        if self.api.is_some() {
+            return None;
+        }
+        let company = self.company.as_deref()?;
+        crate::integrations::company_github_app::CompanyApp::open(company)
+            .ok()
+            .flatten()
+            .and_then(|app| app.connected_reference().ok().flatten())
+    }
+
     pub(super) async fn repository_access(&self, repository: &str) -> AccessResult<Access> {
         match &self.api {
             Some(_) => self.access().await,

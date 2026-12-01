@@ -57,6 +57,9 @@ test("unconnected state submits a manifest POST form to GitHub", async () => {
   root = createRoot(container);
   await act(async () => root!.render(<CompanyGithubApp companyId="company-1" />));
 
+  expect(container.textContent).toContain("Recommended");
+  expect(container.textContent).toContain("Optional");
+
   const input = container.querySelector<HTMLInputElement>('input[aria-label="GitHub organization login"]');
   expect(input).not.toBeNull();
   await act(async () => {
@@ -105,6 +108,7 @@ test("pending state checks connection with server error display and cancels setu
   expect(continueLink?.getAttribute("href")).toBe("https://github.com/apps/suplex-app/installations/new");
   expect(continueLink?.getAttribute("target")).toBe("_blank");
   expect(continueLink?.getAttribute("rel")).toBe("noreferrer");
+  expect(container.textContent).toContain("Setup started");
 
   await act(async () => findButton("Check connection")?.click());
   expect(container.querySelector('[role="alert"]')?.textContent).toBe(
@@ -147,6 +151,7 @@ test("connected state opens GitHub in a new tab and requires confirmation before
   expect(openLink?.getAttribute("href")).toBe("https://github.com/organizations/acme-org/settings/installations/20");
   expect(openLink?.getAttribute("target")).toBe("_blank");
   expect(openLink?.getAttribute("rel")).toBe("noreferrer");
+  expect(container.textContent).toContain("Connected");
 
   await act(async () => findButton("Delete connection")?.click());
   expect(api.readJsonUnchecked.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);

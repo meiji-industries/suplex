@@ -141,7 +141,8 @@ Framer Custom Code has three parts:
    snippet; copy it from there, without changes.
 2. End of `<body>`: `<script src="https://suplex.sh/consent.js"></script>`.
 3. End of `<body>`: `apps/server/src/hosted/framer-attribution.js`, pasted as
-   is. Parts 2 and 3 can be in either order.
+   is. Parts 2 and 3 can be in either order. Paste the script one time; a
+   second copy does nothing.
 
 The script starts the `/welcome` download in its own hidden iframe (see
 [Download page](#download-page)). When you paste a version that does this,
@@ -235,7 +236,15 @@ notification, and Framer's `replaceState` or `pushState` calls for the path it
 already shows, also with a changed or removed query, do not add a second
 `$pageview`. A navigation to another path, and a return to an earlier path,
 record a new one. A withdrawn choice resets this, so a later grant records the
-open page. It stores
+open page.
+
+The script runs once per page load. Framer can run Custom Code again without a
+reload, and a page can hold the snippet twice. When `window.SuplexAnalytics`
+already exists, a later run does nothing: it does not start a second page view
+state, history wrapper, listener, link observer, SDK, or download. Without this
+rule, each run records the open page again on the next history call.
+
+It stores
 bounded first- and last-touch values for the UTM fields `source`, `medium`,
 `campaign`, `content`, and `term`; the referring hostname; and allowlisted click
 IDs. It never stores a referrer path or query. This attribution remains in the

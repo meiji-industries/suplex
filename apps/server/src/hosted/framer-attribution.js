@@ -11,12 +11,20 @@
  * A /welcome page with a known `platform` starts the download once per page load in a hidden
  * iframe to https://suplex.sh/download, which carries the same parameters with that consent.
  *
+ * The script runs once per page load. When the window runs it again, such as when Framer runs
+ * Custom Code again without a reload, the later run does nothing (docs/posthog.md).
+ *
  * suplex.sh serves this file at /analytics.js for its own pages, with a configuration that
  * records only `$pageview` with `surface: "suplex.sh"`, starts PostHog with the consented
  * `visitor` of the URL as its identity, and changes no link (docs/posthog.md).
  */
 (function suplexWebsiteAnalytics(window, document) {
   "use strict";
+
+  // One page load runs this file once. Framer can run Custom Code again without a reload, and
+  // a page can hold the snippet twice. A second run would start its own page view state, wrap
+  // history again, and record the open page again, so it does nothing.
+  if (window.SuplexAnalytics) return;
 
   var defaults = {
     apiKey: "phc_uPRTBcCQ33JsQF3wskzdPALBpeuDnkGPK39YeyRX7YCJ",

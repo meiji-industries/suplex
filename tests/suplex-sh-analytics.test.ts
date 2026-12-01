@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { Window as HappyWindow } from "happy-dom";
 import { expect, test, vi } from "vitest";
+import { runRealSdk, sentUrls } from "./helpers/posthog-sdk.js";
 
 const root = new URL("../", import.meta.url);
 const read = (path: string) => readFile(new URL(path, root), "utf8");
@@ -78,6 +79,41 @@ test("a suplex.sh page with a stored granted choice records one scrubbed $pagevi
   (window.document.querySelector("#download") as unknown as { click(): void }).click();
   expect(client.capture).toHaveBeenCalledTimes(1);
   expect((window as unknown as { dataLayer?: unknown[] }).dataLayer ?? []).toEqual([]);
+  window.close();
+});
+
+test("the real SDK on a suplex.sh page sends the page and session entry URL without any secret", async () => {
+  const window = new HappyWindow({ url: DONE_URL, settings: { disableJavaScriptFileLoading: true } });
+  window.document.write("<!doctype html><title>You are signed in · Suplex</title><script></script>");
+  Object.defineProperty(window.document, "referrer", { configurable: true, value: `https://suplex.sh/auth/start?token=${SECRETS[1]}` });
+  window.localStorage.setItem(KEY, "granted");
+  (window as unknown as { fetch: unknown }).fetch = vi.fn(() => new Promise(() => undefined));
+  window.eval(consentSource);
+  window.eval(served);
+  const sdk = runRealSdk(window, "https://meta.suplex.sh");
+  await sdk.settle();
+  // identify sends the initial person properties in $set_once.
+  sdk.client().identify("suplex-person-1");
+  await sdk.settle();
+
+  const events = sdk.events();
+  const pageview = events.find(event => event.event === "$pageview")!;
+  expect(pageview.properties).toMatchObject({ surface: "suplex.sh", distinct_id: VISITOR });
+  for (const event of events) {
+    expect(event.properties, event.event).toMatchObject({
+      $current_url: "https://suplex.sh/auth/done",
+      $session_entry_url: "https://suplex.sh/auth/done",
+    });
+    for (const key of ["$referrer", "$initial_referrer", "$session_entry_referrer"]) expect(event.properties, `${event.event} ${key}`).not.toHaveProperty(key);
+  }
+  const identify = events.find(event => event.event === "$identify")!;
+  expect(identify.$set_once).toMatchObject({ $initial_current_url: "https://suplex.sh/auth/done", $initial_referrer: "https://suplex.sh" });
+  for (const [path, url] of sentUrls(events)) expect(`${new URL(url).search}${new URL(url).hash}`, path).toBe("");
+  const sent = JSON.stringify(events);
+  for (const secret of [...SECRETS, "frag-secret"]) expect(sent).not.toContain(secret);
+  expect(sdk.requests().filter(url => new URL(url).pathname.startsWith("/flags"))).toEqual([]);
+  // localStorage persistence: the SDK sets no cookie that carries the page URL.
+  expect(window.document.cookie).not.toContain("auth");
   window.close();
 });
 

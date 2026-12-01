@@ -138,8 +138,9 @@ while `DO_NOT_TRACK` and `SUPLEX_TELEMETRY` allow it, the Environment setting is
 on, and the notice was answered. When telemetry turns off, waiting rows are
 deleted. At most 1000 rows wait. Each row has a deduplication key, so
 `mcp_connected` and `cli_invoked` are recorded once per agent and hour, and a
-failure is recorded once per agent, route, status, and code each hour. The
-host deletes sent rows after two days.
+failure is recorded once per agent, route, status, and code each hour. A
+failure on the task commands route is also recorded once per command and task
+state each hour. The host deletes sent rows after two days.
 
 `suplex mcp` sends the client header `User-Agent: suplex-mcp/<version>`. The
 host reads a version only when the header has exactly that shape with a
@@ -167,6 +168,14 @@ a path, or header text.
   in the host's allowlist, `other` for any other code, or `none`;
 - `agent_id` and `profile_id` when the request authenticated an agent, and
   `cli_version` from `suplex mcp`.
+- on `/api/agent/tasks/{task_id}/commands` and
+  `/api/hermes/tasks/{task_id}/commands` only: `command`, the lifecycle command
+  that the request sent when it is one of the Agent API task commands, or
+  `other` for any other text; and `task_status` (`backlog`, `queued`, `active`,
+  `waiting_human`, `cancelled`, or `delivered`) and `task_archived` (`true` or
+  `false`) when Suplex read the task before it refused the command. A refusal
+  before the task read, such as an invalid body or an unknown task, has no
+  task state.
 
 A tool error inside a successful `/mcp` JSON-RPC response is not an HTTP
 failure and is not recorded.

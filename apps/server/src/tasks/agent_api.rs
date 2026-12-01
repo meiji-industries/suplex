@@ -3049,6 +3049,7 @@ fn claim(
     let guard = InFlight(key);
     let row = require_owned(database, principal, task_id)?;
     let before = projection_of(database, principal, &row)?;
+    crate::http::agent_telemetry::task_state(before.status, before.archived);
     let command_part = |revision: &str| revision.split('.').next().unwrap_or_default().to_owned();
     if before.revision.as_deref().map(command_part) != Some(command_part(revision)) {
         return Err(stale());
@@ -3090,11 +3091,7 @@ fn claim_command(
             if task.permitted_commands.contains(&input.command.as_str()) {
                 Ok(())
             } else {
-                Err(fail(
-                    "This command is not legal for the current task",
-                    409,
-                    "illegal_command",
-                ))
+                Err(not_permitted(&input.command, task))
             }
         },
     )?;
@@ -3105,6 +3102,72 @@ fn claim_command(
         advance(database, task_id, *command_revision)?;
     }
     Ok(claimed)
+}
+
+/// A refusal of a command that the task's `permittedCommands` does not list.
+/// It names the command, the task state, and the commands the task permits,
+/// so the caller can choose one of them instead of sending the same command again.
+fn not_permitted(command: &str, task: &AgentTaskProjection) -> Box<dyn Error + Send + Sync> {
+    let state = if task.archived {
+        format!("an archived task with status {}", task.status.as_str())
+    } else {
+        format!("a task with status {}", task.status.as_str())
+    };
+    let permitted = if task.permitted_commands.is_empty() {
+        "The task permits no commands now.".to_owned()
+    } else {
+        format!(
+            "Permitted commands: {}.",
+            task.permitted_commands.join(", ")
+        )
+    };
+    fail_with(
+        &format!(
+            "{command} is not permitted for {state}. {permitted} Do not send {command} again; choose a permitted command or report this to the person."
+        ),
+        409,
+        "illegal_command",
+        json!({
+            "command": command,
+            "taskStatus": task.status,
+            "archived": task.archived,
+            "permittedCommands": task.permitted_commands,
+        }),
+    )
+}
+
+/// An `illegal_command` refusal names the refused command in its body.
+fn naming_command(
+    error: Box<dyn Error + Send + Sync>,
+    command: &str,
+) -> Box<dyn Error + Send + Sync> {
+    let refusal = match error.downcast_ref::<TaskError>() {
+        Some(TaskError::Agent {
+            status,
+            code: "illegal_command",
+            message,
+            details,
+        }) => Some((*status, message.clone(), details.clone())),
+        Some(TaskError::Failure {
+            status,
+            code: "illegal_command",
+            message,
+        }) => Some((*status, message.clone(), Map::new())),
+        Some(_) | None => None,
+    };
+    let Some((status, message, mut details)) = refusal else {
+        return error;
+    };
+    details
+        .entry("command")
+        .or_insert_with(|| Value::from(command));
+    TaskError::Agent {
+        status,
+        code: "illegal_command",
+        message,
+        details,
+    }
+    .into()
 }
 
 /// The revision claim is the optimistic lock: a concurrent write on the same revision loses here.
@@ -3424,7 +3487,19 @@ fn duplicate_request(
 }
 
 /// `commandAgentApiTask`: revision, receipt, and creator authority, then one effect.
+/// Every `illegal_command` refusal names the refused command.
 pub async fn command(
+    state: &AppState,
+    principal: &Principal,
+    task_id: &str,
+    input: &TaskCommandBody,
+) -> DatabaseResult<Value> {
+    apply_command(state, principal, task_id, input)
+        .await
+        .map_err(|error| naming_command(error, &input.command))
+}
+
+async fn apply_command(
     state: &AppState,
     principal: &Principal,
     task_id: &str,
@@ -4502,5 +4577,65 @@ mod integration_read_tests {
             "{read}"
         );
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    fn body(error: Box<dyn Error + Send + Sync>) -> (u16, Value) {
+        let response = crate::http::agent_api_runtime::failure(error, true);
+        let status = response.status().as_u16();
+        let bytes = futures::executor::block_on(axum::body::to_bytes(response.into_body(), 4096));
+        (status, serde_json::from_slice(&bytes.unwrap()).unwrap())
+    }
+
+    /// Apply and archive refusals keep their message and name the refused command.
+    #[test]
+    fn every_illegal_command_refusal_names_the_command() {
+        let applied = naming_command(
+            fail(
+                "Only a queued task can move to the front",
+                409,
+                "illegal_command",
+            ),
+            "move_to_front",
+        );
+        assert_eq!(
+            body(applied),
+            (
+                409,
+                json!({"error": "Only a queued task can move to the front", "code": "illegal_command", "command": "move_to_front"})
+            )
+        );
+        let archived = naming_command(
+            TaskError::Failure {
+                status: 409,
+                code: "illegal_command",
+                message: "The task changed while its worktree was removed".into(),
+            }
+            .into(),
+            "archive_task",
+        );
+        assert_eq!(
+            body(archived),
+            (
+                409,
+                json!({"error": "The task changed while its worktree was removed", "code": "illegal_command", "command": "archive_task"})
+            )
+        );
+        // Other refusals keep their body.
+        assert_eq!(
+            body(naming_command(stale(), "start_task")),
+            (
+                412,
+                json!({"error": "Task revision is stale", "code": "revision_stale"})
+            )
+        );
+        assert_eq!(
+            naming_command("disk full".into(), "start_task").to_string(),
+            "disk full"
+        );
     }
 }

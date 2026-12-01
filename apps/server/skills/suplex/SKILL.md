@@ -372,8 +372,14 @@ Failures worth handling:
 - `412 revision_stale`: someone changed the task. Read it again and retry with
   the current `revision`. Never invent one.
 - `409 command_in_progress`: a command is running. Wait and re-read.
-- `409 illegal_command` / `409 task_unavailable`: the command does not apply
-  to this task now. Report it; do not force it.
+- `409 illegal_command`: the task does not permit the command now. The body
+  names the refused `command`, and, for a command outside `permittedCommands`,
+  the task's `taskStatus`, `archived`, and current `permittedCommands`. Do not
+  send the same command again: it fails again. Choose a command from the
+  body's `permittedCommands`, or read the task again, or report the refusal to
+  the person you work for.
+- `409 task_unavailable`: the command does not apply to this task now. Report
+  it; do not force it.
 
 ## Updating a task
 

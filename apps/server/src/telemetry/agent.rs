@@ -156,6 +156,14 @@ pub fn error_code(code: Option<&str>) -> &'static str {
     }
 }
 
+/// A lifecycle command the task commands route accepts, or `other`.
+pub fn task_command(command: &str) -> &'static str {
+    crate::http::contracts::typed::agent_api::TASK_COMMANDS
+        .into_iter()
+        .find(|known| *known == command)
+        .unwrap_or("other")
+}
+
 /// An HTTP method name, or `OTHER`.
 pub fn method(method: &str) -> &'static str {
     match method {
@@ -292,6 +300,13 @@ mod tests {
         assert_eq!(error_code(Some("Invalid token for ada")), "other");
         assert_eq!(error_code(None), "none");
         assert_eq!(method("BREW"), "OTHER");
+        assert_eq!(task_command("start_task"), "start_task");
+        assert_eq!(
+            task_command("answer_human_question"),
+            "answer_human_question"
+        );
+        assert_eq!(task_command("start_task for ada@example.com"), "other");
+        assert_eq!(task_command(""), "other");
         assert_eq!(
             route(Some("/api/agent/tasks/{task_id}")),
             "/api/agent/tasks/{task_id}"

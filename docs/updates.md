@@ -91,7 +91,8 @@ A target is `mac`, `linux-cli`, `linux-desktop`, or `windows`, each optionally
 `-arm64` or `-x64`. Arguments pick the targets, so `mise run release:patch
 linux-cli-x64` ships one Linux CLI archive and leaves every other feed on the
 previous version; a later full release catches them up. Without arguments the
-release runs every target. Each target also has its own patch task, such as
+release runs every target; an empty or blank argument, such as `""` or `''`,
+also means every target. Each target also has its own patch task, such as
 `mise run release:patch:linux-cli-x64`; `mise tasks` lists them. `scripts/release-target.sh` runs one target through
 one phase; `SUPLEX_RELEASE_DRY_RUN=1` prints the targets and stops. A rerun after a failure keeps Linux and Windows
 desktop builds already signed from the same commit. The Tauri app version comes from
@@ -104,6 +105,8 @@ replaces an existing tag. The manifests are published last.
 
 Run `node scripts/test-release-version.mjs` to check version selection,
 development versions, and tag collisions with temporary Git repositories.
+Run `bash scripts/test-release-target.sh` to check how `release-target.sh expand`
+reads empty, blank, quoted, group, and unknown targets.
 
 ### Development channel
 

@@ -90,10 +90,11 @@ jobs:
       - run: cargo nextest run -p suplex -p suplex-exception -p suplex-bootstrap --all-targets --profile ci
       - name: Generated TypeScript contracts are committed
         run: git diff --exit-code -- apps/web/contracts/generated
-      - name: Build-cache and cleanup script checks
+      - name: Build-cache, cleanup, and release-target script checks
         run: |
           sh scripts/test-sccache-wrapper.sh
           bash scripts/test-clean-target.sh
+          bash scripts/test-release-target.sh
       - name: Enforce persistent target size limit
         if: ${{ always() && steps.rust-target.outcome == 'success' }}
         run: |

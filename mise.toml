@@ -29,6 +29,10 @@ SUPLEX_TAILSCALE_EXPOSURE = "serve"
 SUPLEX_BIND_ADDRESS = "127.0.0.1"
 _.path = "./node_modules/.bin"
 
+# A run script without a shebang runs in sh, which is dash on Linux. A script that uses bash
+# syntax ([[, source, arrays) starts with #!/usr/bin/env bash, and then set -e, because mise
+# runs a script with a shebang without errexit. Keep that syntax to macOS's bash 3.2.
+
 # --- Root verbs ---
 
 [tasks.setup]
@@ -145,6 +149,8 @@ done
 [tasks."server:dist:linux"]
 description = "Build the Linux suplex binary in Docker for arm64 and x64 and pack each under dist/linux/<arch>; x64 builds on SUPLEX_BUILD_HOST when it answers (SUPLEX_BUILD_HOST picks another host, empty builds here); the telemetry key comes from the 1Password Suplex vault"
 run = '''
+#!/usr/bin/env bash
+set -e
 source scripts/onepassword.sh
 onepassword_setup_service_account
 for arch in arm64 x64; do
@@ -155,6 +161,8 @@ done
 [tasks."server:publish:linux"]
 description = "Publish the Linux suplex tarballs from dist/linux with R2 credentials from 1Password"
 run = '''
+#!/usr/bin/env bash
+set -e
 source scripts/onepassword.sh
 onepassword_setup_service_account
 for arch in arm64 x64; do
@@ -167,6 +175,8 @@ done
 [tasks."hosted:dev"]
 description = "Run the hosted service (billing, accounts, suplex.sh) from source against the provider sandboxes"
 run = '''
+#!/usr/bin/env bash
+set -e
 source scripts/onepassword.sh
 onepassword_setup_service_account
 # `mise run hosted:tunnel` routes SUPLEX_SANDBOX_ORIGIN (set in mise.local.toml) to this port.
@@ -186,6 +196,8 @@ op run --env-file "$env_file" -- cargo run --manifest-path apps/server/Cargo.tom
 [tasks."hosted:tunnel"]
 description = "Run the named Cloudflare Tunnel for the local billing service"
 run = '''
+#!/usr/bin/env bash
+set -e
 source scripts/onepassword.sh
 onepassword_setup_service_account
 token=$(op read op://Suplex/5lbbk347vbx7espnpidrywhsqq/CLOUDFLARED_BILLING_TUNNEL_TOKEN)
@@ -196,6 +208,8 @@ exec cloudflared tunnel --no-autoupdate run --token "$token"
 [tasks."hosted:dns"]
 description = "Point suplex.sh and www.suplex.sh at suplex-production with Cloudflare DNS records"
 run = '''
+#!/usr/bin/env bash
+set -e
 source scripts/onepassword.sh
 onepassword_setup_service_account
 export CF_DNS_ACCOUNT_ID="$(op read op://Suplex/4dhocwhz4orklgrt3mbvvdx4ay/CF_DNS_ACCOUNT_ID)"
@@ -261,6 +275,8 @@ run = "sh scripts/desktop-install.sh"
 [tasks."desktop:dist:signed"]
 description = "Bundle the host runtime, then package, sign, notarize, and staple the Apple silicon and Intel releases with both update feeds; Apple and updater credentials come from the 1Password Suplex vault"
 run = '''
+#!/usr/bin/env bash
+set -e
 source scripts/onepassword.sh
 onepassword_setup_service_account
 for arch in arm64 x64; do
@@ -272,6 +288,8 @@ shasum -a 256 apps/desktop/release/*/Suplex-*.dmg
 [tasks."desktop:publish"]
 description = "Publish the signed desktop release with R2 credentials from 1Password"
 run = '''
+#!/usr/bin/env bash
+set -e
 source scripts/onepassword.sh
 onepassword_setup_service_account
 for arch in arm64 x64; do
@@ -319,6 +337,8 @@ run = "pnpm --filter suplex-mobile android:build"
 [tasks."mobile:release"]
 description = "Build the iOS and Android apps from the latest release tag, sign them, submit iOS for App Review, and release Android on the Google Play internal track (SUPLEX_MOBILE_PLATFORMS=ios or android limits the platforms; SUPLEX_PLAY_TRACK picks another Play track); store credentials come from the 1Password Suplex vault"
 run = '''
+#!/usr/bin/env bash
+set -e
 source scripts/onepassword.sh
 onepassword_setup_service_account
 op run --env-file apps/mobile/release.env -- bash scripts/release-mobile.sh
@@ -393,6 +413,8 @@ run = "env -u RUSTUP_TOOLCHAIN cargo run -q -p suplex-bootstrap --release -- ins
 [tasks."bootstrap:release"]
 description = "Build, sign, and publish suplex-bootstrap for macOS and Linux, which suplex.sh/bootstrap.sh installs; bump the version in apps/bootstrap/Cargo.toml first"
 run = '''
+#!/usr/bin/env bash
+set -e
 source scripts/onepassword.sh
 onepassword_setup_service_account
 docker info >/dev/null 2>&1 || { echo "Start Docker first; the Linux build runs in Docker." >&2; exit 1; }
@@ -495,6 +517,8 @@ done
 hide = true
 description = "Verify the checkout and Docker are ready for a release"
 run = '''
+#!/usr/bin/env bash
+set -e
 git --no-pager diff --check
 # Version files may be dirty from an earlier failed run; _release:bump resumes that version.
 [[ -z "$(git status --porcelain -- . ':!package.json' ':!apps/desktop/package.json' ':!apps/mobile/package.json' ':!apps/server/Cargo.toml' ':!apps/desktop/src-tauri/Cargo.toml' ':!Cargo.lock')" ]] || { echo "Commit or remove working-tree changes before releasing." >&2; exit 1; }
@@ -514,6 +538,8 @@ NODE
 hide = true
 description = "Fetch or verify the Suplex 1Password service account"
 run = '''
+#!/usr/bin/env bash
+set -e
 source scripts/onepassword.sh
 onepassword_setup_service_account
 '''
@@ -522,6 +548,8 @@ onepassword_setup_service_account
 hide = true
 description = "Bump the release version, or resume the version of a failed release run"
 run = '''
+#!/usr/bin/env bash
+set -e
 # Uncommitted version files, or HEAD already tagged with this version, mean an earlier release run failed; resume that version.
 version="$(node -p "require('./package.json').version")"
 if [[ "$(git rev-parse -q --verify "refs/tags/v$version^{commit}")" == "$(git rev-parse HEAD)" ]]; then
@@ -538,6 +566,8 @@ fi
 hide = true
 description = "Commit, tag, and push the released desktop version"
 run = '''
+#!/usr/bin/env bash
+set -e
 version="$(node -p "require('./package.json').version")"
 # A rerun after a failed publish finds the tag on HEAD already; only push again.
 if [[ "$(git rev-parse -q --verify "refs/tags/v$version^{commit}")" != "$(git rev-parse HEAD)" ]]; then

@@ -12,8 +12,15 @@ phase="${1:?phase: expand, build, files, or manifest}"
 shift
 
 expand() {
+  # A target name has no quotes or blanks. A caller can send an empty list as '' or "",
+  # or a list as one quoted word, so quotes separate names like blanks do.
+  local list out=" " name names n
+  list="$(printf '%s ' "$@" | tr "'\"" '  ')"
+  set -f
+  # shellcheck disable=SC2086 # split the list into names
+  set -- $list
+  set +f
   [[ $# -gt 0 ]] || { echo "$all"; return; }
-  local out=" " name names n
   for name in "$@"; do
     case "$name" in
       mac|linux-cli|linux-desktop|windows) names="$name-arm64 $name-x64" ;;

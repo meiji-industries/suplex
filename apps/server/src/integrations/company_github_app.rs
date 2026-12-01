@@ -19,6 +19,25 @@ use crate::shared::fs::{read_optional, write_private};
 
 const API: &str = "https://api.github.com";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupError {
+    BadRequest(&'static str),
+    Conflict(&'static str),
+    Unavailable(&'static str),
+}
+
+impl std::fmt::Display for SetupError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadRequest(message) | Self::Conflict(message) | Self::Unavailable(message) => {
+                formatter.write_str(message)
+            }
+        }
+    }
+}
+
+impl std::error::Error for SetupError {}
+
 #[derive(Serialize, Deserialize)]
 struct App {
     id: u64,
@@ -42,7 +61,7 @@ struct Connection {
     installation_id: u64,
 }
 
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Debug, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct CompanyGithubAppStatus {
@@ -51,7 +70,7 @@ pub struct CompanyGithubAppStatus {
     pub manage_url: Option<String>,
 }
 
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Debug, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct CompanyGithubAppManifest {
@@ -59,10 +78,21 @@ pub struct CompanyGithubAppManifest {
     pub manifest: String,
 }
 
+fn unavailable<E>(message: &'static str) -> impl FnOnce(E) -> SetupError {
+    move |_| SetupError::Unavailable(message)
+}
+
 pub struct CompanyApp(PathBuf);
 
 impl CompanyApp {
     pub fn open(company: &str) -> AccessResult<Option<Self>> {
+        let Some(root) = credentials_directory() else {
+            return Ok(None);
+        };
+        Self::open_in(root, company).map(Some)
+    }
+
+    pub(crate) fn open_in(root: &Path, company: &str) -> AccessResult<Self> {
         if company.is_empty()
             || !company
                 .bytes()
@@ -70,10 +100,7 @@ impl CompanyApp {
         {
             return Err("Invalid company ID".into());
         }
-        Ok(
-            credentials_directory()
-                .map(|root| Self(root.join("company-github-apps").join(company))),
-        )
+        Ok(Self(root.join("company-github-apps").join(company)))
     }
 
     fn read<T: serde::de::DeserializeOwned>(&self, name: &str) -> AccessResult<Option<T>> {
@@ -130,13 +157,23 @@ impl CompanyApp {
         user: String,
         organization: &str,
         origin: &str,
-    ) -> AccessResult<CompanyGithubAppManifest> {
+    ) -> Result<CompanyGithubAppManifest, SetupError> {
+        const ERROR: &str =
+            "Suplex could not start GitHub App setup. Return to company settings and retry.";
         if !valid_slug(organization) {
-            return Err("Enter a GitHub organization login".into());
+            return Err(SetupError::BadRequest("Enter a GitHub organization login"));
         }
-        let _lock = credential_lock(&self.0.join("setup.lock")).await?;
-        if self.read::<Connection>("connection.json")?.is_some() {
-            return Err("Remove the existing GitHub App connection first".into());
+        let _lock = credential_lock(&self.0.join("setup.lock"))
+            .await
+            .map_err(unavailable(ERROR))?;
+        if self
+            .read::<Connection>("connection.json")
+            .map_err(unavailable(ERROR))?
+            .is_some()
+        {
+            return Err(SetupError::Conflict(
+                "Delete the existing GitHub App connection first.",
+            ));
         }
         let state = Uuid::new_v4();
         let callback = format!("{origin}/api/companies/{company}/github-app");
@@ -150,9 +187,12 @@ impl CompanyApp {
                 expires_at: Utc::now() + Duration::hours(1),
                 app: None,
             },
-        )?;
+        )
+        .map_err(unavailable(ERROR))?;
         Ok(CompanyGithubAppManifest {
-            action: format!("https://github.com/organizations/{organization}/settings/apps/new?state={state}"),
+            action: format!(
+                "https://github.com/organizations/{organization}/settings/apps/new?state={state}"
+            ),
             manifest: json!({
                 "name": format!("Suplex {}", &state.simple().to_string()[..8]),
                 "url": origin,
@@ -165,22 +205,34 @@ impl CompanyApp {
         })
     }
 
-    pub async fn register(&self, user: &str, state: Uuid, code: &str) -> AccessResult<String> {
+    pub async fn register(
+        &self,
+        user: &str,
+        state: Uuid,
+        code: &str,
+    ) -> Result<String, SetupError> {
         self.register_at(user, state, code, API).await
     }
 
-    async fn register_at(
+    pub(crate) async fn register_at(
         &self,
         user: &str,
         state: Uuid,
         code: &str,
         api: &str,
-    ) -> AccessResult<String> {
-        let _lock = credential_lock(&self.0.join("setup.lock")).await?;
+    ) -> Result<String, SetupError> {
+        const ERROR: &str =
+            "Suplex could not complete GitHub App setup. Return to company settings and retry.";
+        let _lock = credential_lock(&self.0.join("setup.lock"))
+            .await
+            .map_err(unavailable(ERROR))?;
         let mut setup = self
-            .pending(user)?
+            .pending(user)
+            .map_err(unavailable(ERROR))?
             .filter(|s| s.state == state)
-            .ok_or("GitHub App setup expired")?;
+            .ok_or(SetupError::Conflict(
+                "GitHub App setup expired. Start the setup again.",
+            ))?;
         if let Some(app) = &setup.app {
             return Ok(install_url(&app.slug));
         }
@@ -190,42 +242,62 @@ impl CompanyApp {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         {
-            return Err("Invalid GitHub registration code".into());
+            return Err(SetupError::BadRequest("Invalid GitHub registration code"));
         }
-        let response = client()?
+        let response = client()
+            .map_err(unavailable(ERROR))?
             .post(format!("{api}/app-manifests/{code}/conversions"))
             .send()
-            .await?
-            .error_for_status()?;
-        let app: App = response.json().await?;
+            .await
+            .map_err(unavailable(ERROR))?
+            .error_for_status()
+            .map_err(unavailable(ERROR))?;
+        let app: App = response.json().await.map_err(unavailable(ERROR))?;
         if app.id == 0 || !valid_slug(&app.slug) {
-            return Err("GitHub returned invalid App credentials".into());
+            return Err(SetupError::Unavailable(
+                "GitHub returned invalid App credentials.",
+            ));
         }
         let url = install_url(&app.slug);
         setup.app = Some(app);
         setup.expires_at = Utc::now() + Duration::days(7);
-        self.save("setup.json", &setup)?;
+        self.save("setup.json", &setup)
+            .map_err(unavailable(ERROR))?;
         Ok(url)
     }
 
-    pub async fn connect(&self, user: &str, state: Option<Uuid>) -> AccessResult<()> {
+    pub async fn connect(&self, user: &str, state: Option<Uuid>) -> Result<(), SetupError> {
         self.connect_at(user, state, API).await
     }
 
-    async fn connect_at(&self, user: &str, state: Option<Uuid>, api: &str) -> AccessResult<()> {
-        let _lock = credential_lock(&self.0.join("setup.lock")).await?;
+    pub(crate) async fn connect_at(
+        &self,
+        user: &str,
+        state: Option<Uuid>,
+        api: &str,
+    ) -> Result<(), SetupError> {
+        const ERROR: &str = "GitHub could not verify the App. Try again.";
+        let _lock = credential_lock(&self.0.join("setup.lock"))
+            .await
+            .map_err(unavailable(ERROR))?;
         let setup = self
-            .pending(user)?
+            .pending(user)
+            .map_err(unavailable(ERROR))?
             .filter(|setup| state.is_none_or(|state| setup.state == state))
-            .ok_or("GitHub App setup expired")?;
-        let app = setup.app.ok_or("GitHub App registration is incomplete")?;
+            .ok_or(SetupError::Conflict(
+                "GitHub App setup expired. Start the setup again.",
+            ))?;
+        let app = setup.app.ok_or(SetupError::Conflict(
+            "GitHub App registration is incomplete. Start the setup again.",
+        ))?;
         let mut settings = Settings {
             app_id: app.id,
             installation_id: 0,
             repository: String::new(),
+            slug: Some(app.slug.clone()),
         };
-        let jwt = settings.jwt(&app.pem)?;
-        let client = client()?;
+        let jwt = settings.jwt(&app.pem).map_err(unavailable(ERROR))?;
+        let client = client().map_err(unavailable(ERROR))?;
         #[derive(Deserialize)]
         struct Installation {
             id: u64,
@@ -238,14 +310,23 @@ impl CompanyApp {
             login: String,
         }
         // Look up the installation GitHub associates with this private App and its intended org.
-        let installation: Installation = client
+        let installation_response = client
             .get(format!("{api}/orgs/{}/installation", setup.organization))
             .bearer_auth(&jwt)
             .send()
-            .await?
-            .error_for_status()?
+            .await
+            .map_err(unavailable(ERROR))?;
+        if installation_response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(SetupError::Conflict(
+                "Install the App in GitHub, then check the connection again.",
+            ));
+        }
+        let installation: Installation = installation_response
+            .error_for_status()
+            .map_err(unavailable(ERROR))?
             .json()
-            .await?;
+            .await
+            .map_err(unavailable(ERROR))?;
         if installation.id == 0
             || installation.app_id != app.id
             || installation.target_type != "Organization"
@@ -254,11 +335,16 @@ impl CompanyApp {
                 .login
                 .eq_ignore_ascii_case(&setup.organization)
         {
-            return Err("GitHub App installation belongs to a different organization".into());
+            return Err(SetupError::Conflict(
+                "Install the App on the configured GitHub organization.",
+            ));
         }
         let installation_id = installation.id;
         settings.installation_id = installation_id;
-        let token = settings.token(&client, api, &jwt, None).await?;
+        let token = settings
+            .token(&client, api, &jwt, None)
+            .await
+            .map_err(unavailable(ERROR))?;
         #[derive(Deserialize)]
         struct Repositories {
             total_count: u64,
@@ -267,19 +353,26 @@ impl CompanyApp {
             .get(format!("{api}/installation/repositories?per_page=1"))
             .bearer_auth(&token.token)
             .send()
-            .await?
-            .error_for_status()?
+            .await
+            .map_err(unavailable(ERROR))?
+            .error_for_status()
+            .map_err(unavailable(ERROR))?
             .json()
-            .await?;
+            .await
+            .map_err(unavailable(ERROR))?;
         if repositories.total_count == 0 {
-            return Err("Select at least one repository in GitHub".into());
+            return Err(SetupError::Conflict(
+                "Select at least one repository in GitHub, then check the connection again.",
+            ));
         }
         client
             .get(format!("{api}/rate_limit"))
             .bearer_auth(&token.token)
             .send()
-            .await?
-            .error_for_status()?;
+            .await
+            .map_err(unavailable(ERROR))?
+            .error_for_status()
+            .map_err(unavailable(ERROR))?;
         self.save(
             "connection.json",
             &Connection {
@@ -287,8 +380,9 @@ impl CompanyApp {
                 app,
                 installation_id,
             },
-        )?;
-        Self::remove(&self.0.join("setup.json"))?;
+        )
+        .map_err(unavailable(ERROR))?;
+        Self::remove(&self.0.join("setup.json")).map_err(unavailable(ERROR))?;
         Ok(())
     }
 
@@ -329,6 +423,7 @@ impl CompanyApp {
             app_id: connection.app.id,
             installation_id: connection.installation_id,
             repository: repository.clone(),
+            slug: Some(connection.app.slug.clone()),
         };
         settings
             .cached(&cache.join(format!("{name}.json")), async {
@@ -385,10 +480,7 @@ mod tests {
         routing::{get, post},
     };
     use jwt_simple::prelude::RS256KeyPair;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
+    use std::sync::{Arc, atomic::Ordering};
 
     #[tokio::test]
     async fn setup_verifies_installation_before_activating_only_its_company() {
@@ -415,8 +507,9 @@ mod tests {
                 .contains(&format!("/company_a/github-app/install/{}", setup.state))
         );
         let pem = RS256KeyPair::generate(2048).unwrap().to_pem().unwrap();
-        let installed = Arc::new(AtomicBool::new(false));
-        let installed_fixture = installed.clone();
+        let state_flag = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let installation_state = state_flag.clone();
+        let repos_state = state_flag.clone();
         let router = Router::new()
             .route(
                 "/app-manifests/fixture/conversions",
@@ -425,12 +518,18 @@ mod tests {
                 ),
             )
             .route("/orgs/example-org/installation", get(move || async move {
-                let login = if installed_fixture.load(Ordering::Relaxed) { "Example-Org" } else { "Other-Org" };
-                Json(json!({"id":20,"app_id":10,"target_type":"Organization","account":{"login":login}}))
+                match installation_state.load(Ordering::Relaxed) {
+                    0 => (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))),
+                    1 => (StatusCode::OK, Json(json!({"id":20,"app_id":10,"target_type":"Organization","account":{"login":"Other-Org"}}))),
+                    _ => (StatusCode::OK, Json(json!({"id":20,"app_id":10,"target_type":"Organization","account":{"login":"Example-Org"}}))),
+                }
             }))
             .route(
                 "/installation/repositories",
-                get(|| async { Json(json!({"total_count": 1})) }),
+                get(move || async move {
+                    let count = if repos_state.load(Ordering::Relaxed) == 2 { 0 } else { 1 };
+                    Json(json!({"total_count": count}))
+                }),
             )
             .route(
                 "/rate_limit",
@@ -485,11 +584,30 @@ mod tests {
                 .install_url
                 .is_none()
         );
-        assert!(
+        assert_eq!(
             company
                 .connect_at("admin", Some(setup.state), &api)
                 .await
-                .is_err()
+                .unwrap_err(),
+            SetupError::Conflict("Install the App in GitHub, then check the connection again.")
+        );
+        state_flag.store(1, Ordering::Relaxed);
+        assert_eq!(
+            company
+                .connect_at("admin", Some(setup.state), &api)
+                .await
+                .unwrap_err(),
+            SetupError::Conflict("Install the App on the configured GitHub organization.")
+        );
+        state_flag.store(2, Ordering::Relaxed);
+        assert_eq!(
+            company
+                .connect_at("admin", Some(setup.state), &api)
+                .await
+                .unwrap_err(),
+            SetupError::Conflict(
+                "Select at least one repository in GitHub, then check the connection again."
+            )
         );
         assert!(
             company
@@ -498,11 +616,32 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        installed.store(true, Ordering::Relaxed);
+        state_flag.store(3, Ordering::Relaxed);
         company
             .connect_at("admin", Some(setup.state), &api)
             .await
             .unwrap();
+        assert_eq!(
+            company
+                .start(
+                    "company_a",
+                    "admin".into(),
+                    "Example-Org",
+                    "https://suplex.example",
+                )
+                .await
+                .unwrap_err(),
+            SetupError::Conflict("Delete the existing GitHub App connection first.")
+        );
+        assert_eq!(
+            company
+                .access_at("example-org/selected", &api)
+                .await
+                .unwrap()
+                .unwrap()
+                .bot_login(),
+            Some("test-app[bot]")
+        );
         assert_eq!(
             company.status("admin").unwrap().organization.as_deref(),
             Some("example-org")

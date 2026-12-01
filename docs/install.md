@@ -247,7 +247,7 @@ install it on the organization, and select the repositories Suplex can access.
 Suplex verifies the installation when you return and stores its private key on
 the host. Company projects share the App's API quota for the selected
 repositories. Select **Open GitHub** to change repository access. Select
-**Remove connection** to return the company to its previous GitHub credential.
+**Delete connection** to return the company to its previous GitHub credential.
 
 ### Pilot a customer-owned GitHub App
 

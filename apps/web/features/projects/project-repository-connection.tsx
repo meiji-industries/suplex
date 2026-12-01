@@ -61,10 +61,10 @@ export function ProjectRepositoryConnection({ projectId, repository, repositoryP
     <div className="flex items-center justify-between gap-3">
       <div className="flex items-center gap-2">
         <span role="status" className="inline-flex items-center gap-2">
-          {state.kind === "checking" ? <><Spinner />Check in progress</> : <><StatusLight level={connected ? "green" : "red"} label={connected ? "Connected" : "Disconnected"} />{connected && result?.login ? `@${result.login}` : connected ? "Connected" : "Disconnected"}</>}
+          {state.kind === "checking" ? <><Spinner />Check in progress</> : <><StatusLight level={connected ? "green" : "red"} label={connected ? "Connected" : "Disconnected"} />{connected && result?.method === "github_app" ? "GitHub App" : connected && result?.login ? `@${result.login}` : connected ? "Connected" : "Disconnected"}</>}
         </span>
         <Button type="button" size="icon-xs" variant="ghost" aria-label="Check again" title="Check again" disabled={state.kind === "checking"} onClick={() => void check()}><RefreshCw /></Button>
-        {connected ? <Button type="button" size="icon-xs" variant="ghost" aria-label="Disconnect GitHub" title="Disconnect GitHub" onClick={() => setConfirmDisconnect(true)}><Trash2 /></Button> : null}
+        {connected && result?.method !== "github_app" ? <Button type="button" size="icon-xs" variant="ghost" aria-label="Disconnect GitHub" title="Disconnect GitHub" onClick={() => setConfirmDisconnect(true)}><Trash2 /></Button> : null}
       </div>
       {state.kind !== "checking" && !connected ? result?.method === "cli"
         ? <Button type="button" size="xs" onClick={() => void check()}>Connect</Button>

@@ -14,6 +14,8 @@ pub(super) struct Settings {
     pub(super) app_id: u64,
     pub(super) installation_id: u64,
     pub(super) repository: String,
+    #[serde(default)]
+    pub(super) slug: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -157,7 +159,12 @@ impl Settings {
                 cached
             }
         };
-        Access::for_app(cached.grant.token, self.identity()).map(Some)
+        Access::for_app(
+            cached.grant.token,
+            self.identity(),
+            self.slug.as_deref().map(|slug| format!("{slug}[bot]")),
+        )
+        .map(Some)
     }
 }
 

@@ -96,10 +96,7 @@ async fn checks_with_github(
             .map(|number| {
                 (
                     number,
-                    rows.context["companyId"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
+                    rows.company_id.clone(),
                     configuration["repository"]
                         .as_str()
                         .unwrap_or("")
@@ -621,10 +618,7 @@ async fn read_diff(
                 .ok_or("Task base branch is missing")?;
             Ok(DiffIntent::Local {
                 path: PathBuf::from(path),
-                company: rows.context["companyId"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
+                company: rows.company_id,
                 repository: repository.to_owned(),
                 base_branch: base_branch.to_owned(),
                 pull_request,

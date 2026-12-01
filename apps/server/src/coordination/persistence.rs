@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::sync::Mutex;
 /// Persisted Root inputs. The controller adds live Git and native observations.
 pub struct RootObservationRows {
+    pub company_id: String,
     pub control: TaskControlRow,
     pub context: Value,
     pub dependencies: Vec<DependencyRow>,
@@ -144,39 +145,30 @@ fn typed_rows<T>(
     Ok(rows)
 }
 
-fn json_rows(database: &SuplexDatabase, sql: &str, task_id: &str) -> DatabaseResult<Vec<Value>> {
-    let mut statement = database.connection().prepare(sql)?;
-    let rows = statement
-        .query_map([task_id], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    rows.into_iter()
-        .map(|row| serde_json::from_str(&row).map_err(Into::into))
-        .collect()
-}
-
 pub fn root_observation_rows(
     database: &SuplexDatabase,
     task_id: &str,
 ) -> DatabaseResult<RootObservationRows> {
     let control = task_control(database, task_id)?.ok_or("task_control_missing")?;
-    let context = json_rows(
-        database,
-        r#"SELECT json_object(
-            'companyId',company_id,
-            'configuration',json(configuration_json),
-            'images',json(COALESCE((
-                SELECT json_group_array(json_object('artifactId',id,'filename',filename))
-                FROM (SELECT id,filename FROM suplex_artifacts
-                      WHERE task_id = t.id AND kind IN ('task-image','delivery-image')
-                      ORDER BY created_at,id)
-            ),'[]')),
-            'issueContext',json(issue_context_json))
-            FROM suplex_tasks t WHERE id = ?1"#,
-        task_id,
-    )?
-    .into_iter()
-    .next()
-    .ok_or("task_context_missing")?;
+    let (company_id, context_raw) = database
+        .connection()
+        .query_row(
+            r#"SELECT company_id, json_object(
+                'configuration',json(configuration_json),
+                'images',json(COALESCE((
+                    SELECT json_group_array(json_object('artifactId',id,'filename',filename))
+                    FROM (SELECT id,filename FROM suplex_artifacts
+                          WHERE task_id = t.id AND kind IN ('task-image','delivery-image')
+                          ORDER BY created_at,id)
+                ),'[]')),
+                'issueContext',json(issue_context_json))
+                FROM suplex_tasks t WHERE id = ?1"#,
+            [task_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .ok_or("task_context_missing")?;
+    let context: Value = serde_json::from_str(&context_raw)?;
     let dependencies = typed_rows(
         database,
         "SELECT t.id, t.title, COALESCE(c.status,'backlog') AS status
@@ -225,6 +217,7 @@ pub fn root_observation_rows(
         .or_else(|| workers.first())
         .cloned();
     Ok(RootObservationRows {
+        company_id,
         control,
         context,
         dependencies,

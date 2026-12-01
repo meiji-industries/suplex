@@ -434,6 +434,7 @@ pub struct Access {
     token: Option<String>,
     source: CredentialSource,
     request_identity: String,
+    bot_login: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -579,7 +580,7 @@ impl Access {
         company: Option<&str>,
         repository: &str,
     ) -> AccessResult<Option<Self>> {
-        if let Some(company) = company
+        if let Some(company) = company.filter(|company| !company.is_empty())
             && let Some(app) = super::company_github_app::CompanyApp::open(company)?
             && let Some(access) = app.access(repository).await?
         {
@@ -598,10 +599,21 @@ impl Access {
         Self::load().await
     }
 
-    pub(super) fn for_app(token: String, request_identity: String) -> AccessResult<Self> {
+    pub(super) fn for_app(
+        token: String,
+        request_identity: String,
+        bot_login: Option<String>,
+    ) -> AccessResult<Self> {
         let mut access = Self::for_api("https://api.github.com", Some(token))?;
         access.request_identity = request_identity;
+        access.bot_login = bot_login;
         Ok(access)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_bot_login(mut self, login: impl Into<String>) -> Self {
+        self.bot_login = Some(login.into());
+        self
     }
 
     pub async fn load() -> AccessResult<Self> {
@@ -693,6 +705,7 @@ impl Access {
             ),
             token,
             source: CredentialSource::None,
+            bot_login: None,
         })
     }
 
@@ -706,6 +719,10 @@ impl Access {
 
     pub(crate) fn is_app(&self) -> bool {
         self.request_identity.starts_with("github-app:")
+    }
+
+    pub(crate) fn bot_login(&self) -> Option<&str> {
+        self.bot_login.as_deref()
     }
 
     pub(crate) fn request_identity(&self) -> &str {

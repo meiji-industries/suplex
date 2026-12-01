@@ -1248,6 +1248,7 @@ mod tests {
             process_start_time: "start".into(),
         });
         let rows = RootObservationRows {
+            company_id: "company_fixture".into(),
             control,
             context: json!({"configuration":{"visualEvidence":"off"},"images":[]}),
             dependencies: vec![],

@@ -197,6 +197,7 @@ mod tests {
                 id: "task".into(),
                 status: TaskStatus::Active,
                 rows: RootObservationRows {
+                    company_id: "company_fixture".into(),
                     control: crate::tasks::control::TaskControlRow::fixture(),
                     context: Value::Null,
                     dependencies: Vec::new(),

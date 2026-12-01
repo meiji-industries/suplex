@@ -1107,6 +1107,8 @@ pub struct Github {
     rate_limits: Arc<RateLimits>,
     route_app: bool,
     company: Option<String>,
+    #[cfg(test)]
+    app_override: Option<Arc<Access>>,
     pub retry_pauses: Vec<Duration>,
 }
 
@@ -1117,8 +1119,16 @@ impl Github {
             access,
             route_app: false,
             company: None,
+            #[cfg(test)]
+            app_override: None,
             retry_pauses: vec![Duration::from_secs(2), Duration::from_secs(6)],
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_app_access(mut self, access: Access) -> Self {
+        self.app_override = Some(Arc::new(access));
+        self
     }
 
     pub async fn load() -> GithubResult<Self> {
@@ -1142,6 +1152,10 @@ impl Github {
     }
 
     async fn app_access(&self, repository: &str) -> GithubResult<Option<Access>> {
+        #[cfg(test)]
+        if let Some(access) = &self.app_override {
+            return Ok(Some((**access).clone()));
+        }
         if !self.route_app {
             return Ok(None);
         }
@@ -1153,6 +1167,16 @@ impl Github {
                     redact_summary(&error.to_string()),
                 )
             })
+    }
+
+    pub(crate) async fn comment_actor_path(&self, repository: &str) -> GithubResult<String> {
+        Ok(match self.app_access(repository).await? {
+            Some(access) if access.bot_login().is_some() => {
+                let login = access.bot_login().expect("checked");
+                format!("/users/{}", crate::shared::encode_uri_component(login))
+            }
+            _ => "/user".to_owned(),
+        })
     }
 
     pub async fn token_for(&self, repository: &str) -> GithubResult<Option<String>> {
@@ -1304,6 +1328,19 @@ impl Github {
     ) -> GithubResult<(u16, String)> {
         let reply = self.send(method, path, body, "GitHub request").await?;
         Ok((reply.status, reply.body))
+    }
+
+    /// One repository-scoped GitHub REST request, routing non-`/repos/` paths
+    /// through the company/repository GitHub App when one applies.
+    pub(crate) async fn raw_for_repository(
+        &self,
+        repository: &str,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> GithubResult<(u16, String)> {
+        let app = self.app_access(repository).await?.map(Self::new);
+        app.as_ref().unwrap_or(self).raw(method, path, body).await
     }
 
     /// One conditional GET: `None` when GitHub answers 304 for `etag`, else the new ETag.

@@ -10,6 +10,9 @@ use crate::{
     shared::time::now_millis_rfc3339,
 };
 use crate::{
+    http::contracts::typed::storage::{
+        StorageAlert, StorageAlertReason, StorageAlertSeverity, StorageHealthStatus,
+    },
     identity::auth::AuthUser,
     platform::database::SuplexDatabase,
     profiles::agent_profiles,
@@ -138,71 +141,233 @@ fn filesystem_bytes(path: &Path) -> Option<(u64, u64)> {
     ))
 }
 
-pub(crate) fn artifact_check(path: Option<&Path>) -> Value {
-    let Some(path) = path else {
-        return check(
-            "artifact-root",
-            "Artifact root",
-            "unhealthy",
-            "Artifact storage is not configured",
-            json!({"writable":false,"readable":false}),
-        );
-    };
-    let result = (|| {
-        std::fs::create_dir_all(path).ok()?;
-        let probe = path.join(format!(
-            ".suplex-health-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&probe)
-            .ok()?;
-        let written = std::io::Write::write_all(&mut file, b"ok").is_ok();
-        drop(file);
-        let removed = std::fs::remove_file(&probe).is_ok();
-        (written && removed)
-            .then(|| filesystem_bytes(path))
-            .flatten()
-    })();
-    match result {
-        Some((free, _)) => check(
-            "artifact-root",
-            "Artifact root",
-            if free >= MINIMUM_ARTIFACT_FREE_BYTES {
-                "healthy"
-            } else {
-                "unhealthy"
-            },
-            if free >= MINIMUM_ARTIFACT_FREE_BYTES {
-                "Artifact storage is writable with sufficient space"
-            } else {
-                "Artifact storage is low on space"
-            },
-            json!({"writable":true,"readable":true,"freeBytes":free}),
-        ),
-        None => check(
-            "artifact-root",
-            "Artifact root",
-            "unhealthy",
-            "Artifact storage is not writable or cannot be inspected",
-            json!({"writable":false,"readable":false}),
-        ),
+/// What the artifact root write probe found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ArtifactProbe {
+    NotConfigured,
+    Writable {
+        free: u64,
+        total: u64,
+    },
+    /// The probe could not write, read space, or remove its file. The error
+    /// stays so that a full disk is not reported as a permission problem.
+    Failed {
+        error_kind: Option<std::io::ErrorKind>,
+        raw_os_error: Option<i32>,
+        space: Option<(u64, u64)>,
+    },
+}
+
+impl ArtifactProbe {
+    /// The filesystem reports no space or no quota left.
+    pub(crate) fn disk_full(&self) -> bool {
+        match self {
+            Self::Failed {
+                error_kind,
+                raw_os_error,
+                space,
+            } => {
+                matches!(raw_os_error, Some(code) if *code == libc::ENOSPC || *code == libc::EDQUOT)
+                    || matches!(
+                        error_kind,
+                        Some(std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded)
+                    )
+                    || space.is_some_and(|(free, _)| free < MINIMUM_ARTIFACT_FREE_BYTES)
+            }
+            Self::NotConfigured | Self::Writable { .. } => false,
+        }
+    }
+
+    fn space(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Writable { free, total } => Some((*free, *total)),
+            Self::Failed { space, .. } => *space,
+            Self::NotConfigured => None,
+        }
     }
 }
 
-fn disk_check(worktree: Option<&Path>, artifact: Option<&Path>, minimum_gb: Option<f64>) -> Value {
-    fn bytes(path: Option<&Path>) -> Option<(&Path, (u64, u64))> {
-        let path = path?;
-        Some((path, filesystem_bytes(path)?))
+/// Write, then remove, a small file in the artifact root.
+pub(crate) fn probe_artifact_root(path: Option<&Path>) -> ArtifactProbe {
+    let Some(path) = path else {
+        return ArtifactProbe::NotConfigured;
+    };
+    let failed = |error: std::io::Error| ArtifactProbe::Failed {
+        error_kind: Some(error.kind()),
+        raw_os_error: error.raw_os_error(),
+        space: filesystem_bytes(path),
+    };
+    if let Err(error) = std::fs::create_dir_all(path) {
+        return failed(error);
     }
-    let Some((
-        (worktree, (worktree_free, worktree_total)),
-        (artifact, (artifact_free, artifact_total)),
-    )) = bytes(worktree).zip(bytes(artifact))
-    else {
+    let probe = path.join(format!(
+        ".suplex-health-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut file = match OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(file) => file,
+        Err(error) => return failed(error),
+    };
+    let written =
+        std::io::Write::write_all(&mut file, b"ok").and_then(|()| std::io::Write::flush(&mut file));
+    drop(file);
+    let removed = std::fs::remove_file(&probe);
+    if let Err(error) = written.and(removed) {
+        return failed(error);
+    }
+    match filesystem_bytes(path) {
+        Some((free, total)) => ArtifactProbe::Writable { free, total },
+        None => ArtifactProbe::Failed {
+            error_kind: None,
+            raw_os_error: None,
+            space: None,
+        },
+    }
+}
+
+pub(crate) fn artifact_check_from(probe: &ArtifactProbe) -> Value {
+    let label = "Artifact root";
+    match probe {
+        ArtifactProbe::NotConfigured => check(
+            "artifact-root",
+            label,
+            "unhealthy",
+            "Artifact storage is not configured",
+            json!({"writable":false,"readable":false}),
+        ),
+        ArtifactProbe::Writable { free, .. } => {
+            let enough = *free >= MINIMUM_ARTIFACT_FREE_BYTES;
+            check(
+                "artifact-root",
+                label,
+                if enough { "healthy" } else { "unhealthy" },
+                if enough {
+                    "Artifact storage is writable with sufficient space"
+                } else {
+                    "Artifact storage is low on space"
+                },
+                json!({"writable":true,"readable":true,"freeBytes":free}),
+            )
+        }
+        ArtifactProbe::Failed {
+            error_kind,
+            raw_os_error,
+            space,
+        } => {
+            let full = probe.disk_full();
+            let mut details = json!({"writable":false,"readable":false,"diskFull":full});
+            if let Some(kind) = error_kind {
+                details["error"] = json!(format!("{kind:?}"));
+            }
+            if let Some(code) = raw_os_error {
+                details["rawOsError"] = json!(code);
+            }
+            if let Some((free, _)) = space {
+                details["freeBytes"] = json!(free);
+            }
+            check(
+                "artifact-root",
+                label,
+                "unhealthy",
+                if full {
+                    "Artifact storage is full. Suplex cannot write task files"
+                } else {
+                    "Artifact storage is not writable or cannot be inspected"
+                },
+                details,
+            )
+        }
+    }
+}
+
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+/// The early warning starts at least this much above the minimum.
+const EARLY_WARNING_MARGIN_BYTES: f64 = 5.0 * GIB;
+/// A database log larger than this did not checkpoint for a long time.
+pub(crate) const LARGE_WAL_BYTES: u64 = 100 * 1024 * 1024;
+
+/// How close free space is to the configured minimum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DiskTier {
+    Healthy,
+    Warning,
+    Critical,
+}
+
+/// Health warns below `max(minimum * 1.5, minimum + 5 GB)`, before the minimum is reached.
+pub(crate) fn warning_free_bytes(minimum_bytes: f64) -> f64 {
+    if minimum_bytes <= 0.0 {
+        return 0.0;
+    }
+    (minimum_bytes * 1.5).max(minimum_bytes + EARLY_WARNING_MARGIN_BYTES)
+}
+
+/// Critical below the minimum, a warning below the early buffer. A minimum of 0 is off.
+pub(crate) fn disk_tier(free: u64, minimum_bytes: f64) -> DiskTier {
+    let free = free as f64;
+    if minimum_bytes <= 0.0 {
+        DiskTier::Healthy
+    } else if free < minimum_bytes {
+        DiskTier::Critical
+    } else if free < warning_free_bytes(minimum_bytes) {
+        DiskTier::Warning
+    } else {
+        DiskTier::Healthy
+    }
+}
+
+/// The free and total bytes of the worktree and artifact roots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiskSpace {
+    pub worktree: PathBuf,
+    pub worktree_free: u64,
+    pub worktree_total: u64,
+    pub artifact: PathBuf,
+    pub artifact_free: u64,
+    pub artifact_total: u64,
+}
+
+impl DiskSpace {
+    pub(crate) fn measure(worktree: Option<&Path>, artifact: Option<&Path>) -> Option<Self> {
+        let (worktree, artifact) = worktree.zip(artifact)?;
+        let ((worktree_free, worktree_total), (artifact_free, artifact_total)) =
+            filesystem_bytes(worktree).zip(filesystem_bytes(artifact))?;
+        Some(Self {
+            worktree: worktree.to_path_buf(),
+            worktree_free,
+            worktree_total,
+            artifact: artifact.to_path_buf(),
+            artifact_free,
+            artifact_total,
+        })
+    }
+
+    /// The root with the least free space, as (free, total).
+    pub(crate) fn least_free(&self) -> (u64, u64) {
+        if self.worktree_free <= self.artifact_free {
+            (self.worktree_free, self.worktree_total)
+        } else {
+            (self.artifact_free, self.artifact_total)
+        }
+    }
+}
+
+fn gb(bytes: f64) -> String {
+    format!("{:.2} GB", bytes / GIB)
+}
+
+fn minimum_bytes(minimum_gb: f64) -> f64 {
+    minimum_gb * GIB
+}
+
+#[cfg(test)]
+fn disk_check(worktree: Option<&Path>, artifact: Option<&Path>, minimum_gb: Option<f64>) -> Value {
+    disk_check_from(DiskSpace::measure(worktree, artifact).as_ref(), minimum_gb)
+}
+
+pub(crate) fn disk_check_from(space: Option<&DiskSpace>, minimum_gb: Option<f64>) -> Value {
+    let (Some(space), Some(minimum_gb)) = (space, minimum_gb) else {
         return check(
             "disk-space",
             "Disk space",
@@ -211,40 +376,199 @@ fn disk_check(worktree: Option<&Path>, artifact: Option<&Path>, minimum_gb: Opti
             json!({}),
         );
     };
-    let Some(minimum_gb) = minimum_gb else {
-        return check(
-            "disk-space",
-            "Disk space",
+    let minimum = minimum_bytes(minimum_gb);
+    let roots = [
+        ("Worktree root", space.worktree_free),
+        ("Artifact root", space.artifact_free),
+    ];
+    let tier = roots
+        .iter()
+        .map(|(_, free)| disk_tier(*free, minimum))
+        .max()
+        .unwrap_or(DiskTier::Healthy);
+    let low = roots
+        .iter()
+        .filter(|(_, free)| disk_tier(*free, minimum) != DiskTier::Healthy)
+        .map(|(label, free)| format!("{label}: {} free", gb(*free as f64)))
+        .collect::<Vec<_>>();
+    let (status, summary) = match tier {
+        DiskTier::Healthy => (
+            "healthy",
+            "Free disk space meets the configured minimum".to_owned(),
+        ),
+        DiskTier::Warning => (
             "warning",
-            "Free disk space could not be read",
-            json!({}),
-        );
+            format!(
+                "{}; free space is close to the minimum of {}",
+                low.join("; "),
+                gb(minimum)
+            ),
+        ),
+        DiskTier::Critical => (
+            "unhealthy",
+            format!("{}; minimum is {}", low.join("; "), gb(minimum)),
+        ),
     };
-    let minimum = minimum_gb * (1024_u64.pow(3) as f64);
-    let gb = |bytes: f64| format!("{:.2} GB", bytes / 1024_f64.powi(3));
-    let low = [
-        ("Worktree root", worktree_free),
-        ("Artifact root", artifact_free),
-    ]
-    .into_iter()
-    .filter(|(_, free)| minimum > 0.0 && (*free as f64) < minimum)
-    .map(|(label, free)| format!("{label}: {} free", gb(free as f64)))
-    .collect::<Vec<_>>();
     check(
         "disk-space",
         "Disk space",
-        if low.is_empty() { "healthy" } else { "warning" },
-        &if low.is_empty() {
-            "Free disk space meets the configured minimum".to_owned()
-        } else {
-            format!("{}; minimum is {}", low.join("; "), gb(minimum))
-        },
+        status,
+        &summary,
         json!({
-            "freeBytes":worktree_free.min(artifact_free),"minFreeBytes":js_number(minimum),
-            "worktreeRoot":worktree.display().to_string(),"worktreeFreeBytes":worktree_free,"worktreeTotalBytes":worktree_total,
-            "artifactRoot":artifact.display().to_string(),"artifactFreeBytes":artifact_free,"artifactTotalBytes":artifact_total,
+            "freeBytes":space.worktree_free.min(space.artifact_free),"minFreeBytes":js_number(minimum),
+            "warningFreeBytes":js_number(warning_free_bytes(minimum)),
+            "worktreeRoot":space.worktree.display().to_string(),"worktreeFreeBytes":space.worktree_free,"worktreeTotalBytes":space.worktree_total,
+            "artifactRoot":space.artifact.display().to_string(),"artifactFreeBytes":space.artifact_free,"artifactTotalBytes":space.artifact_total,
         }),
     )
+}
+
+/// The size of the SQLite write-ahead log next to `database_path`.
+pub(crate) fn wal_bytes(database_path: &Path) -> Option<u64> {
+    let mut wal = database_path.as_os_str().to_owned();
+    wal.push("-wal");
+    std::fs::metadata(PathBuf::from(wal))
+        .ok()
+        .map(|metadata| metadata.len())
+}
+
+/// One measurement of the storage that Suplex writes to.
+#[derive(Debug, Clone)]
+pub(crate) struct StorageObservation {
+    pub disk: Option<DiskSpace>,
+    pub artifact: ArtifactProbe,
+    pub minimum_gb: Option<f64>,
+    pub wal_bytes: Option<u64>,
+}
+
+impl StorageObservation {
+    /// Blocking: it reads filesystems and writes a probe file.
+    pub(crate) fn observe(
+        worktree_root: Option<&Path>,
+        artifact_root: Option<&Path>,
+        minimum_gb: Option<f64>,
+        database_path: Option<&Path>,
+    ) -> Self {
+        // The probe creates a missing artifact root before its space is read.
+        let artifact = probe_artifact_root(artifact_root);
+        Self {
+            disk: DiskSpace::measure(worktree_root, artifact_root),
+            artifact,
+            minimum_gb,
+            wal_bytes: database_path.and_then(wal_bytes),
+        }
+    }
+
+    pub(crate) fn free_bytes(&self) -> Option<u64> {
+        self.disk
+            .as_ref()
+            .map(|disk| disk.least_free().0)
+            .or_else(|| self.artifact.space().map(|(free, _)| free))
+    }
+
+    pub(crate) fn min_free_bytes(&self) -> u64 {
+        self.minimum_gb.map_or(0.0, minimum_bytes).max(0.0) as u64
+    }
+
+    pub(crate) fn alert(&self) -> Option<StorageAlert> {
+        storage_alert(
+            self.disk.as_ref(),
+            self.minimum_gb,
+            &self.artifact,
+            self.wal_bytes,
+        )
+    }
+
+    pub(crate) fn status(&self) -> StorageHealthStatus {
+        match self.alert().map(|alert| alert.severity) {
+            None => StorageHealthStatus::Healthy,
+            Some(StorageAlertSeverity::Warning) => StorageHealthStatus::Warning,
+            Some(StorageAlertSeverity::Critical) => StorageHealthStatus::Critical,
+        }
+    }
+}
+
+/// The storage problem that cleanup can help with, from measured numbers.
+/// `None` when free space, the artifact root, and the database log are healthy.
+pub(crate) fn storage_alert(
+    disk: Option<&DiskSpace>,
+    minimum_gb: Option<f64>,
+    artifact: &ArtifactProbe,
+    wal_bytes: Option<u64>,
+) -> Option<StorageAlert> {
+    let minimum = minimum_gb.map_or(0.0, minimum_bytes).max(0.0);
+    let warning = warning_free_bytes(minimum);
+    let mut severity = None;
+    let mut reasons = Vec::new();
+    let mut sentences = Vec::new();
+    let mut raise = |level: StorageAlertSeverity, reason: StorageAlertReason| {
+        severity = severity.max(Some(level));
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    };
+    let (free, total) = match disk.map(DiskSpace::least_free) {
+        Some(space) => (Some(space.0), Some(space.1)),
+        None => artifact
+            .space()
+            .map_or((None, None), |(free, total)| (Some(free), Some(total))),
+    };
+    if let Some(disk) = disk {
+        let (least, _) = disk.least_free();
+        match disk_tier(least, minimum) {
+            DiskTier::Critical => {
+                raise(StorageAlertSeverity::Critical, StorageAlertReason::LowDisk);
+                sentences.push(format!(
+                    "Free disk space is below the minimum. {} is free and the minimum is {}.",
+                    gb(least as f64),
+                    gb(minimum)
+                ));
+            }
+            DiskTier::Warning => {
+                raise(StorageAlertSeverity::Warning, StorageAlertReason::LowDisk);
+                sentences.push(format!(
+                    "Free disk space is low. {} is free and the minimum is {}.",
+                    gb(least as f64),
+                    gb(minimum)
+                ));
+            }
+            DiskTier::Healthy => {}
+        }
+    }
+    match artifact {
+        ArtifactProbe::Failed { .. } => {
+            raise(
+                StorageAlertSeverity::Critical,
+                StorageAlertReason::ArtifactRootUnwritable,
+            );
+            sentences.push(if artifact.disk_full() {
+                "The disk is full. Suplex cannot write task files.".to_owned()
+            } else {
+                "Suplex cannot write task files to the artifact root.".to_owned()
+            });
+        }
+        ArtifactProbe::Writable { free, .. } if *free < MINIMUM_ARTIFACT_FREE_BYTES => {
+            raise(StorageAlertSeverity::Critical, StorageAlertReason::LowDisk);
+            sentences.push(format!(
+                "The artifact root has only {} free.",
+                gb(*free as f64)
+            ));
+        }
+        ArtifactProbe::NotConfigured | ArtifactProbe::Writable { .. } => {}
+    }
+    if let Some(wal) = wal_bytes.filter(|bytes| *bytes > LARGE_WAL_BYTES) {
+        raise(StorageAlertSeverity::Warning, StorageAlertReason::WalLarge);
+        sentences.push(format!("The database log uses {}.", gb(wal as f64)));
+    }
+    Some(StorageAlert {
+        severity: severity?,
+        reasons,
+        summary: sentences.join(" "),
+        free_bytes: free,
+        total_bytes: total,
+        min_free_bytes: minimum as u64,
+        warning_free_bytes: warning as u64,
+    })
 }
 
 /// `checkTailscale` from `platform/host-health.ts`, reported only when the
@@ -432,35 +756,49 @@ pub async fn snapshot(
     providers: Vec<String>,
     github_override: Option<Value>,
 ) -> Value {
-    let (database, minimum_gb, host_terminal, data_root) = state.with_database(|database| {
-        let settings = environment_settings::read(database).ok();
-        let minimum_gb = settings.as_ref().map(|settings| settings.min_free_disk_gb);
-        let host_terminal = settings.is_some_and(|settings| settings.host_terminal_enabled);
-        let data_root = database
-            .connection()
-            .path()
-            .filter(|path| !path.is_empty())
-            .and_then(|path| Path::new(path).parent().map(Path::to_path_buf));
-        (database.health(), minimum_gb, host_terminal, data_root)
-    });
+    let (database, minimum_gb, host_terminal, data_root, database_path) =
+        state.with_database(|database| {
+            let settings = environment_settings::read(database).ok();
+            let minimum_gb = settings.as_ref().map(|settings| settings.min_free_disk_gb);
+            let host_terminal = settings.is_some_and(|settings| settings.host_terminal_enabled);
+            let database_path = database
+                .connection()
+                .path()
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from);
+            let data_root = database_path
+                .as_deref()
+                .and_then(|path| path.parent().map(Path::to_path_buf));
+            (
+                database.health(),
+                minimum_gb,
+                host_terminal,
+                data_root,
+                database_path,
+            )
+        });
     let artifact_root = state.artifact_root.clone();
     let worktree_root = state
         .project_roots
         .as_ref()
         .map(|roots| roots.worktrees.clone());
-    let (artifact, disk) = tokio::task::spawn_blocking(move || {
-        (
-            artifact_check(artifact_root.as_deref()),
-            disk_check(
-                worktree_root.as_deref(),
-                artifact_root.as_deref(),
-                minimum_gb,
-            ),
+    let storage = tokio::task::spawn_blocking(move || {
+        StorageObservation::observe(
+            worktree_root.as_deref(),
+            artifact_root.as_deref(),
+            minimum_gb,
+            database_path.as_deref(),
         )
     })
     .await
-    .unwrap_or_else(|_| {
-        (
+    .ok();
+    let (artifact, disk, storage_alert) = match &storage {
+        Some(storage) => (
+            artifact_check_from(&storage.artifact),
+            disk_check_from(storage.disk.as_ref(), storage.minimum_gb),
+            storage.alert(),
+        ),
+        None => (
             check(
                 "artifact-root",
                 "Artifact root",
@@ -475,8 +813,9 @@ pub async fn snapshot(
                 "Free disk space could not be read",
                 json!({}),
             ),
-        )
-    });
+            None,
+        ),
+    };
     let (github, github_cli) = match github_override {
         Some(github) => (github, github_cli_check().await),
         None => tokio::join!(github_check(), github_cli_check()),
@@ -512,12 +851,17 @@ pub async fn snapshot(
         .iter()
         .filter(|check| check["id"] == "database" || check["id"] == "artifact-root")
         .all(|check| check["status"] != "unhealthy");
-    json!({
+    let mut snapshot = json!({
         "generatedAt":now_millis_rfc3339(),
         "reachableAddress":state.session_config.reachable_address,
         "version":env!("CARGO_PKG_VERSION"),
         "ready":ready,"checks":checks,
-    })
+    });
+    // Present only while storage needs attention.
+    if let Some(alert) = storage_alert {
+        snapshot["storageAlert"] = serde_json::to_value(alert).unwrap_or(Value::Null);
+    }
+    snapshot
 }
 
 /// The providers that have a readiness check. Antigravity has one only when
@@ -724,6 +1068,202 @@ mod tests {
             read_only: false,
         };
         assert_eq!(database_check(unavailable)["status"], "unhealthy");
+    }
+
+    fn space(free: u64) -> DiskSpace {
+        DiskSpace {
+            worktree: PathBuf::from("/worktrees"),
+            worktree_free: free,
+            worktree_total: 500 * GIB as u64,
+            artifact: PathBuf::from("/artifacts"),
+            artifact_free: free + GIB as u64,
+            artifact_total: 600 * GIB as u64,
+        }
+    }
+
+    const WRITABLE: ArtifactProbe = ArtifactProbe::Writable {
+        free: 400 * 1024 * 1024 * 1024,
+        total: 600 * 1024 * 1024 * 1024,
+    };
+
+    #[test]
+    fn free_space_tiers_warn_before_the_minimum() {
+        let minimum = 10.0 * GIB;
+        // The early buffer is the larger of 1.5 times the minimum and the minimum plus 5 GB.
+        assert_eq!(warning_free_bytes(minimum), 15.0 * GIB);
+        assert_eq!(warning_free_bytes(20.0 * GIB), 30.0 * GIB);
+        assert_eq!(warning_free_bytes(2.0 * GIB), 7.0 * GIB);
+        assert_eq!(disk_tier((9.0 * GIB) as u64, minimum), DiskTier::Critical);
+        assert_eq!(disk_tier((12.0 * GIB) as u64, minimum), DiskTier::Warning);
+        assert_eq!(disk_tier((15.0 * GIB) as u64, minimum), DiskTier::Healthy);
+        // A minimum of 0 turns the check off.
+        assert_eq!(disk_tier(0, 0.0), DiskTier::Healthy);
+
+        let warning = disk_check_from(Some(&space((12.0 * GIB) as u64)), Some(10.0));
+        assert_eq!(warning["status"], "warning");
+        let critical = disk_check_from(Some(&space((9.0 * GIB) as u64)), Some(10.0));
+        assert_eq!(critical["status"], "unhealthy");
+        assert_eq!(
+            critical["summary"],
+            "Worktree root: 9.00 GB free; minimum is 10.00 GB"
+        );
+        let healthy = disk_check_from(Some(&space((50.0 * GIB) as u64)), Some(10.0));
+        assert_eq!(healthy["status"], "healthy");
+        // Every earlier detail field stays.
+        for field in [
+            "freeBytes",
+            "minFreeBytes",
+            "worktreeRoot",
+            "worktreeFreeBytes",
+            "worktreeTotalBytes",
+            "artifactRoot",
+            "artifactFreeBytes",
+            "artifactTotalBytes",
+        ] {
+            assert!(healthy["details"].get(field).is_some(), "{field}");
+        }
+        assert_eq!(
+            disk_check_from(Some(&space(0)), Some(0.0))["status"],
+            "healthy"
+        );
+    }
+
+    #[test]
+    fn storage_alert_fires_for_low_space_and_clears_when_healthy() {
+        let warning = storage_alert(
+            Some(&space((12.0 * GIB) as u64)),
+            Some(10.0),
+            &WRITABLE,
+            None,
+        )
+        .unwrap();
+        assert_eq!(warning.severity, StorageAlertSeverity::Warning);
+        assert_eq!(warning.reasons, [StorageAlertReason::LowDisk]);
+        assert_eq!(warning.free_bytes, Some((12.0 * GIB) as u64));
+        assert_eq!(warning.total_bytes, Some(500 * GIB as u64));
+        assert_eq!(warning.min_free_bytes, 10 * GIB as u64);
+        assert_eq!(warning.warning_free_bytes, 15 * GIB as u64);
+        assert_eq!(
+            warning.summary,
+            "Free disk space is low. 12.00 GB is free and the minimum is 10.00 GB."
+        );
+        let critical = storage_alert(
+            Some(&space((3.0 * GIB) as u64)),
+            Some(10.0),
+            &WRITABLE,
+            None,
+        )
+        .unwrap();
+        assert_eq!(critical.severity, StorageAlertSeverity::Critical);
+        assert_eq!(critical.reasons, [StorageAlertReason::LowDisk]);
+        assert!(
+            storage_alert(
+                Some(&space((50.0 * GIB) as u64)),
+                Some(10.0),
+                &WRITABLE,
+                None
+            )
+            .is_none()
+        );
+        // A minimum of 0 raises no low-disk alert.
+        assert!(storage_alert(Some(&space(GIB as u64)), Some(0.0), &WRITABLE, None).is_none());
+        // Unknown settings or roots raise no alert by themselves.
+        assert!(storage_alert(None, None, &ArtifactProbe::NotConfigured, None).is_none());
+        // A large database log asks for cleanup, which checkpoints it.
+        let wal = storage_alert(
+            Some(&space((50.0 * GIB) as u64)),
+            Some(10.0),
+            &WRITABLE,
+            Some(LARGE_WAL_BYTES + 1),
+        )
+        .unwrap();
+        assert_eq!(wal.severity, StorageAlertSeverity::Warning);
+        assert_eq!(wal.reasons, [StorageAlertReason::WalLarge]);
+        assert!(storage_alert(None, None, &WRITABLE, Some(LARGE_WAL_BYTES)).is_none());
+    }
+
+    #[test]
+    fn a_full_or_unwritable_artifact_root_raises_a_critical_alert() {
+        let full = ArtifactProbe::Failed {
+            error_kind: Some(std::io::ErrorKind::StorageFull),
+            raw_os_error: Some(libc::ENOSPC),
+            space: Some((0, 100)),
+        };
+        assert!(full.disk_full());
+        let check = artifact_check_from(&full);
+        assert_eq!(check["status"], "unhealthy");
+        assert_eq!(check["details"]["writable"], false);
+        assert_eq!(check["details"]["readable"], false);
+        assert_eq!(check["details"]["diskFull"], true);
+        assert_eq!(check["details"]["rawOsError"], libc::ENOSPC);
+        assert_eq!(
+            check["summary"],
+            "Artifact storage is full. Suplex cannot write task files"
+        );
+        let alert = storage_alert(None, Some(10.0), &full, None).unwrap();
+        assert_eq!(alert.severity, StorageAlertSeverity::Critical);
+        assert_eq!(alert.reasons, [StorageAlertReason::ArtifactRootUnwritable]);
+        assert_eq!(alert.free_bytes, Some(0));
+        assert_eq!(
+            alert.summary,
+            "The disk is full. Suplex cannot write task files."
+        );
+
+        let denied = ArtifactProbe::Failed {
+            error_kind: Some(std::io::ErrorKind::PermissionDenied),
+            raw_os_error: Some(libc::EACCES),
+            space: Some((400 * GIB as u64, 600 * GIB as u64)),
+        };
+        assert!(!denied.disk_full());
+        assert_eq!(
+            artifact_check_from(&denied)["summary"],
+            "Artifact storage is not writable or cannot be inspected"
+        );
+        let alert =
+            storage_alert(Some(&space((50.0 * GIB) as u64)), Some(10.0), &denied, None).unwrap();
+        assert_eq!(alert.severity, StorageAlertSeverity::Critical);
+        assert_eq!(alert.reasons, [StorageAlertReason::ArtifactRootUnwritable]);
+
+        // A writable root with almost no space is critical too.
+        let low = ArtifactProbe::Writable {
+            free: 1024,
+            total: 600 * GIB as u64,
+        };
+        assert_eq!(
+            artifact_check_from(&low)["summary"],
+            "Artifact storage is low on space"
+        );
+        let alert = storage_alert(None, Some(0.0), &low, None).unwrap();
+        assert_eq!(alert.severity, StorageAlertSeverity::Critical);
+        assert_eq!(alert.reasons, [StorageAlertReason::LowDisk]);
+
+        // Low disk and a full artifact root together keep both reasons.
+        let both =
+            storage_alert(Some(&space((12.0 * GIB) as u64)), Some(10.0), &full, None).unwrap();
+        assert_eq!(both.severity, StorageAlertSeverity::Critical);
+        assert_eq!(
+            both.reasons,
+            [
+                StorageAlertReason::LowDisk,
+                StorageAlertReason::ArtifactRootUnwritable
+            ]
+        );
+    }
+
+    #[test]
+    fn the_artifact_probe_reports_a_writable_root_and_a_missing_configuration() {
+        let root =
+            std::env::temp_dir().join(format!("suplex-artifact-probe-{}", uuid::Uuid::new_v4()));
+        assert!(matches!(
+            probe_artifact_root(Some(&root)),
+            ArtifactProbe::Writable { .. }
+        ));
+        assert_eq!(probe_artifact_root(None), ArtifactProbe::NotConfigured);
+        assert_eq!(
+            artifact_check_from(&ArtifactProbe::NotConfigured)["summary"],
+            "Artifact storage is not configured"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

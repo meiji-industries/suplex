@@ -117,7 +117,12 @@ mod tests {
         .await;
         let low: Value =
             serde_json::from_slice(&to_bytes(low.into_body(), 128 * 1024).await.unwrap()).unwrap();
-        assert_eq!(low["checks"][2]["status"], "warning");
+        // Free space below the minimum is critical and raises a storage alert.
+        assert_eq!(low["checks"][2]["status"], "unhealthy");
+        assert_eq!(low["storageAlert"]["severity"], "critical");
+        assert_eq!(low["storageAlert"]["reasons"], json!(["low_disk"]));
+        assert!(low["storageAlert"]["freeBytes"].as_u64().is_some());
+        assert!(body.get("storageAlert").is_none(), "{body}");
         assert!(
             regex::Regex::new(r"^Worktree root: \d+\.\d\d GB free; Artifact root: \d+\.\d\d GB free; minimum is 1024\.00 GB$")
                 .unwrap()

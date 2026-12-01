@@ -1090,3 +1090,118 @@ test("links that Framer renders or rewrites after a navigation are decorated wit
   expect(href(window, "#late-dl").searchParams.get("platform")).toBe("windows-arm64");
   window.close();
 });
+
+// Framer can run body-end Custom Code again without a reload, and a page can hold the snippet
+// twice. The page view state, the history wrapper, the listeners, the SDK, and the download
+// exist once per page load, however often the window evaluates the script.
+type Repeat = { url?: string; stored?: string | null; consentLast?: boolean; suplexSh?: boolean; links?: string };
+
+function repeatedPage({ url = "https://getsuplex.ai/", stored = "granted", consentLast = false, suplexSh = false, links = LINKS }: Repeat = {}) {
+  const window = new HappyWindow({ url, settings: { disableIframePageLoading: true } });
+  window.document.write(`<!doctype html><title>Suplex</title><script></script>${links}`);
+  // Framer replaces document.addEventListener and drops what it receives.
+  window.document.addEventListener = () => undefined;
+  if (stored) window.localStorage.setItem("suplex.analytics.consent.v1", stored);
+  (window as unknown as { fetch: unknown }).fetch = vi.fn(() => Promise.reject(new Error("offline")));
+  // suplex.sh serves both files as one /analytics.js, so its repeat evaluates both again.
+  const evaluate = () => window.eval(suplexSh ? configSource + source : source);
+  if (!consentLast) window.eval(consentSource);
+  evaluate();
+  if (consentLast) window.eval(consentSource);
+  // The live client: posthog-js replaces the snippet's stub on window.posthog when it loads.
+  const client = { __SV: 1, init: vi.fn(), capture: vi.fn() as Capture, get_distinct_id: () => "0190a1b2-c3d4-7e5f", opt_in_capturing: vi.fn(), opt_out_capturing: vi.fn() };
+  const load = () => {
+    const stub = (window as unknown as AnalyticsWindow).posthog;
+    expect(stub._i).toHaveLength(1);
+    (window as unknown as { posthog: unknown }).posthog = client;
+    (stub._i[0]![1].loaded as (loaded: unknown) => void)(client);
+  };
+  return { window, win: window as unknown as AnalyticsWindow, client, evaluate, load };
+}
+
+function pageviews(capture: Capture) {
+  return events(capture, "$pageview").map(properties => properties.page_path);
+}
+
+// Framer's history calls for the path it already shows.
+async function samePathHistory(window: HappyWindow, path: string) {
+  window.history.replaceState({}, "", path);
+  window.history.pushState({}, "", path);
+  window.history.replaceState({ framer: 1 }, "", `${path}?ref=menu`);
+  window.history.replaceState({}, "", `${path}#get`);
+  window.dispatchEvent(new window.PopStateEvent("popstate", { state: null }));
+  await settle(window);
+  await settle(window);
+}
+
+const REPEATS: Array<[string, Repeat]> = [
+  ["consent.js first", {}],
+  ["consent.js last", { consentLast: true }],
+  ["suplex.sh /analytics.js", { suplexSh: true }],
+];
+
+for (const [name, options] of REPEATS) {
+  test(`evaluating the script again records one $pageview for the home page (${name})`, async () => {
+    for (const when of ["after the client loads", "before the client loads"]) {
+      const label = `${name} ${when}`;
+      const { window, win, client, evaluate, load } = repeatedPage(options);
+      if (when === "after the client loads") { load(); evaluate(); evaluate(); }
+      else { evaluate(); evaluate(); load(); }
+      await samePathHistory(window, "/");
+      expect(pageviews(client.capture), label).toEqual(["/"]);
+      expect(events(client.capture, "$pageview")[0], label).toMatchObject({ surface: options.suplexSh ? "suplex.sh" : "website" });
+      // A later evaluation neither starts the SDK again nor installs a second hook.
+      expect(client.init, label).not.toHaveBeenCalled();
+      expect(Array.from(window.document.scripts).map(script => script.src).filter(Boolean), label).toEqual(["https://meta.suplex.sh/static/array.js"]);
+      // A navigation, and a return to an earlier path, each record one new $pageview.
+      window.history.pushState({}, "", "/pricing");
+      await samePathHistory(window, "/pricing");
+      window.history.pushState({}, "", "/");
+      await samePathHistory(window, "/");
+      expect(pageviews(client.capture), label).toEqual(["/", "/pricing", "/"]);
+      expect(win.SuplexAnalytics, label).toBeTruthy();
+      window.close();
+    }
+  });
+
+  test(`a visitor who accepts after the script ran again records one $pageview (${name})`, async () => {
+    const { window, client, evaluate, load } = repeatedPage({ ...options, stored: null });
+    evaluate();
+    evaluate();
+    await samePathHistory(window, "/");
+    expect((window as unknown as AnalyticsWindow).posthog).toBeUndefined();
+    accept(window);
+    load();
+    await samePathHistory(window, "/");
+    expect(pageviews(client.capture)).toEqual(["/"]);
+    expect(client.init).not.toHaveBeenCalled();
+    window.close();
+  });
+}
+
+test("after the script ran again, one action records one event and the consent controls still work", async () => {
+  const { window, win, client, evaluate, load } = repeatedPage({ url: WELCOME, links: WELCOME_LINKS });
+  evaluate();
+  load();
+  evaluate();
+  await samePathHistory(window, "/welcome");
+  expect(pageviews(client.capture)).toEqual(["/welcome"]);
+  expect(events(client.capture, "website_download_started")).toEqual([expect.objectContaining({ platform: "windows-x64" })]);
+  expect(downloadFrames(window)).toHaveLength(1);
+  click(window, "#windows");
+  expect(events(client.capture, "website_download_clicked")).toHaveLength(1);
+  expect(win.dataLayer).toHaveLength(2);
+
+  // A withdrawn choice resets the page view, so a later grant records the open page once.
+  win.SuplexAnalytics.denyConsent();
+  expect(window.localStorage.getItem("suplex.analytics.consent.v1")).toBe("denied");
+  expect(client.opt_out_capturing).toHaveBeenCalledTimes(1);
+  win.SuplexAnalytics.grantConsent();
+  await samePathHistory(window, "/welcome");
+  expect(pageviews(client.capture)).toEqual(["/welcome", "/welcome"]);
+  expect(events(client.capture, "website_download_started")).toHaveLength(1);
+  expect(downloadFrames(window)).toHaveLength(1);
+  win.SuplexAnalytics.clearConsent();
+  expect(window.localStorage.getItem("suplex.analytics.consent.v1")).toBeNull();
+  window.close();
+});

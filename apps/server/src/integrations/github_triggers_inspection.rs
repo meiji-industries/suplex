@@ -511,6 +511,7 @@ pub async fn list_labelled_candidates(
     loop {
         let page: LabelledPage = github
             .graphql(
+                &repo,
                 LABELLED_PULL_REQUESTS,
                 serde_json::json!({"owner": owner, "name": name, "label": label, "after": after, "direction": direction}),
                 "labelled pull request enumeration",

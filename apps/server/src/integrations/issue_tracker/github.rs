@@ -83,6 +83,21 @@ impl GithubTracker {
         }
     }
     async fn github_json(&self, path: &str, body: Option<(&str, &Value)>) -> TrackerResult<Value> {
+        self.github_json_with(path, body, false).await
+    }
+    async fn github_repo_json(
+        &self,
+        path: &str,
+        body: Option<(&str, &Value)>,
+    ) -> TrackerResult<Value> {
+        self.github_json_with(path, body, true).await
+    }
+    async fn github_json_with(
+        &self,
+        path: &str,
+        body: Option<(&str, &Value)>,
+        repository_scoped: bool,
+    ) -> TrackerResult<Value> {
         let github = self
             .github
             .as_ref()
@@ -93,10 +108,14 @@ impl GithubTracker {
         } else {
             format!("/{path}")
         };
-        let (status, text) = github
-            .raw(method, &path, body)
-            .await
-            .map_err(|_| fail("GitHub could not complete the issue request"))?;
+        let (status, text) = if repository_scoped {
+            github
+                .raw_for_repository(&self.repository, method, &path, body)
+                .await
+        } else {
+            github.raw(method, &path, body).await
+        }
+        .map_err(|_| fail("GitHub could not complete the issue request"))?;
         if matches!(status, 401 | 403 | 404) {
             return Err(super::ProviderHttpFailure { status }.into());
         }
@@ -112,8 +131,31 @@ impl GithubTracker {
     ) -> TrackerResult<T> {
         serde_json::from_value(self.github_json(path, None).await?).map_err(|_| fail(malformed))
     }
+    async fn github_repo_read<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        malformed: &str,
+    ) -> TrackerResult<T> {
+        serde_json::from_value(self.github_repo_json(path, None).await?)
+            .map_err(|_| fail(malformed))
+    }
     async fn actor(&self) -> TrackerResult<String> {
         self.github_read::<GithubAccount>("user", "GitHub account is malformed")
+            .await?
+            .id
+            .map(|id| id.to_string())
+            .ok_or_else(|| fail("GitHub account is malformed"))
+    }
+    async fn publish_actor(&self) -> TrackerResult<String> {
+        let github = self
+            .github
+            .as_ref()
+            .ok_or_else(|| fail("The project does not use GitHub Issues"))?;
+        let path = github
+            .comment_actor_path(&self.repository)
+            .await
+            .map_err(|_| fail("GitHub could not complete the issue request"))?;
+        self.github_repo_read::<GithubAccount>(&path, "GitHub account is malformed")
             .await?
             .id
             .map(|id| id.to_string())
@@ -141,7 +183,7 @@ impl GithubTracker {
         )
         .collect::<String>();
         let result: GithubSearch = self
-            .github_read(
+            .github_repo_read(
                 &format!("search/issues?q={q}&per_page=30"),
                 "GitHub search is malformed",
             )
@@ -268,7 +310,7 @@ impl GithubTracker {
     ) -> TrackerResult<String> {
         let issue = self.check(issue)?;
         let marker = evidence_marker(task_id);
-        let actor = self.actor().await?;
+        let actor = self.publish_actor().await?;
         let text = format!("{body}\n\n{marker}");
         let owned = self
             .comments(&issue)
@@ -705,6 +747,112 @@ exit 1
         assert_eq!(comments.lock().unwrap()[0]["id"], 8);
         assert_eq!(comments.lock().unwrap()[1]["id"], 7);
         assert_eq!(comments.lock().unwrap()[2]["id"], 6);
+        server.abort();
+    }
+    #[tokio::test]
+    async fn app_backed_publish_uses_bot_actor_and_search_uses_app_token() {
+        use axum::http::{HeaderMap, StatusCode, Uri, header::AUTHORIZATION};
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let comments = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let next_id = Arc::new(AtomicUsize::new(100));
+        let app = axum::Router::new().fallback({
+            let comments = comments.clone();
+            let writes = writes.clone();
+            let next_id = next_id.clone();
+            move |method: axum::http::Method, uri: Uri, headers: HeaderMap, body: String| {
+                let comments = comments.clone();
+                let writes = writes.clone();
+                let next_id = next_id.clone();
+                async move {
+                    let auth = headers
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let path = uri.path_and_query().map_or("", |part| part.as_str());
+                    if path == "/user" {
+                        return (StatusCode::FORBIDDEN, "bot cannot read /user".into());
+                    }
+                    if path == "/users/suplex-test%5Bbot%5D" {
+                        assert_eq!(auth, "Bearer app-token");
+                        return (StatusCode::OK, json!({"id": 777}).to_string());
+                    }
+                    if path.starts_with("/search/issues?") {
+                        assert_eq!(auth, "Bearer app-token");
+                        return (
+                            StatusCode::OK,
+                            json!({"items":[{"id":1,"number":42,"title":"Found","html_url":"https://github.com/owner/repo/issues/42"}]}).to_string(),
+                        );
+                    }
+                    if path.starts_with("/repos/owner/repo/issues/42/comments") && method == "GET" {
+                        assert_eq!(auth, "Bearer app-token");
+                        let rows = comments.lock().unwrap().clone();
+                        return (StatusCode::OK, json!(rows).to_string());
+                    }
+                    if path == "/repos/owner/repo/issues/42/comments" && method == "POST" {
+                        assert_eq!(auth, "Bearer app-token");
+                        writes.fetch_add(1, Ordering::SeqCst);
+                        let payload: Value = serde_json::from_str(&body).unwrap();
+                        let id = next_id.fetch_add(1, Ordering::SeqCst);
+                        comments.lock().unwrap().push(json!({
+                            "id": id,
+                            "body": payload["body"],
+                            "user": {"id": 777}
+                        }));
+                        return (StatusCode::CREATED, json!({"id": id}).to_string());
+                    }
+                    if path == "/repos/owner/repo/issues/comments/100" && method == "PATCH" {
+                        assert_eq!(auth, "Bearer app-token");
+                        writes.fetch_add(1, Ordering::SeqCst);
+                        let payload: Value = serde_json::from_str(&body).unwrap();
+                        comments.lock().unwrap()[0]["body"] = payload["body"].clone();
+                        return (StatusCode::OK, json!({"id": 100}).to_string());
+                    }
+                    (StatusCode::NOT_FOUND, format!("unexpected {method} {path}"))
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let personal =
+            crate::integrations::github::Access::for_api(&base, Some("personal-token".into()))
+                .unwrap();
+        let app_access =
+            crate::integrations::github::Access::for_api(&base, Some("app-token".into()))
+                .unwrap()
+                .with_bot_login("suplex-test[bot]");
+        let github = Github::new(personal).with_app_access(app_access);
+        let tracker = IssueTracker::with_github(
+            &json!({"kind":"github","repository":"owner/repo"}),
+            Some(github),
+        );
+        let found = tracker.search("bug").await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["number"], 42);
+        let issue =
+            json!({"kind":"github","repository":"owner/repo","id":"42","number":42,"key":"#42"});
+        let allow: BeforeWrite<'_> = &|| Box::pin(async { Ok(()) });
+        assert_eq!(
+            tracker
+                .publish(&issue, "task_one", "First", allow, None)
+                .await
+                .unwrap(),
+            "100"
+        );
+        assert_eq!(
+            tracker
+                .publish(&issue, "task_one", "Updated", allow, Some("100"))
+                .await
+                .unwrap(),
+            "100"
+        );
+        assert_eq!(writes.load(Ordering::SeqCst), 2);
+        assert_eq!(comments.lock().unwrap().len(), 1);
         server.abort();
     }
     #[test]

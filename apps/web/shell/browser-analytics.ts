@@ -23,19 +23,19 @@ const staticSegments = new Set([
   "client-lifecycle", "commands", "companies", "company_invite", "consent", "continue-delivery", "decision",
   "default", "defaults", "delivery", "delivery-defaults", "deny", "dependencies", "device", "diff", "disarm", "disconnect", "duplicate",
   "email-updates", "environment", "exchange", "execution", "experiments", "external-agents", "factory-reset",
-  "force-start", "github", "github-labels", "github-triggers", "health", "herdr", "hermes", "hermes-agents",
+  "force-start", "github", "github-app", "github-labels", "github-triggers", "health", "herdr", "hermes", "hermes-agents",
   "history", "images", "install", "invitations", "issue", "issue-code", "issues", "key", "licenses", "live",
   "local-endpoints", "log", "login", "logout", "mcp", "me", "members", "merge", "merge-train", "models",
   "move-recommendations", "move-runs", "move-to-front", "moves", "moves-grant", "note", "notice", "oauth",
   "onboarding", "open", "openapi.json", "pair", "pairing", "pairing-code", "pane", "poll", "portal",
   "profile", "profiles", "project-agents-grant", "project-delivery-defaults-grant", "projects", "provenance", "provider-instances", "provider-login", "providers",
-  "quick-shell", "recent-repositories", "refresh", "rename", "repair", "replace-coordinator",
+  "quick-shell", "recent-repositories", "refresh", "register", "rename", "repair", "replace-coordinator",
   "replace-worker", "repositories", "repository-defaults", "repository-owners", "repository-status",
   "restart", "restore", "revoke", "role", "rotate", "runs", "save-as-template", "select-agent", "sessions",
   "settings", "setup", "sign-out", "start", "status", "subscription", "summary", "sync", "system", "system-health-grant",
   "task-agents", "task-costs", "task-sources", "task-templates", "tasks", "telemetry", "templates",
   "terminal", "test", "timeline", "today", "transcript", "transcripts-grant", "transfer", "trial",
-  "triggers", "turns", "unarchive", "update", "users", "web-push", "workflows", "worktree",
+  "triggers", "turns", "unarchive", "update", "users", "verify", "web-push", "workflows", "worktree",
 ]);
 /** Generated identifiers: `prefix_hex`, `prefix-hex`, UUIDs, numbers, and long hex. */
 const idShape = /^(?:[a-z]+(?:[_-][a-z]+)*[_-][0-9a-f]{6,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\d+|[0-9a-f]{12,})$/i;

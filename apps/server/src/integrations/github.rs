@@ -13,6 +13,32 @@ use serde::{Deserialize, Serialize};
 
 pub type AccessResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
+pub async fn check_app() -> AccessResult<()> {
+    let repository = Access::app_repository()?.ok_or("GitHub App is not configured")?;
+    let access = Access::app_for_repository(&repository)
+        .await?
+        .ok_or("GitHub App configuration changed")?;
+    let _: serde_json::Value = access
+        .client()
+        .get(format!("/repos/{repository}"), None::<&()>)
+        .await?;
+    #[derive(Deserialize)]
+    struct Limit {
+        limit: u64,
+        remaining: u64,
+    }
+    #[derive(Deserialize)]
+    struct RateLimit {
+        rate: Limit,
+    }
+    let budget: RateLimit = access.client().get("/rate_limit", None::<&()>).await?;
+    println!(
+        "GitHub App can read {repository}. REST quota: {} of {} requests remaining.",
+        budget.rate.remaining, budget.rate.limit
+    );
+    Ok(())
+}
+
 const HOST: &str = "github.com";
 const SUPLEX_SERVICE: &str = "suplex:github.com";
 const SUPLEX_ACCOUNT: &str = "default";
@@ -61,7 +87,7 @@ fn credential_lock_path() -> AccessResult<PathBuf> {
     Ok(home.join("Library/Caches/Suplex/github-credential.lock"))
 }
 
-async fn credential_lock(path: &Path) -> AccessResult<std::fs::File> {
+pub(super) async fn credential_lock(path: &Path) -> AccessResult<std::fs::File> {
     let path = path.to_owned();
     let file = tokio::task::spawn_blocking(move || -> io::Result<std::fs::File> {
         if let Some(directory) = path.parent() {
@@ -164,6 +190,10 @@ pub fn use_installation(database_path: &Path) {
         .and_then(Path::parent)
         .unwrap_or(Path::new("."));
     let _ = CREDENTIAL_FILE.set(root.join("credentials/github-hosts.yml"));
+}
+
+pub(super) fn credentials_directory() -> Option<&'static Path> {
+    CREDENTIAL_FILE.get().and_then(|path| path.parent())
 }
 
 fn disconnected_path() -> AccessResult<PathBuf> {
@@ -398,11 +428,13 @@ where
     Ok(Some(stored))
 }
 
+#[derive(Clone)]
 pub struct Access {
     client: Octocrab,
     token: Option<String>,
     source: CredentialSource,
     request_identity: String,
+    bot_login: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -524,6 +556,66 @@ async fn read_gh_token(mut command: tokio::process::Command) -> AccessResult<Opt
 }
 
 impl Access {
+    pub fn app_repository() -> AccessResult<Option<String>> {
+        let Some(directory) = CREDENTIAL_FILE.get().and_then(|path| path.parent()) else {
+            return Ok(None);
+        };
+        Ok(super::github_app::Settings::read(directory)?.map(|settings| settings.repository))
+    }
+
+    pub(crate) async fn app_for_repository(repository: &str) -> AccessResult<Option<Self>> {
+        let Some(directory) = CREDENTIAL_FILE.get().and_then(|path| path.parent()) else {
+            return Ok(None);
+        };
+        let Some(settings) = super::github_app::Settings::read(directory)? else {
+            return Ok(None);
+        };
+        if !settings.repository.eq_ignore_ascii_case(repository) {
+            return Ok(None);
+        }
+        settings.access(directory).await.map(Some)
+    }
+
+    pub(super) async fn scoped_app(
+        company: Option<&str>,
+        repository: &str,
+    ) -> AccessResult<Option<Self>> {
+        if let Some(company) = company.filter(|company| !company.is_empty())
+            && let Some(app) = super::company_github_app::CompanyApp::open(company)?
+            && let Some(access) = app.access(repository).await?
+        {
+            return Ok(Some(access));
+        }
+        Self::app_for_repository(repository).await
+    }
+
+    pub(crate) async fn for_repository(
+        company: Option<&str>,
+        repository: &str,
+    ) -> AccessResult<Self> {
+        if let Some(access) = Self::scoped_app(company, repository).await? {
+            return Ok(access);
+        }
+        Self::load().await
+    }
+
+    pub(super) fn for_app(
+        token: String,
+        request_identity: String,
+        bot_login: Option<String>,
+    ) -> AccessResult<Self> {
+        let mut access = Self::for_api("https://api.github.com", Some(token))?;
+        access.request_identity = request_identity;
+        access.bot_login = bot_login;
+        Ok(access)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_bot_login(mut self, login: impl Into<String>) -> Self {
+        self.bot_login = Some(login.into());
+        self
+    }
+
     pub async fn load() -> AccessResult<Self> {
         // Debug builds can use an isolated loopback API without consulting a
         // user's keychain. Release builds never read this variable.
@@ -613,6 +705,7 @@ impl Access {
             ),
             token,
             source: CredentialSource::None,
+            bot_login: None,
         })
     }
 
@@ -622,6 +715,14 @@ impl Access {
 
     pub(crate) fn client(&self) -> &Octocrab {
         &self.client
+    }
+
+    pub(crate) fn is_app(&self) -> bool {
+        self.request_identity.starts_with("github-app:")
+    }
+
+    pub(crate) fn bot_login(&self) -> Option<&str> {
+        self.bot_login.as_deref()
     }
 
     pub(crate) fn request_identity(&self) -> &str {

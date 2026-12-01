@@ -71,10 +71,14 @@ export type ProjectProviderInstance = z.infer<typeof ProjectProviderInstanceSche
 export const ProjectRepositoryStatusSchema = z.object({
   status: z.enum(["connected", "sign_in_required", "needs_repair", "unavailable"]),
   message: z.string(),
-  method: z.enum(["device", "cli"]),
+  method: z.enum(["device", "cli", "github_app"]),
   checkout: z.enum(["missing", "not_a_repository", "ready"]),
   originRepository: z.string().nullable(),
   login: z.string().nullable().optional(),
+  companyGithubApp: z.object({
+    organization: z.string(),
+    manageUrl: z.string(),
+  }).nullable().optional(),
 });
 
 export type ProjectRepositoryStatus = z.infer<typeof ProjectRepositoryStatusSchema>;

@@ -603,6 +603,8 @@ pub(crate) mod tests {
             (reqwest::Method::PATCH, "/api/agent/moves/move_other".to_owned(), Some(json!({"confirm": true, "updatedAt": ours["updatedAt"]})), "/api/agent/moves/move_missing".to_owned()),
             (reqwest::Method::DELETE, format!("/api/agent/moves/move_other?updatedAt={}", ours["updatedAt"].as_str().unwrap()), None, format!("/api/agent/moves/move_missing?updatedAt={}", ours["updatedAt"].as_str().unwrap())),
             (reqwest::Method::POST, "/api/agent/moves/move_other/runs".to_owned(), start.clone(), "/api/agent/moves/move_missing/runs".to_owned()),
+            (reqwest::Method::POST, "/api/agent/moves/move_other/archive".to_owned(), None, "/api/agent/moves/move_missing/archive".to_owned()),
+            (reqwest::Method::POST, "/api/agent/moves/move_other/unarchive".to_owned(), None, "/api/agent/moves/move_missing/unarchive".to_owned()),
             (reqwest::Method::GET, "/api/agent/moves/move_other/runs".to_owned(), None, "/api/agent/moves/move_missing/runs".to_owned()),
             (reqwest::Method::GET, "/api/agent/move-runs/run_other".to_owned(), None, "/api/agent/move-runs/run_missing".to_owned()),
             (reqwest::Method::GET, "/api/agent/move-runs/run_other/transcript".to_owned(), None, "/api/agent/move-runs/run_missing/transcript".to_owned()),
@@ -613,6 +615,68 @@ pub(crate) mod tests {
             assert_eq!(agent.call(method.clone(), &other, body.clone()).await, agent.call(method, &missing, body).await, "{other}");
         }
         assert_eq!(agent.call(reqwest::Method::GET, &format!("/api/agent/move-runs/{run_id}"), None).await.0, 200);
+    }
+
+    /// Archive needs the Move grant and the project grant, refuses a Move with
+    /// a live run, and an archived Move leaves every list but stays readable.
+    #[tokio::test]
+    async fn an_agent_archives_and_unarchives_a_move() {
+        let agent = agent().await;
+        let (status, denied) = agent.call(reqwest::Method::POST, "/api/agent/moves/move_missing/archive", None).await;
+        assert_eq!((status, denied["code"].as_str()), (403, Some("moves_grant_required")));
+        grant_moves(&agent);
+        let (status, created) = agent.call(reqwest::Method::POST, "/api/agent/moves", Some(script_move("Archive me", "archive-move-1"))).await;
+        assert_eq!(status, 201, "{created}");
+        assert_eq!(created["archivedAt"], Value::Null);
+        let move_id = created["id"].as_str().unwrap().to_owned();
+        let move_path = format!("/api/agent/moves/{move_id}");
+        let cwd = std::env::temp_dir().join(format!("move-archive-{}", uuid::Uuid::new_v4()));
+        let run_id = format!("moverun_{}", uuid::Uuid::new_v4().simple());
+        open_script_run(&agent, &move_id, &run_id, "sleep 600", &cwd);
+        let terminal = crate::moves::shell::terminal_id(&run_id);
+        assert!(agent.server.state.host_terminals.contains(&terminal));
+
+        let (status, refused) = agent.call(reqwest::Method::POST, &format!("{move_path}/archive"), None).await;
+        assert_eq!((status, refused["code"].as_str()), (409, Some("move_run_live")), "{refused}");
+        assert!(agent.server.state.host_terminals.contains(&terminal), "a refused archive closes nothing");
+        let (status, stopped) = agent.call(reqwest::Method::DELETE, &format!("/api/agent/move-runs/{run_id}/terminal"), None).await;
+        assert_eq!(status, 204, "{stopped}");
+
+        let (status, archived) = agent.call(reqwest::Method::POST, &format!("{move_path}/archive"), None).await;
+        assert_eq!(status, 200, "{archived}");
+        assert!(archived["archivedAt"].is_string(), "{archived}");
+        let (status, read) = agent.call(reqwest::Method::GET, &move_path, None).await;
+        assert_eq!((status, &read["archivedAt"]), (200, &archived["archivedAt"]));
+        let listed = |query: &'static str| {
+            let agent = &agent;
+            async move {
+                let (status, body) = agent.call(reqwest::Method::GET, &format!("/api/agent/moves?projectId=project_api{query}"), None).await;
+                assert_eq!(status, 200, "{body}");
+                body["moves"].as_array().unwrap().iter().map(|item| item["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+            }
+        };
+        assert!(!listed("").await.contains(&move_id));
+        assert_eq!(listed("&archived=true").await, [move_id.as_str()]);
+        let (status, invalid) = agent.call(reqwest::Method::GET, "/api/agent/moves?projectId=project_api&archived=yes", None).await;
+        assert_eq!((status, invalid["code"].as_str()), (400, Some("request_invalid")));
+        let (status, start) = agent.call(reqwest::Method::POST, &format!("{move_path}/runs"), Some(json!({"inputs":{},"excludedPullRequests":[],"idempotencyKey":"archived-run"}))).await;
+        assert_eq!((status, start["code"].as_str()), (409, Some("move_archived")), "{start}");
+        // Its run is unchanged: readable, ended, and not archived.
+        let (status, run) = agent.call(reqwest::Method::GET, &format!("/api/agent/move-runs/{run_id}"), None).await;
+        assert_eq!((status, &run["status"]), (200, &json!("stopped")), "{run}");
+
+        // An agent update sends the Move back as GET returns it, archivedAt included.
+        let mut back = read.clone();
+        back["name"] = json!("Archive me again");
+        let (status, renamed) = agent.call(reqwest::Method::PUT, &move_path, Some(back)).await;
+        assert_eq!((status, &renamed["archivedAt"]), (200, &archived["archivedAt"]), "{renamed}");
+
+        let (status, restored) = agent.call(reqwest::Method::POST, &format!("{move_path}/unarchive"), None).await;
+        assert_eq!((status, &restored["archivedAt"]), (200, &Value::Null), "{restored}");
+        assert_ne!(restored["updatedAt"], renamed["updatedAt"]);
+        assert!(listed("").await.contains(&move_id));
+        assert!(listed("&archived=true").await.is_empty());
+        let _ = std::fs::remove_dir_all(cwd);
     }
 
     /// The company feed's moves once `ready` holds for them.
@@ -713,7 +777,7 @@ pub(crate) mod tests {
     /// The confirm value that the browser's move list and the sync feed read.
     fn company_confirm(agent: &Agent, move_id: &str) -> bool {
         agent.server.state.with_database(|database| {
-            crate::moves::list_company(database, "company_api")
+            crate::moves::list_company(database, "company_api", false)
                 .unwrap()
                 .into_iter()
                 .find(|item| item.id == move_id)

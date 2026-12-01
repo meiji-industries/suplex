@@ -563,27 +563,23 @@ impl DeliveryOperations {
         )
     }
 
-    fn context(&self, task_id: &str) -> DatabaseResult<Value> {
-        Ok(
-            root_session_store::root_observation_rows(&self.open(OpenMode::ReadOnly)?, task_id)?
-                .context,
-        )
-    }
-
     /// TypeScript `forTask`: Bitbucket repositories use their own provider.
     pub async fn for_task(&self, task_id: &str) -> DatabaseResult<ReleasePort<'_>> {
-        let context = self.context(task_id)?;
+        let rows =
+            root_session_store::root_observation_rows(&self.open(OpenMode::ReadOnly)?, task_id)?;
         if let Some(client) =
-            ReleasePort::bitbucket(&context["configuration"]["integration"]["repository"])
+            ReleasePort::bitbucket(&rows.context["configuration"]["integration"]["repository"])
         {
             return Ok(ReleasePort::Bitbucket(client));
         }
-        Ok(ReleasePort::Github(
-            self.github
-                .get_or_try_init(Github::load)
-                .await
-                .map_err(Box::new)?,
-        ))
+        let github = self
+            .github
+            .get_or_try_init(Github::load)
+            .await
+            .map_err(Box::new)?;
+        Ok(ReleasePort::Github(std::borrow::Cow::Owned(
+            github.clone().for_company(&rows.company_id),
+        )))
     }
 
     pub fn recheck(&self, recheck: &Recheck<'_>) -> DatabaseResult<()> {
@@ -1105,8 +1101,8 @@ impl DeliveryOperations {
         let token = self
             .for_task(control.task_id.as_str())
             .await?
-            .token()
-            .map(str::to_owned);
+            .token(&control.delivery_intent.repository)
+            .await?;
         let head = head_sha.to_owned();
         tokio::task::spawn_blocking(move || {
             inspection::inspect_revisions(&path, &sha, &head, token.as_deref(), &branch)
@@ -1214,7 +1210,10 @@ impl DeliveryOperations {
             PathBuf::from(path),
             review.clone(),
             base_sha.to_owned(),
-            self.for_task(task_id).await?.token().map(str::to_owned),
+            self.for_task(task_id)
+                .await?
+                .token(&self.get(task_id)?.delivery_intent.repository)
+                .await?,
         );
         Ok(tokio::task::spawn_blocking(move || {
             inspection::review_equivalence(&path, &review, &base, token.as_deref())
@@ -2113,7 +2112,13 @@ impl DeliveryOperations {
         let remote_head = github.get_branch_head(repository, branch).await?;
         if let Some(remote_head) = remote_head.as_deref()
             && remote_head != local.head_sha
-            && !Self::head_contains(control, local, remote_head, github.token()).await?
+            && !Self::head_contains(
+                control,
+                local,
+                remote_head,
+                github.token(repository).await?.as_deref(),
+            )
+            .await?
         {
             return Err(delivery_failure(
                 "head_diverged",
@@ -2182,7 +2187,7 @@ impl DeliveryOperations {
             PathBuf::from(required_worktree(control)?),
             control.delivery_intent.head_branch.clone(),
             local.head_sha.clone(),
-            github.token().map(str::to_owned),
+            github.token(repository).await?,
         );
         tokio::task::spawn_blocking(move || {
             github_delivery::push_normal(&path, &branch, &head, token.as_deref())

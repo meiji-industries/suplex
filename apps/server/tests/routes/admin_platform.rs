@@ -398,6 +398,9 @@ mod tests {
         std::fs::create_dir_all(&artifacts).unwrap();
         std::fs::write(artifacts.join("attachment.png"), "artifact").unwrap();
         std::fs::create_dir_all(fixture.root.join("data/provider-instances/claude-home")).unwrap();
+        let company_apps = fixture.root.join("credentials/company-github-apps/company_a");
+        std::fs::create_dir_all(&company_apps).unwrap();
+        std::fs::write(company_apps.join("connection.json"), "{}").unwrap();
         let worktree = fixture.root.join("worktrees/external-work");
         std::fs::create_dir_all(&worktree).unwrap();
         std::fs::write(worktree.join("keep.txt"), "uncommitted work").unwrap();
@@ -438,6 +441,7 @@ mod tests {
             0
         );
         assert!(!fixture.root.join("data/provider-instances").exists());
+        assert!(!fixture.root.join("credentials/company-github-apps").exists());
         assert_eq!(
             std::fs::read_to_string(worktree.join("keep.txt")).unwrap(),
             "uncommitted work"

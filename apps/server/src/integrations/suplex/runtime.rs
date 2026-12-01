@@ -203,13 +203,14 @@ impl SuplexMcpRuntime {
                 Ok((200, task))
             }
             "suplex_list_moves" => {
-                let project_id = super::project_arguments(args)?;
+                let query = super::move_list_arguments(args)?;
                 Ok((
                     200,
                     json!(state.with_database(|db| moves::agent_list(
                         db,
                         principal,
-                        &project_id,
+                        &query.project_id,
+                        query.archived(),
                         &state.host_terminals
                     ))?),
                 ))
@@ -255,6 +256,30 @@ impl SuplexMcpRuntime {
                 let (id, updated) = super::move_delete_arguments(args)?;
                 state.with_database(|db| moves::agent_delete(db, principal, &id, &updated))?;
                 Ok((204, Value::Null))
+            }
+            "suplex_archive_move" => {
+                let id = super::move_id_arguments(args)?;
+                Ok((
+                    200,
+                    json!(state.with_database(|db| moves::agent_archive_move(
+                        db,
+                        principal,
+                        &id,
+                        &state.host_terminals
+                    ))?),
+                ))
+            }
+            "suplex_unarchive_move" => {
+                let id = super::move_id_arguments(args)?;
+                Ok((
+                    200,
+                    json!(state.with_database(|db| moves::agent_unarchive_move(
+                        db,
+                        principal,
+                        &id,
+                        &state.host_terminals
+                    ))?),
+                ))
             }
             "suplex_start_move" => {
                 let (id, body) = super::move_run_arguments(args)?;
@@ -606,7 +631,42 @@ mod tests {
             (Some("OAuth move updated"), Some("local_worktree")),
             "{updated}"
         );
-        let deleted = rpc("tools/call", json!({"name":"suplex_delete_move","arguments":{"moveId":oauth_move_id,"updatedAt":updated["result"]["structuredContent"]["body"]["updatedAt"]}})).await;
+        // Archive and unarchive in process, with the archived list filter.
+        let structured = |result: Value| result["result"]["structuredContent"].clone();
+        let archived = structured(
+            rpc(
+                "tools/call",
+                json!({"name":"suplex_archive_move","arguments":{"moveId":oauth_move_id}}),
+            )
+            .await,
+        );
+        assert_eq!(archived["status"], 200, "{archived}");
+        assert!(archived["body"]["archivedAt"].is_string(), "{archived}");
+        let listed = structured(rpc("tools/call", json!({"name":"suplex_list_moves","arguments":{"projectId":"project_api","archived":"true"}})).await);
+        assert_eq!(
+            listed["body"]["moves"][0]["id"],
+            json!(oauth_move_id),
+            "{listed}"
+        );
+        let refused = structured(rpc("tools/call", json!({"name":"suplex_start_move","arguments":{"moveId":oauth_move_id,"idempotencyKey":"oauth-move-run-2","inputs":{},"excludedPullRequests":[]}})).await);
+        assert_eq!(
+            (refused["status"].as_u64(), refused["body"]["code"].as_str()),
+            (Some(409), Some("move_archived")),
+            "{refused}"
+        );
+        let restored = structured(
+            rpc(
+                "tools/call",
+                json!({"name":"suplex_unarchive_move","arguments":{"moveId":oauth_move_id}}),
+            )
+            .await,
+        );
+        assert_eq!(
+            (restored["status"].as_u64(), &restored["body"]["archivedAt"]),
+            (Some(200), &Value::Null),
+            "{restored}"
+        );
+        let deleted = rpc("tools/call", json!({"name":"suplex_delete_move","arguments":{"moveId":oauth_move_id,"updatedAt":restored["body"]["updatedAt"]}})).await;
         assert_eq!(
             deleted["result"]["structuredContent"]["status"], 204,
             "{deleted}"

@@ -79,15 +79,20 @@ pub async fn create_browser(
         .iter()
         .map(|dependency| dependency.number)
         .collect::<Vec<_>>();
-    let pull_requests =
-        match crate::tasks::pull_request_dependencies::observe(&repository, &numbers).await {
-            Ok(pull_requests) => pull_requests,
-            Err(rejection) => {
-                return Err(public_failure(Box::new(commands::pull_request_rejection(
-                    rejection,
-                ))));
-            }
-        };
+    let pull_requests = match crate::tasks::pull_request_dependencies::observe(
+        &project.company_id,
+        &repository,
+        &numbers,
+    )
+    .await
+    {
+        Ok(pull_requests) => pull_requests,
+        Err(rejection) => {
+            return Err(public_failure(Box::new(commands::pull_request_rejection(
+                rejection,
+            ))));
+        }
+    };
     let profiles = {
         let selected = state.with_database(|database| {
             commands::select_local_profiles(database, &project, &request)
@@ -234,7 +239,7 @@ pub async fn capture(
         _ => "github",
     };
     let base_sha = git::capture_local_task_heads(
-        &state.project_github,
+        &state.project_github.for_company(&project.company_id),
         std::path::Path::new(&project.repository_path),
         &project.base_branch,
         host,

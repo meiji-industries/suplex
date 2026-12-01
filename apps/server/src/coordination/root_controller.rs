@@ -498,6 +498,7 @@ fn require_committed(observed: &ObservedRange) -> DatabaseResult<()> {
 struct AssignmentDraft<'a> {
     assignment: &'a WorkerAssignment,
     visual_evidence: String,
+    run_project_tests: bool,
 }
 
 impl AssignmentDraft<'_> {
@@ -515,6 +516,7 @@ impl AssignmentDraft<'_> {
                 acceptance_criteria: &assignment.acceptance_criteria,
                 instruction: &assignment.instruction,
                 visual_evidence: &self.visual_evidence,
+                run_project_tests: self.run_project_tests,
                 verification_range: range
                     .map(|range| (range.base_sha.as_str(), range.head_sha.as_str())),
                 advisor_report,
@@ -763,6 +765,9 @@ pub async fn delegate_worker(
             .as_str()
             .unwrap_or("required")
             .to_owned(),
+        run_project_tests: rows.context["configuration"]["runProjectTests"]
+            .as_bool()
+            .unwrap_or(true),
     };
     let verification = assignment.purpose == WorkerAssignmentPurpose::Verification;
     if workflow == Workflow::Standard && !verification {
@@ -1243,6 +1248,7 @@ mod tests {
             process_start_time: "start".into(),
         });
         let rows = RootObservationRows {
+            company_id: "company_fixture".into(),
             control,
             context: json!({"configuration":{"visualEvidence":"off"},"images":[]}),
             dependencies: vec![],

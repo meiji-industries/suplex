@@ -13,14 +13,32 @@ const STANDARD_CONTEXT_PREFIX: &str =
 const COORDINATOR_SYSTEM_PROMPT: &str = include_str!("prompts/coordinator_system.txt");
 const CONFIGURED_CHECK_EVIDENCE_POLICY: &str =
     include_str!("prompts/configured_check_evidence_policy.txt");
-const PULL_REQUEST_CI_EVIDENCE: &str = "runProjectTests is false for this Pull request repair. Local project checks are not required. The pull request's CI is the verification evidence. Missing local check output is not missing verification.";
+const PULL_REQUEST_CI_EVIDENCE: &str = "runProjectTests is false for this Pull request repair. Local project checks are not required. The pull request's CI is the verification evidence. Missing local check output is not missing verification. Do not run the repository's test suite locally and do not instruct Worker to run local project tests.";
+const NO_PROJECT_TESTS_COORDINATOR_INSTRUCTION: &str = "Project tests are off (runProjectTests is false) for this task. Do not run the repository's test suite locally and do not instruct Worker to run local project tests. Rely on remote GitHub CI (and fast static checks like lint or typecheck when appropriate) as verification evidence. Missing local test output is not missing verification.";
+const NO_PROJECT_TESTS_WORKER_INSTRUCTION: &str = "Project tests are off (runProjectTests is false) for this task. Never run the repository's test suite locally (do not run the full test suite or broad local test commands). Rely on remote GitHub CI for test verification; run only fast non-test checks (such as lint, formatting, or typecheck) if applicable.";
+const NO_PROJECT_TESTS_ADVISOR_INSTRUCTION: &str = "Project tests are off (runProjectTests is false) for this task. Local project tests are disabled and must not be run locally. Rely on remote GitHub CI as the test verification evidence. Do not request local test runs, withhold approval, or lower a rating for missing local test output.";
+
+fn run_project_tests_disabled(configuration: &Value) -> bool {
+    configuration.get("runProjectTests") == Some(&Value::Bool(false))
+}
 
 /// Pull request repair without project tests verifies with the pull request's CI.
 fn pull_request_ci_evidence(configuration: &Value) -> String {
-    if configuration.get("runProjectTests") == Some(&Value::Bool(false)) {
+    if run_project_tests_disabled(configuration) {
         format!("\n{PULL_REQUEST_CI_EVIDENCE}")
     } else {
         String::new()
+    }
+}
+
+fn coordinator_project_tests_instruction(workflow: Workflow, configuration: &Value) -> String {
+    if !run_project_tests_disabled(configuration) {
+        return String::new();
+    }
+    if workflow == Workflow::RefinePullRequest {
+        pull_request_ci_evidence(configuration)
+    } else {
+        format!("\n{NO_PROJECT_TESTS_COORDINATOR_INSTRUCTION}")
     }
 }
 /// Static outputs of TypeScript `taskRolePrompt` for the non-Standard roles.
@@ -110,19 +128,18 @@ pub fn initial_coordinator_prompt(
         let suffix = CAPTURED_CONTEXT_SUFFIX
             .strip_prefix(STANDARD_CONTEXT_PREFIX)
             .unwrap_or(CAPTURED_CONTEXT_SUFFIX);
-        let ci_evidence = if control.workflow == Workflow::RefinePullRequest {
-            pull_request_ci_evidence(&context["configuration"])
-        } else {
-            String::new()
-        };
+        let ci_evidence =
+            coordinator_project_tests_instruction(control.workflow, &context["configuration"]);
         format!(
             "{COORDINATOR_SYSTEM_PROMPT}\n\n{instructions}\n\n{identity}\nBase branch: {base_branch}{pull}\n\nCaptured task configuration:\n{}\n\n{suffix}{ci_evidence}\n\n{}",
             js_json::stringify(context),
             visual_evidence_instruction(visual_evidence),
         )
     } else {
+        let project_tests_evidence =
+            coordinator_project_tests_instruction(control.workflow, &context["configuration"]);
         format!(
-            "{STANDARD_INITIAL_PROMPT}\n\n{identity}\n\nCaptured task configuration:\n{}\n\n{CAPTURED_CONTEXT_SUFFIX}\n\n{}",
+            "{STANDARD_INITIAL_PROMPT}\n\n{identity}\n\nCaptured task configuration:\n{}\n\n{CAPTURED_CONTEXT_SUFFIX}{project_tests_evidence}\n\n{}",
             js_json::stringify(context),
             visual_evidence_instruction(visual_evidence),
         )
@@ -155,6 +172,7 @@ pub struct WorkerAssignmentText<'a> {
     pub acceptance_criteria: &'a [String],
     pub instruction: &'a str,
     pub visual_evidence: &'a str,
+    pub run_project_tests: bool,
     pub verification_range: Option<(&'a str, &'a str)>,
     /// `(label, report text)` of the Advisor report a repair implements.
     pub advisor_report: Option<(&'a str, &'a str)>,
@@ -183,6 +201,11 @@ pub fn compose_worker_assignment(assignment: &WorkerAssignmentText<'_>) -> Resul
         "Screenshots:\n{}",
         visual_evidence_instruction(assignment.visual_evidence)
     ));
+    if !assignment.run_project_tests {
+        sections.push(format!(
+            "Project tests:\n{NO_PROJECT_TESTS_WORKER_INSTRUCTION}"
+        ));
+    }
     if assignment.purpose == WorkerAssignmentPurpose::Verification.as_str() {
         if let Some((base, head)) = assignment.verification_range {
             sections.push(format!("Verification source: base {base}, head {head}. Verify this revision without intentional source edits."));
@@ -203,7 +226,9 @@ pub fn worker_prompt(mode: &str, purpose: &str, assignment_text: &str) -> Result
         (_, "implementation") => include_str!("root_standard_worker_implementation_preamble.txt"),
         _ => return Err("Worker assignment purpose is invalid".into()),
     };
-    Ok(format!("{preamble}\n\nAssignment:\n{assignment_text}"))
+    Ok(format!(
+        "{preamble}\n\nFor a failing GitHub Actions run, use `suplex ci-logs <pull-request-number>` from the task worktree to read failed jobs for the current pull request head. Use remote CI as evidence when project tests are off.\n\nAssignment:\n{assignment_text}"
+    ))
 }
 
 pub struct AdvisorAssignment<'a> {
@@ -280,6 +305,8 @@ pub fn compose_advisor_assignment(input: &AdvisorAssignment<'_>) -> String {
             "Configured project check evidence:\n{CONFIGURED_CHECK_EVIDENCE_POLICY}{}",
             if input.role == AdvisorRole::Rater.as_str() {
                 pull_request_ci_evidence(input.configuration)
+            } else if run_project_tests_disabled(input.configuration) {
+                format!("\n{NO_PROJECT_TESTS_ADVISOR_INSTRUCTION}")
             } else {
                 String::new()
             }
@@ -725,6 +752,7 @@ mod tests {
             acceptance_criteria: &criteria,
             instruction: "Implement the plan.",
             visual_evidence: "off",
+            run_project_tests: true,
             verification_range: None,
             advisor_report: None,
         })
@@ -887,6 +915,7 @@ mod tests {
             acceptance_criteria: &criteria,
             instruction: "Do it",
             visual_evidence: "capture",
+            run_project_tests: true,
             verification_range: Some((&range.base_sha, &range.head_sha)),
             advisor_report: Some(("Rater", "Rated 7")),
         })
@@ -903,6 +932,7 @@ mod tests {
             acceptance_criteria: &checks,
             instruction: "Run checks",
             visual_evidence: "off",
+            run_project_tests: true,
             verification_range: Some((&range.base_sha, &range.head_sha)),
             advisor_report: None,
         })
@@ -988,6 +1018,94 @@ mod tests {
         ];
         for (actual, expected) in cases {
             assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn disabled_project_tests_prohibit_local_suite_for_coordinator_worker_and_advisors() {
+        let skipped = json!({"runProjectTests": false, "visualEvidence": "off"});
+        let enabled = json!({"runProjectTests": true, "visualEvidence": "off"});
+        for workflow in [
+            Workflow::Standard,
+            Workflow::DirectBuild,
+            Workflow::IndependentReview,
+            Workflow::RefinePullRequest,
+        ] {
+            let mut control = TaskControlRow::fixture();
+            control.workflow = workflow;
+            let without_tests = initial_coordinator_prompt(
+                &control,
+                &json!({"configuration": skipped, "images": []}),
+                &[],
+            );
+            assert!(
+                without_tests.contains("Do not run the repository's test suite locally"),
+                "workflow {workflow:?} prompt missing prohibition: {without_tests}"
+            );
+            let with_tests = initial_coordinator_prompt(
+                &control,
+                &json!({"configuration": enabled, "images": []}),
+                &[],
+            );
+            assert!(
+                !with_tests.contains("Do not run the repository's test suite locally"),
+                "workflow {workflow:?} prompt should not prohibit local tests when enabled"
+            );
+        }
+
+        let criteria = ["Done".to_owned()];
+        let worker_without_tests = compose_worker_assignment(&WorkerAssignmentText {
+            mode: "direct",
+            purpose: "implementation",
+            plan: None,
+            acceptance_criteria: &criteria,
+            instruction: "Ship it.",
+            visual_evidence: "off",
+            run_project_tests: false,
+            verification_range: None,
+            advisor_report: None,
+        })
+        .unwrap();
+        assert!(worker_without_tests.contains("Project tests:\nProject tests are off"));
+        assert!(worker_without_tests.contains("Never run the repository's test suite locally"));
+
+        let worker_with_tests = compose_worker_assignment(&WorkerAssignmentText {
+            mode: "direct",
+            purpose: "implementation",
+            plan: None,
+            acceptance_criteria: &criteria,
+            instruction: "Ship it.",
+            visual_evidence: "off",
+            run_project_tests: true,
+            verification_range: None,
+            advisor_report: None,
+        })
+        .unwrap();
+        assert!(!worker_with_tests.contains("Project tests:"));
+
+        for role in ["reviewer", "rater"] {
+            let advisor = compose_advisor_assignment(&AdvisorAssignment {
+                role,
+                objective: "Check it",
+                configuration: &skipped,
+                visual_evidence: "off",
+                repository: "owner/repo",
+                head_branch: "feature",
+                base_branch: "main",
+                pull_request_number: Some(7),
+                range: &range(),
+                evidence_directory: "/tmp/evidence",
+                attachments: &[],
+                brief: None,
+                prior_findings: None,
+                repair_evidence: None,
+            });
+            assert!(
+                advisor.contains("runProjectTests is false")
+                    && advisor.contains("not be run locally")
+                    || advisor.contains("Do not run the repository's test suite locally"),
+                "advisor {role} prompt missing no-local-tests policy: {advisor}"
+            );
         }
     }
 }

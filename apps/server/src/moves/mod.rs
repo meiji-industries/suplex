@@ -2,6 +2,7 @@
 //! what it started. The tasks own their own status.
 
 mod agent;
+pub mod archive;
 pub mod prompt;
 pub mod recommend;
 pub mod shell;
@@ -145,15 +146,19 @@ fn agent_stored(
     Ok(stored)
 }
 
+/// The unarchived Moves of a granted project, or with `archived` only the
+/// archived ones.
 pub fn agent_list(
     database: &SuplexDatabase,
     principal: &Principal,
     project_id: &str,
+    archived: bool,
     terminals: &HostTerminals,
 ) -> Result<MovesResponse, Box<dyn Error + Send + Sync>> {
     agent_scope(database, principal, &principal.company_id, project_id)?;
     let mut statement = database.connection().prepare(&format!(
-        "{MOVE_COLUMNS} WHERE company_id = ?1 AND project_id = ?2 ORDER BY name COLLATE NOCASE, id"
+        "{MOVE_COLUMNS} WHERE company_id = ?1 AND project_id = ?2 AND {} ORDER BY name COLLATE NOCASE, id",
+        archived_filter(archived)
     ))?;
     let rows = statement
         .query_map(params![principal.company_id, project_id], stored_move)?
@@ -230,7 +235,14 @@ pub enum AgentUpdate {
 
 /// Response fields that an update accepts and ignores, so an agent can send
 /// back the Move as it read it. `updatedAt` is the revision, read separately.
-pub const AGENT_UPDATE_READ_ONLY: [&str; 5] = ["id", "companyId", "inputs", "lastRun", "createdAt"];
+pub const AGENT_UPDATE_READ_ONLY: [&str; 6] = [
+    "id",
+    "companyId",
+    "inputs",
+    "lastRun",
+    "createdAt",
+    "archivedAt",
+];
 
 /// The Move body an agent update requests, before the `MoveBody` contract
 /// checks it. `stored` is the Move as this agent can read it now. Keys outside
@@ -317,6 +329,45 @@ pub fn agent_delete(
         Ok(())
     })
 }
+/// Archive a Move for an agent with the Move grant in its project. See [`archive_move`].
+pub fn agent_archive_move(
+    database: &mut SuplexDatabase,
+    principal: &Principal,
+    move_id: &str,
+    terminals: &HostTerminals,
+) -> Result<MoveResponse, Box<dyn Error + Send + Sync>> {
+    agent_stored(database, principal, move_id)?;
+    database.transaction(false, |database| {
+        agent_scope_of(database, principal, move_id)?;
+        set_archived(database, terminals, move_id, true)
+    })?;
+    agent_get(database, principal, move_id, terminals)
+}
+
+/// Unarchive a Move for an agent with the Move grant in its project. See [`unarchive_move`].
+pub fn agent_unarchive_move(
+    database: &mut SuplexDatabase,
+    principal: &Principal,
+    move_id: &str,
+    terminals: &HostTerminals,
+) -> Result<MoveResponse, Box<dyn Error + Send + Sync>> {
+    agent_stored(database, principal, move_id)?;
+    database.transaction(false, |database| {
+        agent_scope_of(database, principal, move_id)?;
+        set_archived(database, terminals, move_id, false)
+    })?;
+    agent_get(database, principal, move_id, terminals)
+}
+
+/// `agent_stored` inside a write: the Move and the grants as they are now.
+fn agent_scope_of(
+    database: &SuplexDatabase,
+    principal: &Principal,
+    move_id: &str,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    agent_stored(database, principal, move_id).map(|_| ())
+}
+
 /// The runs of a Move, each observed from the host terminals.
 pub fn agent_runs(
     database: &SuplexDatabase,
@@ -669,6 +720,9 @@ pub struct MoveResponse {
     pub last_run: Option<MoveRunResponse>,
     pub created_at: String,
     pub updated_at: String,
+    /// When the Move was archived. An archived Move is left out of the lists,
+    /// keeps its name and its runs, and cannot start a run.
+    pub archived_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, TS)]
@@ -708,9 +762,10 @@ struct StoredMove {
     visual_evidence: VisualEvidence,
     created_at: String,
     updated_at: String,
+    archived_at: Option<String>,
 }
 
-const MOVE_COLUMNS: &str = "SELECT id, company_id, project_id, name, prompt, runner, profile_id, confirm, workflow, delivery_target, run_project_tests, visual_evidence, created_at, updated_at FROM suplex_moves";
+const MOVE_COLUMNS: &str = "SELECT id, company_id, project_id, name, prompt, runner, profile_id, confirm, workflow, delivery_target, run_project_tests, visual_evidence, created_at, updated_at, archived_at FROM suplex_moves";
 
 fn stored_move(row: &Row<'_>) -> rusqlite::Result<StoredMove> {
     Ok(StoredMove {
@@ -728,6 +783,7 @@ fn stored_move(row: &Row<'_>) -> rusqlite::Result<StoredMove> {
         visual_evidence: row.get(11)?,
         created_at: row.get(12)?,
         updated_at: row.get(13)?,
+        archived_at: row.get(14)?,
     })
 }
 
@@ -913,6 +969,7 @@ fn response(
         visual_evidence: stored.visual_evidence,
         created_at: stored.created_at,
         updated_at: stored.updated_at,
+        archived_at: stored.archived_at,
     })
 }
 
@@ -1048,35 +1105,174 @@ fn name_taken(
     name: &str,
     id: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let taken: bool = database.connection().query_row(
-        "SELECT EXISTS(SELECT 1 FROM suplex_moves WHERE project_id = ?1 AND name = ?2 AND id <> ?3)",
-        params![project_id, name, id],
-        |row| row.get(0),
-    )?;
-    if taken {
-        return Err(TaskError::new("This project already has a move with this name", 409).into());
+    // An archived Move keeps its name, so unarchiving it never makes a duplicate.
+    let holder: Option<bool> = database
+        .connection()
+        .query_row(
+            "SELECT archived_at IS NOT NULL FROM suplex_moves WHERE project_id = ?1 AND name = ?2 AND id <> ?3",
+            params![project_id, name, id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match holder {
+        Some(true) => Err(TaskError::new(
+            "An archived move in this project has this name. Select a different name",
+            409,
+        )
+        .into()),
+        Some(false) => {
+            Err(TaskError::new("This project already has a move with this name", 409).into())
+        }
+        None => Ok(()),
+    }
+}
+
+fn archived_filter(archived: bool) -> &'static str {
+    if archived {
+        "archived_at IS NOT NULL"
+    } else {
+        "archived_at IS NULL"
+    }
+}
+
+/// Whether a run of the Move has an open host terminal. The host terminal
+/// registry is the authority; nothing about liveness is stored.
+pub(crate) fn has_live_run(
+    database: &SuplexDatabase,
+    terminals: &HostTerminals,
+    move_id: &str,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let mut statement = database
+        .connection()
+        .prepare("SELECT id FROM suplex_move_runs WHERE move_id = ?1")?;
+    let runs = statement
+        .query_map([move_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(runs
+        .iter()
+        .any(|run| terminals.contains(&shell::terminal_id(run))))
+}
+
+/// Whether the Move is archived now.
+fn is_archived(
+    database: &SuplexDatabase,
+    move_id: &str,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    Ok(database
+        .connection()
+        .query_row(
+            "SELECT archived_at IS NOT NULL FROM suplex_moves WHERE id = ?1",
+            [move_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(TaskError::not_found)?)
+}
+
+fn live_run_conflict() -> Box<dyn Error + Send + Sync> {
+    TaskError::Failure {
+        status: 409,
+        code: "move_run_live",
+        message: "A run of this move is live. Stop the run before you archive the move".into(),
+    }
+    .into()
+}
+
+fn archived_conflict() -> Box<dyn Error + Send + Sync> {
+    TaskError::Failure {
+        status: 409,
+        code: "move_archived",
+        message: "This move is archived. Unarchive the move before you start it".into(),
+    }
+    .into()
+}
+
+/// Sets or clears `archived_at` in the caller's write. Archive reads the host
+/// terminals while it holds the write lock, and a start opens its terminal
+/// while it holds the same lock after it reads `archived_at`, so a Move is
+/// never archived with a live run. Both directions are idempotent. Unarchive
+/// sets `updated_at`, so the automatic archive counts its days again.
+pub(crate) fn set_archived(
+    database: &SuplexDatabase,
+    terminals: &HostTerminals,
+    move_id: &str,
+    archive: bool,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    if is_archived(database, move_id)? == archive {
+        return Ok(());
+    }
+    let now = now_millis_rfc3339();
+    if archive {
+        if has_live_run(database, terminals, move_id)? {
+            return Err(live_run_conflict());
+        }
+        database.connection().execute(
+            "UPDATE suplex_moves SET archived_at = ?1 WHERE id = ?2 AND archived_at IS NULL",
+            params![now, move_id],
+        )?;
+    } else {
+        database.connection().execute(
+            "UPDATE suplex_moves SET archived_at = NULL, updated_at = ?1 WHERE id = ?2 AND archived_at IS NOT NULL",
+            params![now, move_id],
+        )?;
     }
     Ok(())
 }
 
+/// Hide a Move from the lists, the sync feed, the Board, and Activity. It
+/// keeps its name, its runs, and their worktrees, and stays readable by ID.
+/// 409 while a run of it is live. It closes no terminal and deletes nothing.
+pub fn archive_move(
+    database: &mut SuplexDatabase,
+    user_id: &str,
+    move_id: &str,
+    terminals: &HostTerminals,
+) -> Result<MoveResponse, Box<dyn Error + Send + Sync>> {
+    editable(database, user_id, move_id)?;
+    database.transaction(false, |database| {
+        set_archived(database, terminals, move_id, true)
+    })?;
+    get(database, user_id, move_id)
+}
+
+/// Return an archived Move to the lists. See [`set_archived`].
+pub fn unarchive_move(
+    database: &mut SuplexDatabase,
+    user_id: &str,
+    move_id: &str,
+    terminals: &HostTerminals,
+) -> Result<MoveResponse, Box<dyn Error + Send + Sync>> {
+    editable(database, user_id, move_id)?;
+    database.transaction(false, |database| {
+        set_archived(database, terminals, move_id, false)
+    })?;
+    get(database, user_id, move_id)
+}
+
+/// The moves of the company that the user can see: the unarchived ones, or
+/// with `archived` only the archived ones, as the task list does.
 pub fn list(
     database: &SuplexDatabase,
     user_id: &str,
     company_id: &str,
+    archived: bool,
 ) -> Result<MovesResponse, Box<dyn Error + Send + Sync>> {
     companies::require_company_access(database, user_id, company_id)?;
-    let mut moves = list_company(database, company_id)?;
+    let mut moves = list_company(database, company_id, archived)?;
     moves.retain(|item| projects::get(database, user_id, &item.project_id).is_ok());
     Ok(MovesResponse { moves })
 }
 
-/// Every move of the company, for the sync feed. The caller authorizes.
+/// The unarchived moves of the company, or only the archived ones. The sync
+/// feed reads the unarchived ones. The caller authorizes.
 pub(crate) fn list_company(
     database: &SuplexDatabase,
     company_id: &str,
+    archived: bool,
 ) -> Result<Vec<MoveResponse>, Box<dyn Error + Send + Sync>> {
     let mut statement = database.connection().prepare(&format!(
-        "{MOVE_COLUMNS} WHERE company_id = ?1 ORDER BY name COLLATE NOCASE, id"
+        "{MOVE_COLUMNS} WHERE company_id = ?1 AND {} ORDER BY name COLLATE NOCASE, id",
+        archived_filter(archived)
     ))?;
     let stored = statement
         .query_map([company_id], stored_move)?
@@ -1412,6 +1608,10 @@ pub async fn start(
             if stored_hash.as_deref().is_none_or(|hash| hash == request_hash) { return Ok(Some(existing)); }
             return Err(agent_failure(409, "idempotency_conflict", "This idempotency key belongs to a different request"));
         }
+        // A recorded run replays above; an archived Move starts no new run.
+        if is_archived(database, move_id)? {
+            return Err(archived_conflict());
+        }
         database.connection().execute("INSERT INTO suplex_move_runs (id, move_id, company_id, project_id, move_name, runner, prompt, inputs_json, excluded_pull_requests_json, outcomes_json, started_by_user_id, started_by_external_agent_id, started_at, idempotency_key, request_hash) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'[]',?10,?11,?12,?13,?14)", params![run_id, move_id, stored.company_id, stored.project_id, stored.name, stored.runner, rendered, serde_json::to_string(&resolved)?, serde_json::to_string(&body.excluded_pull_requests)?, actor.user_id(), actor.agent().map(|p| &p.agent_id), now_millis_rfc3339(), body.idempotency_key, request_hash])?;
         Ok(None)
     }))?;
@@ -1459,7 +1659,18 @@ pub async fn start(
             })
             .await?
             .map_err(|reason| TaskError::new(reason, 422))?;
-            open_terminal_run(state, &run_id, &command, worktree, exit_file, endpoint)?;
+            // The terminal opens in the same write that reads `archived_at`.
+            // An archive takes that write lock before it reads the host
+            // terminals, so it sees this run live or this start sees the
+            // Move archived, never neither.
+            state.with_database(|database| {
+                database.transaction(false, |database| {
+                    if is_archived(database, move_id)? {
+                        return Err(archived_conflict());
+                    }
+                    open_terminal_run(state, &run_id, &command, worktree, exit_file, endpoint)
+                })
+            })?;
             Vec::new()
         }
         MoveRunner::PullRequestTasks => {

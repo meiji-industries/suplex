@@ -1050,7 +1050,7 @@ pub async fn validate_patched_repository(
         access = if bitbucket {
             None
         } else {
-            github.access().await.ok()
+            github.repository_access(&identity).await.ok()
         };
         match checks::inspect_with(access.as_ref(), &repository_path, base_branch, host).await {
             Err(errors) => findings.extend(errors),
@@ -1614,7 +1614,7 @@ async fn finish_local_project(
         verification_command: &fields[6],
     };
     let prepared = prepare_local_project(
-        &state.project_github,
+        &state.project_github.for_company(company_id),
         roots,
         &input,
         repository_connection(body),
@@ -1705,7 +1705,7 @@ async fn create_coordinate(
     let repository_path = roots.repositories.join(owner).join(name);
     let worktree_root = roots.worktrees.join(owner).join(name);
     if let Err(error) = provisioning::ensure(
-        &state.project_github,
+        &state.project_github.for_company(company_id),
         &coordinate.clone_url,
         &coordinate.repository,
         &repository_path,
@@ -1800,7 +1800,7 @@ async fn create_with_new_repository(
     let name = parts.next().expect("validated coordinate name");
     let repository_path = roots.repositories.join(owner).join(name);
     if let Err(error) = provisioning::create(
-        &state.project_github,
+        &state.project_github.for_company(company_id),
         &coordinate,
         &coordinate.clone_url,
         &repository_path,
@@ -1842,7 +1842,7 @@ pub async fn replace_project(
         verification_command: &body.verification_command,
     };
     let prepared = match prepare_local_project(
-        &state.project_github,
+        &state.project_github.for_company(&existing.company_id),
         roots,
         &input,
         integration.map(|integration| &integration.repository),
@@ -1877,7 +1877,7 @@ pub async fn patch_project(
     );
     if plan.repository_changed {
         let (repository_path, worktree_root, errors) = validate_patched_repository(
-            &state.project_github,
+            &state.project_github.for_company(&existing.company_id),
             (&roots.repositories, &roots.worktrees),
             &plan.candidate,
             patch.worktree_root.is_some(),

@@ -48,6 +48,8 @@ Setup Commands:
 
 Diagnostic Commands:
   task        Show the stored state of one task
+  ci-logs     Read failed Actions jobs for a pull request in the current repository
+  github-app  Verify the configured GitHub App installation (github-app check)
   serve       Run the server in the foreground
 
 Agent Commands:
@@ -76,6 +78,34 @@ pub async fn run(command: &str, arguments: &[String]) -> CliResult {
             Ok(0)
         }
         "logs" => logs(arguments),
+        "ci-logs" => {
+            let [number] = arguments else {
+                return Err("Usage: suplex ci-logs <pull-request-number>".into());
+            };
+            let number = number
+                .parse::<u64>()
+                .ok()
+                .filter(|number| *number > 0)
+                .ok_or("Pull request number must be positive")?;
+            let installation = Installation::load()?;
+            crate::integrations::github::use_installation(&installation.database);
+            crate::integrations::github_ci::print_failures(
+                &installation.database,
+                &std::env::current_dir()?,
+                number,
+            )
+            .await?;
+            Ok(0)
+        }
+        "github-app" => {
+            if arguments != ["check"] {
+                return Err("Usage: suplex github-app check".into());
+            }
+            let installation = Installation::load()?;
+            crate::integrations::github::use_installation(&installation.database);
+            crate::integrations::github::check_app().await?;
+            Ok(0)
+        }
         "setup" | "onboard" => {
             setup::run(arguments.iter().any(|arg| arg == "--local"))?;
             Ok(0)

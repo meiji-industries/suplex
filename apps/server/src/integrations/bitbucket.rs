@@ -644,7 +644,7 @@ impl BitbucketClient {
 /// TypeScript `forTask`: the release port of a task or project. Bitbucket
 /// repositories use `createBitbucketReleasePort`; every other repository uses GitHub.
 pub enum ReleasePort<'a> {
-    Github(&'a Github),
+    Github(std::borrow::Cow<'a, Github>),
     Bitbucket(BitbucketClient),
 }
 
@@ -669,8 +669,11 @@ impl ReleasePort<'_> {
     }
 
     /// The GitHub token for Git transport; Bitbucket pushes use the local Git credentials.
-    pub fn token(&self) -> Option<&str> {
-        self.github().and_then(Github::token)
+    pub async fn token(&self, repository: &str) -> Result<Option<String>, GithubFailure> {
+        match self.github() {
+            Some(github) => github.token_for(repository).await,
+            None => Ok(None),
+        }
     }
 
     pub fn remote_repository(&self, cwd: &Path) -> Result<String, GithubFailure> {
@@ -1152,7 +1155,7 @@ mod tests {
         assert!(ReleasePort::bitbucket(&json!({"kind": "github"})).is_none());
         assert!(ReleasePort::bitbucket(&connection).is_some());
         let port = ReleasePort::Bitbucket(BitbucketClient::with_origin(&connection, &origin));
-        assert!(port.github().is_none() && port.token().is_none());
+        assert!(port.github().is_none() && port.token("team/repo").await.unwrap().is_none());
         let pull = port
             .create_draft_pull_request("team/repo", "feature", "main", "Title", "Body")
             .await

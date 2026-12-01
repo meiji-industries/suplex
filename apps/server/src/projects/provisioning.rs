@@ -363,10 +363,10 @@ pub async fn ensure(
                 finding("repository-unavailable", "repositoryUrl", error.to_string()),
             )
         })?;
-        let token = if git::repository_coordinate(clone_url)
-            .is_some_and(|coordinate| coordinate.host == "github")
+        let token = if let Some(coordinate) = git::repository_coordinate(clone_url)
+            && coordinate.host == "github"
         {
-            github.token().await
+            github.token(&coordinate.repository).await
         } else {
             None
         };
@@ -742,6 +742,7 @@ mod tests {
         let github = Github {
             api: Some((api, "fixture-token".to_owned())),
             git: None,
+            company: None,
         };
         let (rows, next) = recent_github_repositories(&github, 2).await.unwrap();
         assert!(rows.is_empty());
@@ -808,6 +809,7 @@ mod tests {
             let github = Github {
                 api: Some((api, "fixture-token".to_owned())),
                 git: None,
+                company: None,
             };
             let error = github_owners(&github).await.unwrap_err();
             assert_eq!(error.findings()[0].code, code);
@@ -926,6 +928,7 @@ mod tests {
         let github = Github {
             api: Some((api, "fixture-token".to_owned())),
             git: Some(format!("file://{}/", root.display())),
+            company: None,
         };
         let repositories = root.join("repositories");
 

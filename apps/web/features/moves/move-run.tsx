@@ -25,7 +25,8 @@ export function MoveRunView({ move, runId, project, onClose, onStartAgain }: {
   runId: string;
   project: ApiProject | undefined;
   onClose: () => void;
-  onStartAgain: (run: MoveRunResponse) => void;
+  /** Absent for an archived move, which cannot start. */
+  onStartAgain?: ((run: MoveRunResponse) => void) | undefined;
 }): ReactElement {
   const [run, setRun] = useState<MoveRunResponse | null>(null);
   const [error, setError] = useState("");
@@ -67,7 +68,7 @@ export function MoveRunView({ move, runId, project, onClose, onStartAgain }: {
       </span>
       <div className="ml-auto flex shrink-0 items-center gap-1">
         {live ? <Button variant="ghost" size="sm" onClick={() => void end()}><Square />Stop</Button> : null}
-        <Button variant="ghost" size="sm" disabled={!shown} aria-label="Start again" title="Start again" onClick={() => { if (shown) onStartAgain(shown); }}><RotateCcw /><span className="hidden sm:inline">Start again</span></Button>
+        {onStartAgain ? <Button variant="ghost" size="sm" disabled={!shown} aria-label="Start again" title="Start again" onClick={() => { if (shown) onStartAgain(shown); }}><RotateCcw /><span className="hidden sm:inline">Start again</span></Button> : null}
         <Button variant="ghost" size="icon-sm" aria-label={fullscreen ? "Exit full screen" : "Full screen"} title={fullscreen ? "Exit full screen" : "Full screen"} onClick={() => setFullscreen(!fullscreen)}>{fullscreen ? <Minimize2 /> : <Maximize2 />}</Button>
         <Button variant="ghost" size="icon-sm" aria-label="Close" title="Close" onClick={onClose}><X /></Button>
       </div>

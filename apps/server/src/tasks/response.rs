@@ -26,7 +26,7 @@ use crate::platform::database::{DatabaseResult, SuplexDatabase};
 #[ts(export)]
 pub struct TaskResponse {
     pub(super) id: String,
-    company_id: String,
+    pub(super) company_id: String,
     pub(super) project_id: String,
     pub(super) issue_key: Option<String>,
     issue: Option<IssueAssociation>,

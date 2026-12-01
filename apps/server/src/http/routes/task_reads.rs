@@ -96,6 +96,7 @@ async fn checks_with_github(
             .map(|number| {
                 (
                     number,
+                    rows.company_id.clone(),
                     configuration["repository"]
                         .as_str()
                         .unwrap_or("")
@@ -104,7 +105,7 @@ async fn checks_with_github(
                 )
             }))
     });
-    let (number, repository, branch) = match intent {
+    let (number, company, repository, branch) = match intent {
         Ok(Some(intent)) => intent,
         Ok(None) => return respond(Ok(json!({"available":false,"runs":[]})), cookies),
         Err(error) => return respond::<Value>(Err(error), cookies),
@@ -113,7 +114,7 @@ async fn checks_with_github(
     let observed = async {
         let github = match github_override {
             Some(github) => github?,
-            None => Github::load().await?,
+            None => Github::load().await?.for_company(&company),
         };
         github
             .observe_pull_request(&repository, &branch, Some(number))
@@ -585,6 +586,7 @@ async fn read_diff(
         NoWorktree,
         Local {
             path: PathBuf,
+            company: String,
             repository: String,
             base_branch: String,
             pull_request: Option<u64>,
@@ -616,6 +618,7 @@ async fn read_diff(
                 .ok_or("Task base branch is missing")?;
             Ok(DiffIntent::Local {
                 path: PathBuf::from(path),
+                company: rows.company_id,
                 repository: repository.to_owned(),
                 base_branch: base_branch.to_owned(),
                 pull_request,
@@ -625,7 +628,7 @@ async fn read_diff(
         Ok(intent) => intent,
         Err(error) => return respond::<Value>(Err(error), cookies),
     };
-    let (path, repository, base_branch, pull_request) = match intent {
+    let (path, company, repository, base_branch, pull_request) = match intent {
         DiffIntent::NoWorktree => {
             let value = match kind {
                 DiffKind::Patch => DiffResponse::Patch(TaskDiffResponse {
@@ -642,13 +645,15 @@ async fn read_diff(
         }
         DiffIntent::Local {
             path,
+            company,
             repository,
             base_branch,
             pull_request,
-        } => (path, repository, base_branch, pull_request),
+        } => (path, company, repository, base_branch, pull_request),
     };
     let value = match observe_local_diff(
         path,
+        &company,
         repository,
         base_branch,
         pull_request,
@@ -689,6 +694,7 @@ enum DiffFailure {
 
 async fn observe_local_diff(
     path: PathBuf,
+    company: &str,
     repository: String,
     mut base_branch: String,
     pull_request: Option<u64>,
@@ -697,7 +703,9 @@ async fn observe_local_diff(
 ) -> Result<DiffResponse, DiffFailure> {
     if let Some(number) = pull_request {
         let pull = async {
-            let github = crate::integrations::github_delivery::Github::load().await?;
+            let github = crate::integrations::github_delivery::Github::load()
+                .await?
+                .for_company(company);
             github.get_pull_request(&repository, number).await
         };
         base_branch = pull
@@ -707,7 +715,9 @@ async fn observe_local_diff(
     }
     let access = match access_override {
         Some(access) => access,
-        None => Access::load().await.map_err(DiffFailure::Unobservable)?,
+        None => Access::for_repository(Some(company), &repository)
+            .await
+            .map_err(DiffFailure::Unobservable)?,
     };
     let published_sha = access
         .published_branch_sha(&repository, &base_branch)

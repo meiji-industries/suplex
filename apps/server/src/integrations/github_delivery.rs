@@ -78,7 +78,7 @@ fn redact_summary(summary: &str) -> String {
         .into_owned()
 }
 
-fn normalize_repository(value: &str) -> GithubResult<String> {
+pub(super) fn normalize_repository(value: &str) -> GithubResult<String> {
     let value = value.trim().to_lowercase();
     if !REPOSITORY.is_match(&value) {
         return Err(failure("wrong-remote", "Repository identity is invalid"));
@@ -1101,9 +1101,14 @@ fn diagnostic(body: &str) -> String {
     redact_summary(&message)
 }
 
+#[derive(Clone)]
 pub struct Github {
     access: Access,
     rate_limits: Arc<RateLimits>,
+    route_app: bool,
+    company: Option<String>,
+    #[cfg(test)]
+    app_override: Option<Arc<Access>>,
     pub retry_pauses: Vec<Duration>,
 }
 
@@ -1112,8 +1117,18 @@ impl Github {
         Self {
             rate_limits: RateLimits::shared(access.request_identity()),
             access,
+            route_app: false,
+            company: None,
+            #[cfg(test)]
+            app_override: None,
             retry_pauses: vec![Duration::from_secs(2), Duration::from_secs(6)],
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_app_access(mut self, access: Access) -> Self {
+        self.app_override = Some(Arc::new(access));
+        self
     }
 
     pub async fn load() -> GithubResult<Self> {
@@ -1126,7 +1141,49 @@ impl Github {
                 ),
             )
         })?;
-        Ok(Self::new(access))
+        let mut github = Self::new(access);
+        github.route_app = true;
+        Ok(github)
+    }
+
+    pub fn for_company(mut self, company: &str) -> Self {
+        self.company = Some(company.to_owned());
+        self
+    }
+
+    async fn app_access(&self, repository: &str) -> GithubResult<Option<Access>> {
+        #[cfg(test)]
+        if let Some(access) = &self.app_override {
+            return Ok(Some((**access).clone()));
+        }
+        if !self.route_app {
+            return Ok(None);
+        }
+        Access::scoped_app(self.company.as_deref(), repository)
+            .await
+            .map_err(|error| {
+                failure(
+                    "authentication-required",
+                    redact_summary(&error.to_string()),
+                )
+            })
+    }
+
+    pub(crate) async fn comment_actor_path(&self, repository: &str) -> GithubResult<String> {
+        Ok(match self.app_access(repository).await? {
+            Some(access) if access.bot_login().is_some() => {
+                let login = access.bot_login().expect("checked");
+                format!("/users/{}", crate::shared::encode_uri_component(login))
+            }
+            _ => "/user".to_owned(),
+        })
+    }
+
+    pub async fn token_for(&self, repository: &str) -> GithubResult<Option<String>> {
+        Ok(match self.app_access(repository).await? {
+            Some(access) => access.token().map(str::to_owned),
+            None => self.token().map(str::to_owned),
+        })
     }
 
     pub async fn same_repository(&self, left: &str, right: &str) -> GithubResult<bool> {
@@ -1177,6 +1234,24 @@ impl Github {
         headers: Option<axum::http::HeaderMap>,
     ) -> GithubResult<Reply> {
         let graphql = path == "/graphql";
+        let route_path = path.split('?').next().unwrap_or(path);
+        let app = match route_path.strip_prefix("/repos/") {
+            Some(repo) => {
+                let mut parts = repo.splitn(3, '/');
+                match (parts.next(), parts.next()) {
+                    (Some(owner), Some(name)) => {
+                        self.app_access(&format!("{owner}/{name}")).await?
+                    }
+                    _ => None,
+                }
+            }
+            None => None,
+        };
+        let app_limits = app
+            .as_ref()
+            .map(|access| RateLimits::shared(access.request_identity()));
+        let access = app.as_ref().unwrap_or(&self.access);
+        let rate_limits = app_limits.as_ref().unwrap_or(&self.rate_limits);
         // Observation waits out a cooldown. A user or agent write still reaches
         // GitHub: the authoritative answer, not a local cooldown, decides it.
         let permit = if graphql || method == "GET" {
@@ -1185,11 +1260,11 @@ impl Github {
             } else {
                 Resource::Rest
             };
-            Some(self.rate_limits.acquire(resource, Utc::now())?)
+            Some(rate_limits.acquire(resource, Utc::now())?)
         } else {
             None
         };
-        let client = self.access.client();
+        let client = access.client();
         let response = match method {
             "POST" => client._post(path, body).await,
             "PATCH" => client._patch(path, body).await,
@@ -1220,7 +1295,7 @@ impl Github {
         if let Some((resource, deadline, summary)) =
             rate_limit_details(status, graphql, &headers, &value, now)
         {
-            let (error, started) = self.rate_limits.record(resource, deadline, summary, now);
+            let (error, started) = rate_limits.record(resource, deadline, summary, now);
             if started {
                 eprintln!(
                     "GitHub requests delayed by a rate limit; retry at {}",
@@ -1253,6 +1328,19 @@ impl Github {
     ) -> GithubResult<(u16, String)> {
         let reply = self.send(method, path, body, "GitHub request").await?;
         Ok((reply.status, reply.body))
+    }
+
+    /// One repository-scoped GitHub REST request, routing non-`/repos/` paths
+    /// through the company/repository GitHub App when one applies.
+    pub(crate) async fn raw_for_repository(
+        &self,
+        repository: &str,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> GithubResult<(u16, String)> {
+        let app = self.app_access(repository).await?.map(Self::new);
+        app.as_ref().unwrap_or(self).raw(method, path, body).await
     }
 
     /// One conditional GET: `None` when GitHub answers 304 for `etag`, else the new ETag.
@@ -1419,12 +1507,16 @@ impl Github {
     /// POST one GraphQL document. A response with errors and no data fails.
     pub(crate) async fn graphql<T: serde::de::DeserializeOwned>(
         &self,
+        repository: &str,
         query: &str,
         variables: Value,
         operation: &str,
     ) -> GithubResult<T> {
         let body = json!({"query": query, "variables": variables});
-        let response = self
+        let app = self.app_access(repository).await?.map(Self::new);
+        let response = app
+            .as_ref()
+            .unwrap_or(self)
             .response_body("POST", "/graphql", Some(&body), operation)
             .await?;
         // Check errors without parsing the successful response into an untyped document.
@@ -1648,7 +1740,9 @@ impl Github {
         let mut variables = variables;
         variables["owner"] = json!(owner);
         variables["name"] = json!(name);
-        let value: Value = self.graphql(&query, variables, "pull request list").await?;
+        let value: Value = self
+            .graphql(&repository, &query, variables, "pull request list")
+            .await?;
         value
             .pointer("/data/repository/pullRequests/nodes")
             .and_then(Value::as_array)
@@ -1712,12 +1806,18 @@ impl Github {
         let variables = json!({"owner": owner, "name": name, "number": number});
         let operation = "pull request observation";
         let value = match self
-            .graphql::<GraphObservation>(OBSERVATION_QUERY, variables.clone(), operation)
+            .graphql::<GraphObservation>(
+                repository,
+                OBSERVATION_QUERY,
+                variables.clone(),
+                operation,
+            )
             .await
         {
             // Without read:org GitHub rejects the whole query for its team fields.
             Err(error) if error.summary.contains("required scopes") => {
                 self.graphql::<GraphObservation>(
+                    repository,
                     &OBSERVATION_QUERY.replace("...on Team{slug}", ""),
                     variables,
                     operation,
@@ -1761,6 +1861,7 @@ impl Github {
             )
         })?;
         self.graphql::<serde::de::IgnoredAny>(
+            repository,
             "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{isDraft}}}",
             json!({"id": id}),
             "mark ready for review",
@@ -1773,6 +1874,7 @@ impl Github {
         let (owner, name) = repository.split_once('/').expect("normalized repository");
         let value: GraphObservation<MergeContext> = self
             .graphql(
+                repository,
                 "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id headRefOid baseRefName mergeable mergeStateStatus}}}",
                 json!({"owner": owner, "name": name, "number": number}),
                 "pull request merge observation",
@@ -1803,6 +1905,7 @@ impl Github {
         let (owner, name) = repository.split_once('/').expect("normalized repository");
         let value: Value = self
             .graphql(
+                repository,
                 "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename ...on StatusContext{context state targetUrl isRequired(pullRequestNumber:$number)} ...on CheckRun{name status conclusion detailsUrl isRequired(pullRequestNumber:$number)}}}}}}}}}}",
                 json!({"owner": owner, "name": name, "number": number}),
                 "required pull request checks",
@@ -1970,6 +2073,7 @@ impl Github {
             }
             let value: Value = self
                 .graphql(
+                    &repository,
                     "mutation($pullRequestId:ID!,$expectedHeadOid:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$pullRequestId,expectedHeadOid:$expectedHeadOid}){mergeQueueEntry{id}}}",
                     json!({"pullRequestId": context.id, "expectedHeadOid": head_sha}),
                     "merge queue enqueue",
@@ -2043,23 +2147,44 @@ impl Github {
             unique.retain(|known| *known != identity);
             unique.push(identity);
         }
+        let mut by_repository = std::collections::HashMap::<&str, Option<Github>>::new();
+        let mut groups = std::collections::BTreeMap::<Option<&str>, Vec<&(String, u64)>>::new();
+        for entry in &unique {
+            let repository = entry.0.as_str();
+            if let std::collections::hash_map::Entry::Vacant(slot) = by_repository.entry(repository)
+            {
+                slot.insert(self.app_access(repository).await?.map(Self::new));
+            }
+            // An App token minted for one repository cannot read another.
+            let app_repository = by_repository[repository].as_ref().map(|_| repository);
+            groups.entry(app_repository).or_default().push(entry);
+        }
         let mut result = Vec::new();
-        for batch in unique.chunks(50) {
+        let mut batches = Vec::new();
+        for (repository, entries) in &groups {
+            for batch in entries.chunks(50) {
+                batches.push((*repository, batch));
+            }
+        }
+        for (repository, batch) in batches {
+            let client = repository
+                .and_then(|name| by_repository[name].as_ref())
+                .unwrap_or(self);
             let fields = batch
-                .iter()
-                .enumerate()
-                .map(|(index, (repository, number))| {
-                    let (owner, name) = repository.split_once('/').expect("validated");
-                    format!(
-                        "p{index}: repository(owner: {}, name: {}) {{ pullRequest(number: {number}) {{ number url headRefOid state mergedAt }} }}",
-                        json!(owner),
-                        json!(name)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
+            .iter()
+            .enumerate()
+            .map(|(index, (repository, number))| {
+                let (owner, name) = repository.split_once('/').expect("validated");
+                format!(
+                    "p{index}: repository(owner: {}, name: {}) {{ pullRequest(number: {number}) {{ number url headRefOid state mergedAt }} }}",
+                    json!(owner),
+                    json!(name)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
             let body = json!({"query": format!("query {{ {fields} }}")});
-            let reply = self
+            let reply = client
                 .send(
                     "POST",
                     "/graphql",
@@ -2121,6 +2246,13 @@ impl Github {
                 }));
             }
         }
+        if groups.len() > 1 {
+            result.sort_by_key(|value| {
+                unique.iter().position(|(repository, number)| {
+                    value["repository"] == *repository && value["number"] == *number
+                })
+            });
+        }
         Ok(result)
     }
 
@@ -2130,6 +2262,7 @@ impl Github {
         let (owner, name) = repository.split_once('/').expect("normalized repository");
         let value: Value = self
             .graphql(
+                &repository,
                 "query($owner:String!,$name:String!,$first:Int!){repository(owner:$owner,name:$name){issues(first:$first,states:[OPEN],orderBy:{field:CREATED_AT,direction:DESC}){nodes{number url title body author{login} state labels(first:100){nodes{name}} assignees(first:100){nodes{login}} milestone{title} updatedAt}}}}",
                 json!({"owner": owner, "name": name, "first": limit.clamp(1, 100)}),
                 "issue list",
@@ -2312,7 +2445,14 @@ pub fn push_normal(
     }
     let unavailable = |error: git2::Error| push_failure(error.message());
     let repository = Repository::open(cwd).map_err(unavailable)?;
-    if !crate::projects::git::libgit2_transport() {
+    let app_push = token.is_some()
+        && Access::app_repository()
+            .ok()
+            .flatten()
+            .is_some_and(|configured| {
+                remote_repository(cwd).is_ok_and(|origin| configured.eq_ignore_ascii_case(&origin))
+            });
+    if !app_push && !crate::projects::git::libgit2_transport() {
         return crate::projects::git::system_push(
             &repository,
             &format!("{head_sha}:refs/heads/{branch}"),

@@ -1,6 +1,7 @@
-//! Archive delivered tasks after the host's configured number of days without
-//! activity, so their worktrees stop using disk space. Only a delivered task
-//! is archived automatically. A cancelled task stays until a person archives it.
+//! Archive delivered and cancelled tasks after the host's configured number of
+//! days without activity, so their worktrees stop using disk space. Both
+//! statuses follow the same rules. A task in any other status stays until a
+//! person changes or archives it.
 //!
 //! Each pass reads the setting and the candidates from the database, then
 //! archives them one at a time through [`archive_task`]. Archive stops idle
@@ -29,7 +30,7 @@ use crate::{
     },
 };
 
-/// How often the host looks for delivered tasks to archive.
+/// How often the host looks for delivered and cancelled tasks to archive.
 pub const PERIOD: Duration = Duration::from_secs(60 * 60);
 /// The most tasks one pass archives.
 pub const MAX_ARCHIVES_PER_PASS: usize = 25;
@@ -41,6 +42,23 @@ const MAX_CANDIDATES_PER_PASS: i64 = 100;
 /// last status change. Older rows have an empty `status_changed_at`.
 const LAST_ACTIVITY: &str = "MAX(t.updated_at, c.updated_at, c.status_changed_at)";
 
+/// The statuses that automatic archive selects. The candidate query and the
+/// check at each archive step both read this list.
+const ELIGIBLE_STATUSES: [TaskStatus; 2] = [TaskStatus::Delivered, TaskStatus::Cancelled];
+
+/// The SQL condition on `c` (control) and `t` (task) for an eligible task whose
+/// last activity is before the bound `cutoff` parameter.
+fn eligible_condition(cutoff_parameter: &str) -> String {
+    let statuses = ELIGIBLE_STATUSES
+        .iter()
+        .map(|status| format!("'{}'", status.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "c.status IN ({statuses}) AND t.archived_at IS NULL AND {LAST_ACTIVITY} < {cutoff_parameter}"
+    )
+}
+
 /// What one pass did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SweepReport {
@@ -49,9 +67,9 @@ pub struct SweepReport {
     pub failed: Vec<String>,
 }
 
-/// The newest last activity that a task can have and still be archived, or
-/// `None` when automatic archive is off.
-fn cutoff(days: i64, now: DateTime<Utc>) -> Option<String> {
+/// The newest last activity that a task or a Move can have and still be
+/// archived, or `None` when automatic archive is off.
+pub(crate) fn cutoff(days: i64, now: DateTime<Utc>) -> Option<String> {
     if days <= 0 {
         return None;
     }
@@ -60,10 +78,12 @@ fn cutoff(days: i64, now: DateTime<Utc>) -> Option<String> {
     now.checked_sub_signed(age).map(rfc3339_millis)
 }
 
-/// The oldest delivered, unarchived tasks whose last activity is before `cutoff`.
+/// The oldest delivered or cancelled, unarchived tasks whose last activity is
+/// before `cutoff`.
 fn candidates(database: &SuplexDatabase, cutoff: &str) -> DatabaseResult<Vec<String>> {
     let mut statement = database.connection().prepare(&format!(
-        "SELECT t.id FROM suplex_task_controls c JOIN suplex_tasks t ON t.id = c.task_id WHERE c.status = 'delivered' AND t.archived_at IS NULL AND {LAST_ACTIVITY} < ?1 ORDER BY {LAST_ACTIVITY}, t.id LIMIT ?2"
+        "SELECT t.id FROM suplex_task_controls c JOIN suplex_tasks t ON t.id = c.task_id WHERE {} ORDER BY {LAST_ACTIVITY}, t.id LIMIT ?2",
+        eligible_condition("?1")
     ))?;
     Ok(statement
         .query_map(params![cutoff, MAX_CANDIDATES_PER_PASS], |row| row.get(0))?
@@ -77,12 +97,13 @@ fn still_eligible(
     task: &TaskRecord,
     cutoff: &str,
 ) -> DatabaseResult<()> {
-    let eligible = task.status == TaskStatus::Delivered
+    let eligible = ELIGIBLE_STATUSES.contains(&task.status)
         && database
             .connection()
             .query_row(
                 &format!(
-                    "SELECT 1 FROM suplex_task_controls c JOIN suplex_tasks t ON t.id = c.task_id WHERE t.id = ?1 AND c.status = 'delivered' AND t.archived_at IS NULL AND {LAST_ACTIVITY} < ?2"
+                    "SELECT 1 FROM suplex_task_controls c JOIN suplex_tasks t ON t.id = c.task_id WHERE t.id = ?1 AND {}",
+                    eligible_condition("?2")
                 ),
                 params![task.id, cutoff],
                 |_| Ok(()),
@@ -334,6 +355,25 @@ mod tests {
         }
     }
 
+    /// Set `status` but keep the task's last activity at [`OLD`], so only the
+    /// status decides whether the task is eligible. A trigger otherwise records
+    /// the status change as new activity.
+    fn set_status_keeping_old_activity(database: &SuplexDatabase, task: &str, status: &str) {
+        let connection = database.connection();
+        connection
+            .execute(
+                "UPDATE suplex_task_controls SET status = ?1, human_question = CASE WHEN ?1 = 'waiting_human' THEN 'Continue?' END, human_question_id = CASE WHEN ?1 = 'waiting_human' THEN 'question' END WHERE task_id = ?2",
+                params![status, task],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE suplex_task_controls SET status_changed_at = ?1, updated_at = ?1 WHERE task_id = ?2",
+                params![OLD, task],
+            )
+            .unwrap();
+    }
+
     #[test]
     fn zero_or_out_of_range_days_select_nothing() {
         let now = Utc::now();
@@ -347,7 +387,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sweep_archives_only_old_delivered_tasks_and_keeps_dirty_files() {
+    async fn sweep_archives_only_old_delivered_and_cancelled_tasks_and_keeps_dirty_files() {
         let fixture = fixture();
         // Oldest first: the failing and dirty candidates come before the others.
         let (broken, _) = fixture.task(
@@ -369,14 +409,23 @@ mod tests {
             Some("2026-01-02T00:00:00.000Z"),
             false,
         );
-        // Only a delivered task is archived automatically, never a cancelled one.
+        // A cancelled task follows the same rules as a delivered one.
         let (cancelled, cancelled_path) = fixture.task(
             "cancelled",
             "cancelled",
             Some("2025-11-01T00:00:00.000Z"),
             true,
         );
+        let (dirty_cancelled, dirty_cancelled_path) = fixture.task(
+            "dirty-cancelled",
+            "cancelled",
+            Some("2025-12-03T00:00:00.000Z"),
+            true,
+        );
+        fs::write(dirty_cancelled_path.join("draft.txt"), "keep\n").unwrap();
         let (recent, recent_path) = fixture.task("recent", "delivered", None, true);
+        let (recent_cancelled, recent_cancelled_path) =
+            fixture.task("recent-cancelled", "cancelled", None, true);
         let mut unfinished = Vec::new();
         for status in ["backlog", "queued", "active", "waiting_human"] {
             unfinished.push(fixture.task(status, status, Some(OLD), true));
@@ -397,16 +446,21 @@ mod tests {
         assert_eq!(fixture.sweep().await, SweepReport::default());
         assert!(fixture.archived_at(&delivered).is_none());
         assert!(delivered_path.exists());
+        assert!(fixture.archived_at(&cancelled).is_none());
+        assert!(cancelled_path.exists());
 
         fixture.set_days(30);
         let report = fixture.sweep().await;
         assert_eq!(report.failed, [broken.as_str()]);
-        assert_eq!(report.skipped, [dirty.as_str()]);
-        assert_eq!(report.archived, [delivered.clone(), second.clone()]);
+        assert_eq!(report.skipped, [dirty.clone(), dirty_cancelled.clone()]);
+        assert_eq!(
+            report.archived,
+            [cancelled.clone(), delivered.clone(), second.clone()]
+        );
         assert!(fixture.archived_at(&delivered).is_some());
         assert!(fixture.archived_at(&second).is_some());
-        assert!(fixture.archived_at(&cancelled).is_none());
-        assert!(cancelled_path.exists());
+        assert!(fixture.archived_at(&cancelled).is_some());
+        assert!(!cancelled_path.exists());
         assert!(!delivered_path.exists());
         // The branch stays after the worktree is removed.
         let source = Repository::open(&fixture.repository_path).unwrap();
@@ -422,9 +476,16 @@ mod tests {
             fs::read_to_string(dirty_path.join("draft.txt")).unwrap(),
             "keep\n"
         );
+        assert!(fixture.archived_at(&dirty_cancelled).is_none());
+        assert_eq!(
+            fs::read_to_string(dirty_cancelled_path.join("draft.txt")).unwrap(),
+            "keep\n"
+        );
         assert!(fixture.archived_at(&broken).is_none());
         assert!(fixture.archived_at(&recent).is_none());
         assert!(recent_path.exists());
+        assert!(fixture.archived_at(&recent_cancelled).is_none());
+        assert!(recent_cancelled_path.exists());
         for (id, path) in &unfinished {
             assert!(fixture.archived_at(id).is_none());
             assert!(path.exists());
@@ -437,22 +498,26 @@ mod tests {
             "SELECT COUNT(*), COUNT(actor_user_id) + COUNT(actor_agent_id) FROM suplex_audit_events WHERE action = 'task_archived'",
             [], |row| Ok((row.get(0)?, row.get(1)?)),
         ).unwrap();
-        assert_eq!((count, actors), (2, 0));
-        let actions = crate::http::routes::task_reads::task_actions(&database, &delivered).unwrap();
-        assert_eq!(actions.len(), 1);
-        assert_eq!(actions[0].actor_name, "Suplex");
-        assert_eq!(
-            actions[0].action,
-            crate::http::contracts::task_reads::TaskActivityActionKind::Archived
-        );
+        assert_eq!((count, actors), (3, 0));
+        for id in [&delivered, &cancelled] {
+            let actions = crate::http::routes::task_reads::task_actions(&database, id).unwrap();
+            assert_eq!(actions.len(), 1);
+            assert_eq!(actions[0].actor_name, "Suplex");
+            assert_eq!(
+                actions[0].action,
+                crate::http::contracts::task_reads::TaskActivityActionKind::Archived
+            );
+        }
         drop(database);
 
-        // A later pass retries the skipped task once its files are committed or gone.
+        // A later pass retries the skipped tasks once their files are committed or gone.
         fs::remove_file(dirty_path.join("draft.txt")).unwrap();
+        fs::remove_file(dirty_cancelled_path.join("draft.txt")).unwrap();
         let report = fixture.sweep().await;
-        assert_eq!(report.archived, [dirty.as_str()]);
+        assert_eq!(report.archived, [dirty.clone(), dirty_cancelled.clone()]);
         assert_eq!(report.failed, [broken]);
         assert!(!dirty_path.exists());
+        assert!(!dirty_cancelled_path.exists());
         // Archived tasks are not selected again.
         let report = fixture.sweep().await;
         assert!(report.archived.is_empty());
@@ -470,33 +535,26 @@ mod tests {
         drop(database);
         // A person moves the task back to the backlog after the selection.
         let database = SuplexDatabase::open(&fixture.database_path, OpenMode::ReadWrite).unwrap();
-        database
-            .connection()
-            .execute(
-                "UPDATE suplex_task_controls SET status = 'backlog' WHERE task_id = ?1",
-                [&task],
-            )
-            .unwrap();
+        set_status_keeping_old_activity(&database, &task, "backlog");
         let record = repository::task_by_id(&database, &task).unwrap().unwrap();
         assert!(still_eligible(&database, &record, &cutoff).is_err());
-        // A cancelled task is not archived automatically.
-        database
-            .connection()
-            .execute(
-                "UPDATE suplex_task_controls SET status = 'cancelled' WHERE task_id = ?1",
-                [&task],
-            )
-            .unwrap();
-        let record = repository::task_by_id(&database, &task).unwrap().unwrap();
-        assert!(still_eligible(&database, &record, &cutoff).is_err());
+        // Only a delivered or cancelled task is eligible.
+        for (status, eligible) in [
+            ("queued", false),
+            ("active", false),
+            ("waiting_human", false),
+            ("cancelled", true),
+        ] {
+            set_status_keeping_old_activity(&database, &task, status);
+            let record = repository::task_by_id(&database, &task).unwrap().unwrap();
+            assert_eq!(
+                still_eligible(&database, &record, &cutoff).is_ok(),
+                eligible,
+                "{status}"
+            );
+        }
         // New activity on a delivered task restarts its count of days.
-        database
-            .connection()
-            .execute(
-                "UPDATE suplex_task_controls SET status = 'delivered' WHERE task_id = ?1",
-                [&task],
-            )
-            .unwrap();
+        set_status_keeping_old_activity(&database, &task, "delivered");
         database
             .connection()
             .execute(
@@ -513,9 +571,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cancelled_task_that_changes_during_the_pass_is_not_archived() {
+        let fixture = fixture();
+        let (task, path) = fixture.task("cancelled", "cancelled", Some(OLD), true);
+        let (archived, _) = fixture.task("archived-cancelled", "cancelled", Some(OLD), false);
+        let cutoff = cutoff(30, Utc::now()).unwrap();
+        let database = SuplexDatabase::open(&fixture.database_path, OpenMode::ReadWrite).unwrap();
+        let record = repository::task_by_id(&database, &task).unwrap().unwrap();
+        assert!(still_eligible(&database, &record, &cutoff).is_ok());
+        // An archived cancelled task is not archived again.
+        database
+            .connection()
+            .execute(
+                "UPDATE suplex_tasks SET archived_at = ?1 WHERE id = ?2",
+                params![OLD, archived],
+            )
+            .unwrap();
+        let record = repository::task_by_id(&database, &archived)
+            .unwrap()
+            .unwrap();
+        assert!(still_eligible(&database, &record, &cutoff).is_err());
+        // A person moves the cancelled task back to the backlog after the selection.
+        set_status_keeping_old_activity(&database, &task, "backlog");
+        let record = repository::task_by_id(&database, &task).unwrap().unwrap();
+        assert!(still_eligible(&database, &record, &cutoff).is_err());
+        // New activity on a cancelled task restarts its count of days.
+        set_status_keeping_old_activity(&database, &task, "cancelled");
+        let record = repository::task_by_id(&database, &task).unwrap().unwrap();
+        assert!(still_eligible(&database, &record, &cutoff).is_ok());
+        database
+            .connection()
+            .execute(
+                "UPDATE suplex_tasks SET updated_at = ?1 WHERE id = ?2",
+                params![rfc3339_millis(Utc::now()), task],
+            )
+            .unwrap();
+        let record = repository::task_by_id(&database, &task).unwrap().unwrap();
+        assert!(still_eligible(&database, &record, &cutoff).is_err());
+        drop(database);
+        assert_eq!(fixture.sweep().await, SweepReport::default());
+        assert!(path.exists());
+        assert!(fixture.archived_at(&task).is_none());
+        fs::remove_dir_all(fixture.base).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_task_with_an_active_session_operation_is_retried_later() {
         let fixture = fixture();
         let (busy, path) = fixture.task("busy", "delivered", Some(OLD), true);
+        let (busy_cancelled, cancelled_path) = fixture.task(
+            "busy-cancelled",
+            "cancelled",
+            Some("2026-01-01T12:00:00.000Z"),
+            true,
+        );
         let (other, _) = fixture.task(
             "other",
             "delivered",
@@ -524,19 +633,27 @@ mod tests {
         );
         let owner = crate::runtimes::process::inspect_process(std::process::id()).unwrap();
         let database = SuplexDatabase::open(&fixture.database_path, OpenMode::ReadWrite).unwrap();
-        database.connection().execute("INSERT INTO suplex_task_sessions (id,task_id,kind,generation,is_current,lifecycle,created_at,updated_at,launch_owner_pid,launch_owner_start_time) VALUES ('busy_session',?1,'root',1,1,'reserved',?2,?2,?3,?4)", params![busy, OLD, owner.pid, owner.start_time]).unwrap();
+        for (session, task) in [
+            ("busy_session", &busy),
+            ("busy_cancelled_session", &busy_cancelled),
+        ] {
+            database.connection().execute("INSERT INTO suplex_task_sessions (id,task_id,kind,generation,is_current,lifecycle,created_at,updated_at,launch_owner_pid,launch_owner_start_time) VALUES (?1,?2,'root',1,1,'reserved',?3,?3,?4,?5)", params![session, task, OLD, owner.pid, owner.start_time]).unwrap();
+        }
         drop(database);
         let report = fixture.sweep().await;
-        assert_eq!(report.failed, [busy.as_str()]);
+        assert_eq!(report.failed, [busy.clone(), busy_cancelled.clone()]);
         assert_eq!(report.archived, [other]);
         assert!(fixture.archived_at(&busy).is_none());
+        assert!(fixture.archived_at(&busy_cancelled).is_none());
         assert!(path.exists());
+        assert!(cancelled_path.exists());
         // The operation stops; the next pass archives the task.
         let database = SuplexDatabase::open(&fixture.database_path, OpenMode::ReadWrite).unwrap();
         database.connection().execute("UPDATE suplex_task_sessions SET launch_owner_pid = NULL, launch_owner_start_time = NULL", []).unwrap();
         drop(database);
-        assert_eq!(fixture.sweep().await.archived, [busy.as_str()]);
+        assert_eq!(fixture.sweep().await.archived, [busy, busy_cancelled]);
         assert!(!path.exists());
+        assert!(!cancelled_path.exists());
         fs::remove_dir_all(fixture.base).unwrap();
     }
 

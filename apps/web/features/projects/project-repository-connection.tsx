@@ -6,7 +6,7 @@ import { StatusLight } from "../../components/app/status-light.js";
 import { Spinner } from "../../components/ui/spinner.js";
 import { Button } from "../../components/ui/button.js";
 import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogCancel } from "../../components/ui/alert-dialog.js";
-import { readJsonUnchecked } from "../../lib/api.js";
+import { companySettingsPath, readJsonUnchecked } from "../../lib/api.js";
 import { SettingRow } from "../settings/settings-layout.js";
 
 type State = { kind: "checking" } | { kind: "failed" } | { kind: "ready"; result: ProjectRepositoryStatus };
@@ -26,7 +26,7 @@ function LocalCheckout({ state, repository, repositoryPath }: { state: State; re
 }
 
 /** One repository-status fetch feeds the local checkout row and the GitHub connection row. */
-export function ProjectRepositoryConnection({ projectId, repository, repositoryPath }: { projectId: string; repository: string | undefined; repositoryPath: string }): ReactElement {
+export function ProjectRepositoryConnection({ projectId, repository, repositoryPath, companyId, canManageCompany = false }: { projectId: string; repository: string | undefined; repositoryPath: string; companyId?: string; canManageCompany?: boolean }): ReactElement {
   const [state, setState] = useState<State>({ kind: "checking" });
   const generation = useRef(0);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
@@ -45,6 +45,8 @@ export function ProjectRepositoryConnection({ projectId, repository, repositoryP
   useEffect(() => { void check(); return () => { generation.current++; }; }, [check]);
   const result = state.kind === "ready" ? state.result : undefined;
   const connected = result?.status === "connected";
+  const companyApp = result?.companyGithubApp ?? undefined;
+  const repoOwner = (result?.originRepository ?? repository)?.split("/")[0]?.toLowerCase();
   const disconnect = async (): Promise<void> => {
     setDisconnecting(true);
     setDisconnectError(undefined);
@@ -61,10 +63,10 @@ export function ProjectRepositoryConnection({ projectId, repository, repositoryP
     <div className="flex items-center justify-between gap-3">
       <div className="flex items-center gap-2">
         <span role="status" className="inline-flex items-center gap-2">
-          {state.kind === "checking" ? <><Spinner />Check in progress</> : <><StatusLight level={connected ? "green" : "red"} label={connected ? "Connected" : "Disconnected"} />{connected && result?.login ? `@${result.login}` : connected ? "Connected" : "Disconnected"}</>}
+          {state.kind === "checking" ? <><Spinner />Check in progress</> : <><StatusLight level={connected ? "green" : "red"} label={connected ? "Connected" : "Disconnected"} />{connected && result?.method === "github_app" ? "GitHub App" : connected && result?.login ? `@${result.login}` : connected ? "Connected" : "Disconnected"}</>}
         </span>
         <Button type="button" size="icon-xs" variant="ghost" aria-label="Check again" title="Check again" disabled={state.kind === "checking"} onClick={() => void check()}><RefreshCw /></Button>
-        {connected ? <Button type="button" size="icon-xs" variant="ghost" aria-label="Disconnect GitHub" title="Disconnect GitHub" onClick={() => setConfirmDisconnect(true)}><Trash2 /></Button> : null}
+        {connected && result?.method !== "github_app" ? <Button type="button" size="icon-xs" variant="ghost" aria-label="Disconnect GitHub" title="Disconnect GitHub" onClick={() => setConfirmDisconnect(true)}><Trash2 /></Button> : null}
       </div>
       {state.kind !== "checking" && !connected ? result?.method === "cli"
         ? <Button type="button" size="xs" onClick={() => void check()}>Connect</Button>
@@ -78,6 +80,18 @@ export function ProjectRepositoryConnection({ projectId, repository, repositoryP
       </AlertDialogContent>
     </AlertDialog>
     {state.kind === "failed" ? <p role="alert">Repository check is not available.</p> : null}
+    {connected && result?.method === "github_app" ? (
+      companyApp
+        ? <p className="text-muted-foreground">This repository uses the {companyApp.organization} GitHub App. <a className="underline underline-offset-4" href={companyApp.manageUrl} target="_blank" rel="noreferrer">Open GitHub</a></p>
+        : <p className="text-muted-foreground">This repository uses a GitHub App.</p>
+    ) : null}
+    {connected && result?.method !== "github_app" ? (
+      companyApp && repoOwner && repoOwner === companyApp.organization.toLowerCase()
+        ? <p className="text-muted-foreground">This repository uses your personal GitHub sign-in. Select it in GitHub to use the {companyApp.organization} GitHub App. <a className="underline underline-offset-4" href={companyApp.manageUrl} target="_blank" rel="noreferrer">Open GitHub</a></p>
+        : !companyApp && canManageCompany && companyId
+          ? <p className="text-muted-foreground">This repository uses your personal GitHub sign-in. <a className="underline underline-offset-4" href={`${companySettingsPath(companyId)}#github-app`}>Add a company GitHub App</a></p>
+          : <p className="text-muted-foreground">This repository uses your personal GitHub sign-in.</p>
+    ) : null}
     {result && result.checkout === "ready" && (result.status === "needs_repair" || result.status === "unavailable") ? <p>{result.message}</p> : null}
     {result?.method === "cli" && !connected ? <p>Sign in to GitHub on the Suplex host with <code>gh auth login -s workflow</code>, then select Connect.</p> : null}
   </div></SettingRow>

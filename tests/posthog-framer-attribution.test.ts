@@ -284,10 +284,13 @@ type Site = {
   consentLast?: boolean;
   // Framer replaces document.addEventListener and drops what it receives.
   framerPatch?: boolean;
+  // window.google_tag_data from the Google tag, set before this file runs.
+  gtag?: unknown;
 };
 
-function landing({ url = LANDING, stored, gpc, dnt, touch, consentLast, framerPatch }: Site = {}) {
+function landing({ url = LANDING, stored, gpc, dnt, touch, consentLast, framerPatch, gtag }: Site = {}) {
   const window = new HappyWindow({ url, settings: { disableIframePageLoading: true } });
+  if (gtag) (window as unknown as { google_tag_data: unknown }).google_tag_data = gtag;
   window.document.write(`<!doctype html><title>Suplex</title><script></script>${LINKS}`);
   if (stored) window.localStorage.setItem("suplex.analytics.consent.v1", stored);
   if (touch) window.localStorage.setItem("suplex.analytics.attribution.v1", JSON.stringify(touch));
@@ -873,8 +876,9 @@ const DOWNLOAD_LINKS = [
 
 type Welcome = Site & { config?: Record<string, unknown>; suplexSh?: boolean };
 
-function welcomePage({ url = AD_WELCOME, stored, gpc, dnt, touch, consentLast, config, suplexSh }: Welcome = {}) {
+function welcomePage({ url = AD_WELCOME, stored, gpc, dnt, touch, consentLast, config, suplexSh, gtag }: Welcome = {}) {
   const window = new HappyWindow({ url, settings: { disableIframePageLoading: true } });
+  if (gtag) (window as unknown as { google_tag_data: unknown }).google_tag_data = gtag;
   window.document.write(`<!doctype html><title>Suplex</title><script></script>${DOWNLOAD_LINKS}`);
   // Framer replaces document.addEventListener and drops what it receives.
   window.document.addEventListener = () => undefined;
@@ -1203,5 +1207,167 @@ test("after the script ran again, one action records one event and the consent c
   expect(downloadFrames(window)).toHaveLength(1);
   win.SuplexAnalytics.clearConsent();
   expect(window.localStorage.getItem("suplex.analytics.consent.v1")).toBeNull();
+  window.close();
+});
+
+// The Google tag's Conversion Linker. decorate() returns the URL it receives with a `_gl`.
+const MINTED = "1*mint*_ga*NDU2";
+function googleTag(decorate: (url: string) => unknown = url => `${url}?_gl=${MINTED}`) {
+  const spy = vi.fn(decorate);
+  return { data: { gl: { decorate: spy } }, decorate: spy };
+}
+// An ad landing without a `_gl`, with a page query that the Google tag must not receive.
+const NO_GL = "https://getsuplex.ai/?gclid=abc&secret=page-query";
+
+test("a consented visit without a URL _gl carries a minted _gl and mints it once", async () => {
+  const tag = googleTag();
+  const window = landing({ url: NO_GL, stored: "granted", gtag: tag.data });
+  expect(href(window, "#start").searchParams.get("_gl")).toBe(MINTED);
+  expect(href(window, "#start").searchParams.get("gclid")).toBe("abc");
+  expect(href(window, "#form").searchParams.get("_gl")).toBe(MINTED);
+  // A link's own `_gl` is kept.
+  expect(href(window, "#own").searchParams.getAll("_gl")).toEqual(["own"]);
+  // The Google tag receives no page query.
+  expect(tag.decorate.mock.calls).toEqual([["https://suplex.sh/"]]);
+
+  addLink(window, "late");
+  await settle(window);
+  expect(href(window, "#late").searchParams.get("_gl")).toBe(MINTED);
+  expect(open(window, "#late").searchParams.get("_gl")).toBe(MINTED);
+  (window as unknown as AnalyticsWindow).SuplexAnalytics.grantConsent();
+  expect(tag.decorate).toHaveBeenCalledTimes(1);
+
+  // A `_gl` that the URL gets later wins over the minted value.
+  window.history.replaceState({}, "", "/pricing?_gl=1*late");
+  addLink(window, "later");
+  await settle(window);
+  expect(href(window, "#later").searchParams.get("_gl")).toBe("1*late");
+  expect(tag.decorate).toHaveBeenCalledTimes(1);
+  window.close();
+});
+
+test("an accepted choice mints a _gl, and a withdrawn choice removes it", () => {
+  const tag = googleTag();
+  const window = landing({ url: NO_GL, gtag: tag.data });
+  expect(href(window, "#start").searchParams.has("_gl")).toBe(false);
+  expect(tag.decorate).not.toHaveBeenCalled();
+  accept(window);
+  expect(href(window, "#start").searchParams.get("_gl")).toBe(MINTED);
+  expect(tag.decorate).toHaveBeenCalledTimes(1);
+
+  const win = window as unknown as AnalyticsWindow;
+  win.SuplexAnalytics.denyConsent();
+  expect(href(window, "#start").searchParams.has("_gl")).toBe(false);
+  win.SuplexAnalytics.clearConsent();
+  expect(href(window, "#start").searchParams.has("_gl")).toBe(false);
+  expect(tag.decorate).toHaveBeenCalledTimes(1);
+  window.close();
+});
+
+test("no _gl is minted without consent or with a privacy signal", async () => {
+  for (const [name, site] of [
+    ["no choice", {}],
+    ["denied", { stored: "denied" }],
+    ["Global Privacy Control", { stored: "granted", gpc: true }],
+    ["Do Not Track", { stored: "granted", dnt: true }],
+  ] as Array<[string, Site]>) {
+    const tag = googleTag();
+    const window = landing({ ...site, url: NO_GL, gtag: tag.data });
+    addLink(window, "late");
+    await settle(window);
+    expect(open(window, "#late").searchParams.has("_gl"), name).toBe(false);
+    expect(href(window, "#start").searchParams.has("_gl"), name).toBe(false);
+    expect(tag.decorate, name).not.toHaveBeenCalled();
+    window.close();
+  }
+});
+
+test("a URL or landing _gl wins, and the Google tag is not asked", async () => {
+  const tag = googleTag();
+  // landing() leaves the ad landing for /pricing, so only the landing URL has the `_gl`.
+  const window = landing({ stored: "granted", gtag: tag.data });
+  expect(href(window, "#start").searchParams.get("_gl")).toBe("1*abc*_ga*MTIz");
+  addLink(window, "late");
+  await settle(window);
+  expect(href(window, "#late").searchParams.get("_gl")).toBe("1*abc*_ga*MTIz");
+  expect(tag.decorate).not.toHaveBeenCalled();
+  window.close();
+
+  const current = googleTag();
+  const welcome = welcomePage({ stored: "granted", gtag: current.data });
+  loadClient(welcome);
+  expect(downloadFrames(welcome)[0]!.searchParams.get("_gl")).toBe("1*abc*_ga*MTIz");
+  expect(href(welcome, "#start").searchParams.get("_gl")).toBe("1*abc*_ga*MTIz");
+  expect(current.decorate).not.toHaveBeenCalled();
+  welcome.close();
+});
+
+test("a consented /welcome download and its links carry the minted _gl", () => {
+  const tag = googleTag();
+  const window = welcomePage({ url: "https://getsuplex.ai/welcome?platform=windows-x64&gclid=abc", stored: "granted", gtag: tag.data });
+  loadClient(window);
+  const frames = downloadFrames(window);
+  expect(frames).toHaveLength(1);
+  expect(frames[0]!.searchParams.get("_gl")).toBe(MINTED);
+  expect(frames[0]!.searchParams.get("gclid")).toBe("abc");
+  for (const selector of ["#dl", "#start"]) expect(href(window, selector).searchParams.get("_gl"), selector).toBe(MINTED);
+  expect(tag.decorate.mock.calls).toEqual([["https://suplex.sh/"]]);
+  window.close();
+});
+
+test("the Google tag's element result and fragment _gl are read", () => {
+  for (const decorate of [
+    (url: string) => ({ href: `${url}?_gl=${MINTED}` }),
+    (url: string) => `${url}#_gl=${MINTED}`,
+  ]) {
+    const window = landing({ url: NO_GL, stored: "granted", gtag: googleTag(decorate).data });
+    expect(href(window, "#start").searchParams.get("_gl")).toBe(MINTED);
+    window.close();
+  }
+});
+
+test("a missing, failing, or unusable Google tag adds no _gl and throws nothing, and a later decoration tries again", async () => {
+  for (const [name, gtag] of [
+    ["no google_tag_data", undefined],
+    ["no gl", {}],
+    ["no decorate", { gl: {} }],
+    ["throws", googleTag(() => { throw new Error("tag"); }).data],
+    ["returns nothing", googleTag(() => undefined).data],
+    ["returns no _gl", googleTag(url => url).data],
+    ["returns an object without href", googleTag(() => ({})).data],
+    ["returns a bad URL", googleTag(() => "http://[bad").data],
+    ["returns a _gl over 512 characters", googleTag(url => `${url}?_gl=${"a".repeat(513)}`).data],
+  ] as Array<[string, unknown]>) {
+    const window = landing({ url: NO_GL, stored: "granted", gtag });
+    addLink(window, "late");
+    await settle(window);
+    expect(href(window, "#start").searchParams.get("gclid"), name).toBe("abc");
+    expect(href(window, "#start").searchParams.has("_gl"), name).toBe(false);
+    expect(open(window, "#late").searchParams.has("_gl"), name).toBe(false);
+    window.close();
+  }
+
+  let calls = 0;
+  const tag = googleTag(url => {
+    calls += 1;
+    if (calls === 1) throw new Error("tag not ready");
+    return `${url}?_gl=${MINTED}`;
+  });
+  const window = landing({ url: NO_GL, stored: "granted", gtag: tag.data });
+  expect(href(window, "#start").searchParams.has("_gl")).toBe(false);
+  addLink(window, "late");
+  await settle(window);
+  expect(href(window, "#late").searchParams.get("_gl")).toBe(MINTED);
+  expect(tag.decorate).toHaveBeenCalledTimes(2);
+  window.close();
+});
+
+test("the suplex.sh configuration never asks the Google tag for a _gl", () => {
+  const tag = googleTag();
+  const window = welcomePage({ url: "https://getsuplex.ai/welcome?platform=windows-x64", stored: "granted", suplexSh: true, gtag: tag.data });
+  loadClient(window);
+  (window as unknown as AnalyticsWindow).SuplexAnalytics.grantConsent();
+  expect(href(window, "#start").searchParams.has("_gl")).toBe(false);
+  expect(tag.decorate).not.toHaveBeenCalled();
   window.close();
 });

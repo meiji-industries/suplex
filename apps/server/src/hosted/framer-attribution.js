@@ -4,9 +4,9 @@
  * The project token is a public, write-only PostHog key. No personal API key belongs here.
  *
  * With granted consent and no privacy signal, links and forms to https://suplex.sh carry the
- * stored campaign touch (click IDs and UTM values), the Conversion Linker `_gl`, the PostHog
- * `visitor`, and `consent=granted` on load, when Framer renders or changes them, and when they
- * are opened, so the signup on suplex.sh keeps them.
+ * stored campaign touch (click IDs and UTM values), the Conversion Linker `_gl` (from the URL,
+ * else from the Google tag), the PostHog `visitor`, and `consent=granted` on load, when Framer
+ * renders or changes them, and when they are opened, so the signup on suplex.sh keeps them.
  *
  * A /welcome page with a known `platform` starts the download once per page load in a hidden
  * iframe to https://suplex.sh/download, which carries the same parameters with that consent.
@@ -161,9 +161,40 @@
   // The `_gl` that links carry, read before any click: at load, and again each time links are
   // decorated, so a click handler never has to read the URL while Framer navigates.
   var linker = landingLinker;
+  // A `_gl` that the Google tag made for this page load when no URL had one. It is held in
+  // memory only, and dropped when the choice is withdrawn or a privacy signal is set.
+  var mintedLinker = "";
 
+  // Asks the Google tag (Conversion Linker) to decorate a URL that has no page query, and reads
+  // only its `_gl`. A missing API, a throw, or an unusable result gives "".
+  function mintLinker() {
+    try {
+      var data = window.google_tag_data;
+      var gl = data && data.gl;
+      if (!gl || typeof gl.decorate !== "function") return "";
+      var result = gl.decorate(siteOrigin + "/");
+      var raw = typeof result === "string" ? result : result && typeof result.href === "string" ? result.href : "";
+      if (!raw) return "";
+      var url = new URL(raw, siteOrigin);
+      return linkerFrom(url.search) || linkerFrom(url.hash.slice(1));
+    } catch (_) { return ""; }
+  }
+
+  // The `_gl` of the current URL, else of the landing URL, else a minted one. The surface that
+  // decorates links mints with consent only, at most once while it holds the minted value.
   function refreshLinker() {
-    linker = linkerFrom(window.location.search) || landingLinker;
+    var fromUrl = linkerFrom(window.location.search) || landingLinker;
+    if (fromUrl) {
+      linker = fromUrl;
+      return;
+    }
+    if (!config.decorateLinks || !allowed()) {
+      mintedLinker = "";
+      linker = "";
+      return;
+    }
+    if (!mintedLinker) mintedLinker = mintLinker();
+    linker = mintedLinker;
   }
 
   function attribution() {

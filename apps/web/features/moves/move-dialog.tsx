@@ -124,10 +124,10 @@ export function MoveDialog({ companyId, projects, move, open, onOpenChange, onSa
               </div>
             </DialogHeader>
             <div className="flex-1 space-y-2 px-5 pt-1">
-              <Input aria-label="Move name" autoFocus placeholder="Move name" value={draft.name} onChange={event => set("name", event.target.value)} className="h-10 border-0 bg-transparent px-0 font-medium placeholder:text-muted-foreground/70 shadow-none focus-visible:ring-0 data-[size=default]:text-xl data-[size=default]:md:text-xl dark:bg-transparent" />
+              <Input aria-label="Move name" autoFocus placeholder="Move name" value={draft.name} onChange={event => set("name", event.target.value)} className="h-10 border-0 bg-transparent px-0 font-medium placeholder:text-muted-foreground/70 shadow-none focus-visible:ring-0 data-[size=default]:text-xl dark:bg-transparent" />
               {draft.runner === "script"
                 ? <ScriptEditor label="Script" value={draft.prompt} onChange={value => set("prompt", value)} placeholder={placeholders.script} disabled={busy} />
-                : <Textarea aria-label="Prompt" placeholder={placeholders[draft.runner]} value={draft.prompt} disabled={busy} onChange={event => set("prompt", event.target.value)} className="min-h-20 resize-none border-0 bg-transparent px-0 py-1 text-sm font-normal placeholder:text-muted-foreground/70 shadow-none focus-visible:ring-0 md:text-sm dark:bg-transparent" />}
+                : <Textarea aria-label="Prompt" placeholder={placeholders[draft.runner]} value={draft.prompt} disabled={busy} onChange={event => set("prompt", event.target.value)} className="min-h-20 resize-none border-0 bg-transparent px-0 py-1 text-sm font-normal placeholder:text-muted-foreground/70 shadow-none focus-visible:ring-0 dark:bg-transparent" />}
               <PlaceholdersHelp text={draft.prompt} />
             </div>
             {error ? <div className="px-5 pt-3"><Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert></div> : null}

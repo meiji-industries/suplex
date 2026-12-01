@@ -6,11 +6,13 @@ import { createRoot } from "react-dom/client";
 import { captureReactError } from "./shell/browser-analytics.js";
 import { installClientLifecycle } from "./shell/client-lifecycle.js";
 import { installDesktopZoom } from "./shell/desktop-zoom.js";
+import { installIosViewport } from "./shell/ios-viewport.js";
 import { refreshWebPushSubscription } from "./features/profiles/lib/web-push-api.js";
 
 import "./styles.css";
 
 installClientLifecycle();
+installIosViewport();
 if (window.suplexApp) document.documentElement.classList.add("suplex-desktop");
 installDesktopZoom();
 // The phone app shows the host bar too, without the desktop title bar inset.

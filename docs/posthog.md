@@ -212,7 +212,8 @@ capture off. The configuration changes only this:
 A page URL can hold a secret: the magic link `token`, the `signup` marker,
 `attempt`, or the Checkout `session_id`. No event sends the query or fragment:
 `page_path` is the path, and the SDK URL properties are reduced to origin and
-path. `/download` answers with a 302 and has no page, so it records no
+path. For example, `$current_url` and `$session_entry_url` of a
+`/auth/done?signup=...&token=...` page are `https://suplex.sh/auth/done`. `/download` answers with a 302 and has no page, so it records no
 `$pageview`; the server sends its own `download_started`. The invitation page
 does not load `consent.js` or `analytics.js`.
 
@@ -414,12 +415,20 @@ A request with `DNT: 1` sends no event.
 Only the CTA label, destination hostname, platform, version, safe page fields,
 and bounded attribution fields are sent. Destination and referrer query strings
 are discarded. Automatic capture is off. Session replay is disabled and has no
-switch. Console capture is off. The SDK URL properties `$current_url`,
-`$initial_current_url`, and `$session_entry_url`, and the referrer properties
-`$referrer`, `$initial_referrer`, and `$session_entry_referrer`, are in
-`property_denylist`. `before_send` also reduces them, at the top level and in
-`$set` and `$set_once`: a URL to its origin and path, a referrer to its origin.
-No query (such as `gclid`) or fragment remains.
+switch. Console capture is off. The SDK sends the URL properties
+`$current_url`, `$initial_current_url`, and `$session_entry_url`, so PostHog
+gets the session entry URL (`$entry_current_url` on the session). `before_send`
+reduces each of them to its origin and path, in the event properties, in
+`$set`, and in `$set_once`. For example,
+`https://getsuplex.ai/welcome?platform=windows-x64&gclid=x#y` is sent as
+`https://getsuplex.ai/welcome`. The referrer properties `$referrer`,
+`$initial_referrer`, and `$session_entry_referrer` are in `property_denylist`,
+so the event properties do not have them. In `$set_once`, `before_send` reduces
+`$initial_referrer` to its origin. No query (such as `gclid`) or fragment
+remains. The SDK removes `property_denylist` properties before `before_send`
+runs, so a URL property in that list is not sent at all. The feature flag
+request is off (`advanced_disable_flags`), because it sends the initial URL and
+referrer without `before_send`, and this script uses no feature flags.
 Browser Do Not Track and Global Privacy Control signals prevent both the SDK and
 consent controls from loading. After a visitor accepts or rejects analytics, a
 compact **Analytics settings** button remains at the bottom left. It revokes the

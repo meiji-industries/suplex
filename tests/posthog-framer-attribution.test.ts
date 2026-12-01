@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { Window as HappyWindow } from "happy-dom";
 import { expect, test, vi } from "vitest";
+import { runRealSdk, sentUrls } from "./helpers/posthog-sdk.js";
 
 const source = await readFile(new URL("../apps/server/src/hosted/framer-attribution.js", import.meta.url), "utf8");
 // suplex.sh loads this configuration before the same file as /analytics.js.
@@ -41,7 +42,9 @@ test("defaults to no capture, no replay, and no third-party pixel", () => {
     ui_host: "https://us.posthog.com",
     defaults: "2026-05-30",
     respect_dnt: true,
-    property_denylist: ["$current_url", "$initial_current_url", "$session_entry_url", "$referrer", "$initial_referrer", "$session_entry_referrer"],
+    // The page URL properties are sent and reduced by before_send; the referrers are not sent.
+    property_denylist: ["$referrer", "$initial_referrer", "$session_entry_referrer"],
+    advanced_disable_flags: true,
     opt_out_capturing_by_default: true,
     capture_pageview: false,
     autocapture: false,
@@ -79,6 +82,48 @@ test("scrubs SDK-added URL properties before send", () => {
     $set_once: { $initial_current_url: "https://suplex.sh/", $initial_referrer: "https://news.example", $session_entry_url: "https://getsuplex.ai/" },
   });
   expect(JSON.stringify(event)).not.toMatch(/private|secret/);
+  window.close();
+});
+
+test("the real SDK sends the page URL and the session entry URL as origin and path", async () => {
+  const landing = "https://getsuplex.ai/welcome?platform=windows-x64&gclid=x&ref=query-secret#hash-secret";
+  const window = new HappyWindow({ url: landing, settings: { disableIframePageLoading: true, disableJavaScriptFileLoading: true } });
+  window.document.write("<!doctype html><title>Welcome</title><script></script>");
+  Object.defineProperty(window.document, "referrer", { configurable: true, value: "https://news.example/story?id=referrer-secret" });
+  (window as unknown as { fetch: unknown }).fetch = vi.fn(() => new Promise(() => undefined));
+  window.eval(consentSource);
+  window.eval(source);
+  const win = window as unknown as AnalyticsWindow;
+  win.SuplexAnalytics.grantConsent();
+  const sdk = runRealSdk(window, "https://meta.suplex.sh");
+  await sdk.settle();
+  sdk.client().identify("website-person-1");
+  await sdk.settle();
+
+  const events = sdk.events();
+  expect(events.map(event => event.event)).toEqual(expect.arrayContaining(["$pageview", "$identify"]));
+  for (const event of events) {
+    expect(event.properties, event.event).toMatchObject({
+      $current_url: "https://getsuplex.ai/welcome",
+      $session_entry_url: "https://getsuplex.ai/welcome",
+      $session_entry_pathname: "/welcome",
+    });
+    // The referrers are still not sent, as before.
+    for (const key of ["$referrer", "$initial_referrer", "$session_entry_referrer"]) expect(event.properties, `${event.event} ${key}`).not.toHaveProperty(key);
+  }
+  const identify = events.find(event => event.event === "$identify")!;
+  expect(identify.$set_once).toMatchObject({ $initial_current_url: "https://getsuplex.ai/welcome", $initial_referrer: "https://news.example" });
+  // No sent URL keeps a query or a fragment, and no request skips before_send.
+  for (const [path, url] of sentUrls(events)) expect(`${new URL(url).search}${new URL(url).hash}`, path).toBe("");
+  expect(JSON.stringify(events)).not.toMatch(/query-secret|hash-secret|referrer-secret|platform=/);
+  expect(sdk.requests().filter(url => new URL(url).pathname.startsWith("/flags"))).toEqual([]);
+
+  // A withdrawn choice sends nothing more.
+  const sent = events.length;
+  win.SuplexAnalytics.denyConsent();
+  sdk.client().capture("after_withdrawal");
+  await sdk.settle();
+  expect(sdk.events().slice(sent).map(event => event.event)).not.toContain("after_withdrawal");
   window.close();
 });
 

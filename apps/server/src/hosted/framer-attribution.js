@@ -602,7 +602,12 @@
       defaults: config.defaults,
       respect_dnt: true,
       disable_capture_url_hashes: true,
-      property_denylist: sdkUrlProperties.concat(sdkReferrerProperties),
+      // The SDK removes denylisted properties before before_send runs. The page URL properties
+      // stay, so PostHog gets the session entry URL; before_send keeps only origin and path.
+      property_denylist: sdkReferrerProperties,
+      // The flags request sends the initial page URL and referrer without before_send. This
+      // file uses no feature flags.
+      advanced_disable_flags: true,
       opt_out_capturing_by_default: true,
       capture_pageview: false,
       capture_pageleave: false,
@@ -616,6 +621,9 @@
       before_send: function (event) {
         if (!event || consent() !== "granted" || privacySignal()) return null;
         event.properties = scrubSdkProperties(event.properties);
+        // The SDK sends person properties, such as $initial_current_url, next to properties.
+        if (event.$set) event.$set = scrubSdkProperties(event.$set);
+        if (event.$set_once) event.$set_once = scrubSdkProperties(event.$set_once);
         return event;
       },
       loaded: function (client) {

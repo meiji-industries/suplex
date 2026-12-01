@@ -9,7 +9,7 @@ import type { StorageCleanupPreview } from "../contracts/generated/StorageCleanu
 import type { HealthSnapshot } from "../contracts/health.js";
 import { HealthSnapshotSchema } from "../contracts/health-schema.js";
 import { fetchStorageCleanupPreview, runStorageCleanup } from "../features/storage/lib/storage-cleanup-api.js";
-import { PREVIEW_DELAY_MS, StorageBanner } from "../features/storage/storage-banner.js";
+import { PREVIEW_DELAY_MS, StorageBanner, previewText } from "../features/storage/storage-banner.js";
 
 const health = vi.hoisted(() => ({ value: undefined as unknown }));
 vi.mock("../components/app/system-health.js", () => ({ useOptionalSystemHealth: () => health.value }));
@@ -28,7 +28,7 @@ const snapshot = (storageAlert?: StorageAlert): HealthSnapshot => ({
   ...(storageAlert ? { storageAlert } : {}),
 });
 const preview = (olderThanDays: number, includeCancelled: boolean): StorageCleanupPreview => ({
-  olderThanDays, includeCancelled, eligibleCount: olderThanDays, deliveredCount: olderThanDays, cancelledCount: includeCancelled ? 1 : 0,
+  olderThanDays, includeCancelled, eligibleCount: olderThanDays + (includeCancelled ? 1 : 0), deliveredCount: olderThanDays, cancelledCount: includeCancelled ? 1 : 0,
   skippedCount: 0, estimatedReclaimableBytes: olderThanDays * GB, estimateComplete: true, freeBytes: 12 * GB, minFreeBytes: 10 * GB,
 });
 
@@ -114,13 +114,13 @@ test("the preview follows the age, the custom days, and the cancelled tasks swit
   await render(warning);
   await wait();
   expect(fetchStorageCleanupPreview).toHaveBeenLastCalledWith({ olderThanDays: 14, includeCancelled: true }, expect.any(AbortSignal));
-  expect(status()).toBe("14 tasks · 14.00 GB");
+  expect(status()).toBe("14 delivered and 1 cancelled tasks · 14.00 GB");
   expect(button("14d")?.getAttribute("aria-pressed")).toBe("true");
 
   await act(async () => { button("3d")!.click(); });
   await wait();
   expect(fetchStorageCleanupPreview).toHaveBeenLastCalledWith({ olderThanDays: 3, includeCancelled: true }, expect.any(AbortSignal));
-  expect(status()).toBe("3 tasks · 3.00 GB");
+  expect(status()).toBe("3 delivered and 1 cancelled tasks · 3.00 GB");
 
   const input = container.querySelector<HTMLInputElement>('[aria-label="Custom number of days"]')!;
   await act(async () => {
@@ -129,11 +129,12 @@ test("the preview follows the age, the custom days, and the cancelled tasks swit
   });
   await wait();
   expect(fetchStorageCleanupPreview).toHaveBeenLastCalledWith({ olderThanDays: 30, includeCancelled: true }, expect.any(AbortSignal));
-  expect(status()).toBe("30 tasks · 30.00 GB");
+  expect(status()).toBe("30 delivered and 1 cancelled tasks · 30.00 GB");
 
   await act(async () => { container.querySelector<HTMLElement>('[role="switch"]')!.click(); });
   await wait();
   expect(fetchStorageCleanupPreview).toHaveBeenLastCalledWith({ olderThanDays: 30, includeCancelled: false }, expect.any(AbortSignal));
+  expect(status()).toBe("30 delivered tasks · 30.00 GB");
 
   // A value out of range asks for a valid number and does not request a preview.
   const calls = vi.mocked(fetchStorageCleanupPreview).mock.calls.length;
@@ -144,7 +145,7 @@ test("the preview follows the age, the custom days, and the cancelled tasks swit
   await wait();
   expect(vi.mocked(fetchStorageCleanupPreview).mock.calls.length).toBe(calls);
   expect(status()).toBe("Write a number of days from 1 to 3650.");
-  expect(button("Move the old tasks to the archive")?.disabled).toBe(true);
+  expect(button("Archive and free space")?.disabled).toBe(true);
 });
 
 test("cleanup runs, shows the freed space, and refreshes health", async () => {
@@ -153,13 +154,27 @@ test("cleanup runs, shows the freed space, and refreshes health", async () => {
   await wait();
   await act(async () => { button("7d")!.click(); });
   await wait();
-  await act(async () => { button("Move the old tasks to the archive")!.click(); });
+  await act(async () => { button("Archive and free space")!.click(); });
   await wait(0);
   expect(runStorageCleanup).toHaveBeenCalledWith({ olderThanDays: 7, includeCancelled: true, idempotencyKey: "cleanup-key" });
   const summary = "Suplex archived 4 tasks and freed 4.00 GB. Suplex kept 1 task with uncommitted files. 16.00 GB is free now.";
   expect(status()).toBe(summary);
   expect(toast.success).toHaveBeenCalledWith(summary);
   expect(refresh).toHaveBeenCalled();
+  // The preview for the same parameters is read again after the cleanup.
+  await wait();
+  expect(fetchStorageCleanupPreview).toHaveBeenLastCalledWith({ olderThanDays: 7, includeCancelled: true }, expect.any(AbortSignal));
+  const calls = vi.mocked(fetchStorageCleanupPreview).mock.calls.filter(([query]) => query.olderThanDays === 7);
+  expect(calls.length).toBe(2);
+  expect(status()).toBe(summary);
+
+  // New parameters show their own preview instead of the earlier result.
+  await act(async () => { button("3d")!.click(); });
+  await wait();
+  expect(status()).toBe("3 delivered and 1 cancelled tasks · 3.00 GB");
+  await act(async () => { container.querySelector<HTMLElement>('[role="switch"]')!.click(); });
+  await wait();
+  expect(status()).toBe("3 delivered tasks · 3.00 GB");
 });
 
 test("cleanup of tasks older than 1 day asks for confirmation first", async () => {
@@ -167,12 +182,12 @@ test("cleanup of tasks older than 1 day asks for confirmation first", async () =
   await render(critical);
   await act(async () => { button("1d")!.click(); });
   await wait();
-  await act(async () => { button("Move the old tasks to the archive")!.click(); });
+  await act(async () => { button("Archive and free space")!.click(); });
   expect(runStorageCleanup).not.toHaveBeenCalled();
   expect(banner()?.textContent).toContain("Suplex archives all finished tasks older than 1 day.");
   await act(async () => { button("Cancel")!.click(); });
   expect(runStorageCleanup).not.toHaveBeenCalled();
-  await act(async () => { button("Move the old tasks to the archive")!.click(); });
+  await act(async () => { button("Archive and free space")!.click(); });
   await act(async () => { button("Continue")!.click(); });
   await wait(0);
   expect(runStorageCleanup).toHaveBeenCalledWith({ olderThanDays: 1, includeCancelled: true, idempotencyKey: "cleanup-key" });
@@ -185,11 +200,32 @@ test("a failed cleanup keeps its key, so a retry does not run a second cleanup",
   Object.defineProperty(globalThis.crypto, "randomUUID", { configurable: true, value: () => `key-${++key}` });
   await render(warning);
   await wait();
-  await act(async () => { button("Move the old tasks to the archive")!.click(); });
+  await act(async () => { button("Archive and free space")!.click(); });
   await wait(0);
   expect(status()).toBe("Suplex could not archive the tasks. Connection lost");
-  await act(async () => { button("Move the old tasks to the archive")!.click(); });
+  expect(button("Archive and free space")?.disabled).toBe(false);
+  await act(async () => { button("Archive and free space")!.click(); });
   await wait(0);
   expect(vi.mocked(runStorageCleanup).mock.calls.map(([body]) => body.idempotencyKey)).toEqual(["key-1", "key-1"]);
   expect(status()).toBe("Suplex archived 0 tasks and freed 0.00 GB.");
+});
+
+test("a failure gives way to the preview when the days change", async () => {
+  vi.mocked(runStorageCleanup).mockRejectedValueOnce(new Error("Connection lost"));
+  await render(warning);
+  await wait();
+  await act(async () => { button("Archive and free space")!.click(); });
+  await wait(0);
+  expect(status()).toBe("Suplex could not archive the tasks. Connection lost");
+  await act(async () => { button("7d")!.click(); });
+  await wait();
+  expect(status()).toBe("7 delivered and 1 cancelled tasks · 7.00 GB");
+});
+
+test("the readout lists delivered and cancelled tasks and marks an incomplete size", () => {
+  const base = preview(34, true);
+  expect(previewText({ ...base, eligibleCount: 43, deliveredCount: 34, cancelledCount: 9, estimatedReclaimableBytes: 14.2 * GB })).toBe("34 delivered and 9 cancelled tasks · 14.20 GB");
+  expect(previewText({ ...base, eligibleCount: 3, deliveredCount: 3, cancelledCount: 0, estimatedReclaimableBytes: GB, estimateComplete: false, skippedCount: 2 })).toBe("3 delivered tasks · at least 1.00 GB · 2 active");
+  expect(previewText({ ...preview(1, false), eligibleCount: 1 })).toBe("1 delivered task · 1.00 GB");
+  expect(previewText({ ...base, eligibleCount: 0, deliveredCount: 0, cancelledCount: 0 })).toBe("No finished tasks are old enough");
 });

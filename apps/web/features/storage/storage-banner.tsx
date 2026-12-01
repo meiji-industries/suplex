@@ -37,7 +37,10 @@ export function previewText(preview: StorageCleanupPreview): string {
   if (preview.eligibleCount === 0) return "No finished tasks are old enough";
   const size = `${preview.estimateComplete ? "" : "at least "}${storageSize(preview.estimatedReclaimableBytes)}`;
   const busy = preview.skippedCount > 0 ? ` · ${preview.skippedCount} active` : "";
-  return `${plural(preview.eligibleCount, "task", "tasks")} · ${size}${busy}`;
+  const tasks = preview.includeCancelled && preview.cancelledCount > 0
+    ? `${preview.deliveredCount} delivered and ${preview.cancelledCount} cancelled ${preview.eligibleCount === 1 ? "task" : "tasks"}`
+    : plural(preview.deliveredCount, "delivered task", "delivered tasks");
+  return `${tasks} · ${size}${busy}`;
 }
 
 export function resultText(result: StorageCleanupResponse): string {
@@ -88,14 +91,22 @@ export function StorageAlertBanner({ alert, refresh, onDismiss }: { alert: Stora
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<string>();
   const [failure, setFailure] = useState<string>();
+  // A completed cleanup changes the counts, so it asks for a new preview.
+  const [previewVersion, setPreviewVersion] = useState(0);
   // A retry after a lost response sends the same key, so the server does not run a second cleanup.
   const pendingKey = useRef<string | undefined>(undefined);
   const days = preset ?? cleanupDays(custom);
   const critical = alert.severity === "critical";
 
+  // New parameters replace an earlier result or failure with their own preview.
   useEffect(() => {
     pendingKey.current = undefined;
     setConfirming(false);
+    setResult(undefined);
+    setFailure(undefined);
+  }, [days, includeCancelled]);
+
+  useEffect(() => {
     if (days === undefined) {
       setPreview(undefined);
       return undefined;
@@ -107,7 +118,7 @@ export function StorageAlertBanner({ alert, refresh, onDismiss }: { alert: Stora
         .catch(() => { if (!controller.signal.aborted) setPreviewFailed(true); });
     }, PREVIEW_DELAY_MS);
     return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [days, includeCancelled]);
+  }, [days, includeCancelled, previewVersion]);
 
   const run = async (): Promise<void> => {
     if (days === undefined) return;
@@ -121,6 +132,7 @@ export function StorageAlertBanner({ alert, refresh, onDismiss }: { alert: Stora
       pendingKey.current = undefined;
       const text = resultText(response);
       setResult(text);
+      setPreviewVersion((version) => version + 1);
       toast.success(text);
       await refresh().catch(() => undefined);
     } catch (error) {
@@ -164,7 +176,7 @@ export function StorageAlertBanner({ alert, refresh, onDismiss }: { alert: Stora
           <Button type="button" size="xs" variant="outline" onClick={() => setConfirming(false)}>Cancel</Button>
         </span>
       ) : (
-        <Button type="button" size="xs" disabled={running || days === undefined} aria-busy={running} onClick={start}>{running ? <Spinner /> : null}Move the old tasks to the archive</Button>
+        <Button type="button" size="xs" disabled={running || days === undefined} aria-busy={running} onClick={start}>{running ? <Spinner /> : null}Archive and free space</Button>
       )}
       <Button variant="link" size="xs" nativeButton={false} render={<a href="/health" />}>Open host health</Button>
       {critical ? null : <Button type="button" variant="ghost" size="icon-xs" aria-label="Close" title="Close" onClick={onDismiss}><X aria-hidden="true" /></Button>}

@@ -138,9 +138,16 @@ export function useSystemHealth(): SystemHealthContextValue {
   return value;
 }
 
+/** The health context, or undefined outside SystemHealthProvider. */
+export function useOptionalSystemHealth(): SystemHealthContextValue | undefined {
+  return useContext(SystemHealthContext);
+}
+
 export function SystemHealthAlert(): ReactElement | null {
   const health = useContext(SystemHealthContext);
-  const failed = health?.snapshot?.checks.find(check => (isOwnedHealthCheck(check.id) || !["/setup", "/onboarding"].includes(window.location.pathname) && isRequiredHealthCheck(check.id)) && check.status === "unhealthy");
+  // The storage banner reports a full or unwritable artifact root with its cleanup controls.
+  const storageBanner = Boolean(health?.snapshot?.storageAlert);
+  const failed = health?.snapshot?.checks.find(check => (isOwnedHealthCheck(check.id) || !["/setup", "/onboarding"].includes(window.location.pathname) && isRequiredHealthCheck(check.id)) && check.status === "unhealthy" && !(storageBanner && check.id === "artifact-root"));
   if (!failed) return null;
   return (
     <div data-system-health-alert className="border-b px-4 py-3 lg:px-6">

@@ -14,7 +14,7 @@ function textSizes(html: string, slot: string): string[] {
   host.innerHTML = html;
   const element = host.querySelector(`[data-slot="${slot}"]`);
   if (!element) throw new Error(`no ${slot} in ${html}`);
-  return [...element.classList].filter(token => !token.startsWith("file:") && /(^|:)text-(xs|sm|base|lg|\d?xl)$/.test(token));
+  return element.className.split(/\s+/).filter(token => !token.startsWith("file:") && /(^|:)text-(xs|sm|base|lg|\d?xl)$/.test(token));
 }
 
 describe("form fields use 14px text at every width", () => {

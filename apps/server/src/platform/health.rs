@@ -361,11 +361,6 @@ fn minimum_bytes(minimum_gb: f64) -> f64 {
     minimum_gb * GIB
 }
 
-#[cfg(test)]
-fn disk_check(worktree: Option<&Path>, artifact: Option<&Path>, minimum_gb: Option<f64>) -> Value {
-    disk_check_from(DiskSpace::measure(worktree, artifact).as_ref(), minimum_gb)
-}
-
 pub(crate) fn disk_check_from(space: Option<&DiskSpace>, minimum_gb: Option<f64>) -> Value {
     let (Some(space), Some(minimum_gb)) = (space, minimum_gb) else {
         return check(
@@ -934,6 +929,14 @@ pub fn provider_context(
 mod tests {
     use super::*;
 
+    fn disk_check(
+        worktree: Option<&Path>,
+        artifact: Option<&Path>,
+        minimum_gb: Option<f64>,
+    ) -> Value {
+        disk_check_from(DiskSpace::measure(worktree, artifact).as_ref(), minimum_gb)
+    }
+
     #[test]
     fn system_health_checks_antigravity_only_while_its_flag_is_on() {
         let path = std::env::temp_dir().join(format!(
@@ -1105,7 +1108,8 @@ mod tests {
         assert_eq!(critical["status"], "unhealthy");
         assert_eq!(
             critical["summary"],
-            "Worktree root: 9.00 GB free; minimum is 10.00 GB"
+            // The artifact root, 1 GB larger, is in the warning band and is listed too.
+            "Worktree root: 9.00 GB free; Artifact root: 10.00 GB free; minimum is 10.00 GB"
         );
         let healthy = disk_check_from(Some(&space((50.0 * GIB) as u64)), Some(10.0));
         assert_eq!(healthy["status"], "healthy");

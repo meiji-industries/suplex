@@ -54,6 +54,9 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("projects/connection.rs", &["connected"]),
     // Update status kind.
     ("platform/update.rs", &["failed"]),
+    // Host health check status; StorageHealthStatus shares "healthy".
+    ("cli.rs", &["healthy"]),
+    ("platform/health.rs", &["healthy"]),
 ];
 
 fn sources(directory: &Path, files: &mut Vec<PathBuf>) {

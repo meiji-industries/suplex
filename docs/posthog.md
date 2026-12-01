@@ -380,7 +380,28 @@ does not have to accept again. It adds:
   value, else the first touch. A referrer-only last touch falls back to the
   first touch.
 - `_gl`, from the page URL when links are decorated, or else from the landing
-  URL. The script reads it before a click, never in the click handler.
+  URL. When neither URL has one, the script asks the Google tag for one, from
+  two sources in this order:
+  1. `window.google_tag_data.gl.decorate("https://suplex.sh/")`.
+  2. `window.google_tag_data.glBridge.decorate(values, "https://suplex.sh/")`,
+     which returns the URL with a `_gl` made from `values`. The script makes
+     `values` from what the callbacks of the Google tag's linker decorators
+     (`google_tag_data.gl.decorators`) return: the values that the Google tag
+     itself puts in `_gl`. It keeps only non-empty string and number values,
+     and one failing callback does not stop the others. It never reads
+     `document.cookie`. With no values, it does not call `glBridge`.
+
+  Both are undocumented Google tag internals that Google can change without
+  notice. The script reads only the `_gl` of the result (a URL string, or an
+  object with an `href`, in the query or the fragment). It uses the value only
+  when it has a payload (`1*<hash>*<payload>`) and at most 512 characters. It
+  sends no page URL, page query, or page element to the Google tag. It keeps
+  the value in memory and asks again only when it has no value, such as when
+  the Google tag was not ready or returned no usable `_gl`. A `_gl` that the
+  page URL gets later is used instead. A missing or failing Google tag gives no
+  `_gl`. Only the website asks; the suplex.sh configuration changes no link and
+  never asks. The script reads `_gl` before a click, never in the click
+  handler.
 - `visitor`, the visitor's PostHog distinct ID, when it matches
   `^[A-Za-z0-9._:-]{8,64}$`.
 - `consent=granted`. `consent.js` also sets the choice when a link opens.
@@ -388,8 +409,9 @@ does not have to accept again. It adds:
 A parameter that the link already has is kept, never replaced. When the choice
 is withdrawn, the script removes the parameters it added. Links to other
 origins and same-site links get none of them. Without consent, or with a
-privacy signal, nothing is stored and no link gets a click ID, UTM value,
-`visitor`, or `_gl`.
+privacy signal, nothing is stored, the Google tag is not asked for a `_gl`, and
+no link gets a click ID, UTM value, `visitor`, or `_gl`. A withdrawn choice
+also drops a `_gl` that the Google tag made.
 
 The script keeps the landing URL's touch and `_gl` in memory, never in
 storage, until the visitor accepts. Accept stores that touch even when Framer

@@ -4,9 +4,9 @@
  * The project token is a public, write-only PostHog key. No personal API key belongs here.
  *
  * With granted consent and no privacy signal, links and forms to https://suplex.sh carry the
- * stored campaign touch (click IDs and UTM values), the Conversion Linker `_gl`, the PostHog
- * `visitor`, and `consent=granted` on load, when Framer renders or changes them, and when they
- * are opened, so the signup on suplex.sh keeps them.
+ * stored campaign touch (click IDs and UTM values), the Conversion Linker `_gl` (from the URL,
+ * else from the Google tag), the PostHog `visitor`, and `consent=granted` on load, when Framer
+ * renders or changes them, and when they are opened, so the signup on suplex.sh keeps them.
  *
  * A /welcome page with a known `platform` starts the download once per page load in a hidden
  * iframe to https://suplex.sh/download, which carries the same parameters with that consent.
@@ -161,9 +161,88 @@
   // The `_gl` that links carry, read before any click: at load, and again each time links are
   // decorated, so a click handler never has to read the URL while Framer navigates.
   var linker = landingLinker;
+  // A `_gl` that the Google tag made for this page load when no URL had one. It is held in
+  // memory only, and dropped when the choice is withdrawn or a privacy signal is set.
+  var mintedLinker = "";
 
+  // The `_gl` of a URL that the Google tag decorated: a URL string, or an object with an `href`.
+  // Only a `_gl` with a payload (`1*<hash>*<payload>`) and at most 512 characters is used.
+  function mintedFrom(result) {
+    var raw = typeof result === "string" ? result : result && typeof result.href === "string" ? result.href : "";
+    if (!raw) return "";
+    var url = new URL(raw, siteOrigin);
+    var value = linkerFrom(url.search) || linkerFrom(url.hash.slice(1));
+    return /^1\*[^*]+\*[^*]+\*/.test(value) ? value : "";
+  }
+
+  // The first source: google_tag_data.gl.decorate, given only https://suplex.sh/.
+  function mintFromGl(data) {
+    try {
+      var gl = data.gl;
+      return gl && typeof gl.decorate === "function" ? mintedFrom(gl.decorate(siteOrigin + "/")) : "";
+    } catch (_) { return ""; }
+  }
+
+  // The values that the Google tag itself puts in `_gl`: what the callbacks of its linker
+  // decorators (google_tag_data.gl.decorators) return, merged. Only own, non-empty string or
+  // finite number values are kept. One failing callback does not stop the others. This file
+  // never reads document.cookie.
+  function googleTagValues(gl) {
+    var values = {};
+    var decorators = gl && gl.decorators;
+    if (!decorators || typeof decorators.length !== "number") return values;
+    for (var i = 0; i < decorators.length; i++) {
+      try {
+        var decorator = decorators[i];
+        if (!decorator || typeof decorator.callback !== "function") continue;
+        var result = decorator.callback();
+        if (!result || typeof result !== "object") continue;
+        Object.keys(result).forEach(function (key) {
+          var value = result[key];
+          if ((typeof value === "string" && value) || (typeof value === "number" && isFinite(value))) values[key] = value;
+        });
+      } catch (_) { /* one decorator does not stop the others */ }
+    }
+    return values;
+  }
+
+  // The second source: google_tag_data.glBridge.decorate(values, url), which returns the URL
+  // with a `_gl` made from `values`. It gets only https://suplex.sh/ and the Google tag's own
+  // values. An empty map would give a `_gl` without data, so glBridge is not asked then.
+  function mintFromGlBridge(data) {
+    try {
+      var bridge = data.glBridge;
+      if (!bridge || typeof bridge.decorate !== "function") return "";
+      var values = googleTagValues(data.gl);
+      if (!Object.keys(values).length) return "";
+      return mintedFrom(bridge.decorate(values, siteOrigin + "/"));
+    } catch (_) { return ""; }
+  }
+
+  // Asks the Google tag (Conversion Linker) for a `_gl`: gl.decorate first, then glBridge. Both
+  // are unsupported Google tag internals. A missing API, a throw, or an unusable result gives "".
+  function mintLinker() {
+    var data;
+    try { data = window.google_tag_data; } catch (_) { return ""; }
+    if (!data || typeof data !== "object") return "";
+    return mintFromGl(data) || mintFromGlBridge(data);
+  }
+
+  // The `_gl` of the current URL, else of the landing URL, else a minted one. The surface that
+  // decorates links mints with consent only, at most once while it holds the minted value.
   function refreshLinker() {
-    linker = linkerFrom(window.location.search) || landingLinker;
+    var fromUrl = linkerFrom(window.location.search) || landingLinker;
+    if (fromUrl) {
+      linker = fromUrl;
+      return;
+    }
+    if (!config.decorateLinks || !allowed()) {
+      mintedLinker = "";
+      linker = "";
+      return;
+    }
+    if (!mintedLinker) mintedLinker = mintLinker();
+    linker = mintedLinker;
   }
 
   function attribution() {

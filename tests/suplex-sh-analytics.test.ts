@@ -23,8 +23,10 @@ type HostedWindow = Window & typeof globalThis & {
   posthog?: { _i: Array<[string, Record<string, unknown>]> };
 };
 
-function page({ url = DONE_URL, stored, gpc = false, dnt = false }: { url?: string; stored?: string; gpc?: boolean; dnt?: boolean }) {
+function page({ url = DONE_URL, stored, gpc = false, dnt = false, gtag }: { url?: string; stored?: string; gpc?: boolean; dnt?: boolean; gtag?: unknown }) {
   const window = new HappyWindow({ url });
+  // window.google_tag_data from a Google tag on the page.
+  if (gtag) (window as unknown as { google_tag_data: unknown }).google_tag_data = gtag;
   window.document.write("<!doctype html><title>You are signed in · Suplex</title><script></script><a id='download' href='/download?platform=macos-arm64&visitor=x'>Download</a><form id='form' action='/account/delete/confirm'></form>");
   if (stored) window.localStorage.setItem(KEY, stored);
   if (gpc) Object.defineProperty(window.navigator, "globalPrivacyControl", { configurable: true, value: true });
@@ -114,6 +116,27 @@ test("the real SDK on a suplex.sh page sends the page and session entry URL with
   expect(sdk.requests().filter(url => new URL(url).pathname.startsWith("/flags"))).toEqual([]);
   // localStorage persistence: the SDK sets no cookie that carries the page URL.
   expect(window.document.cookie).not.toContain("auth");
+  window.close();
+});
+
+test("a consented suplex.sh page never asks the Google tag for a _gl", async () => {
+  const decorate = vi.fn((url: string) => `${url}?_gl=1*mint*_ga*MTIz`);
+  const bridge = vi.fn((_values: unknown, url: string) => `${url}?_gl=1*brg*_ga*MTIz`);
+  const callback = vi.fn(() => ({ _ga: "GA1.1.123" }));
+  const decorators = [{ callback, domains: ["suplex.sh"], fragment: false, forms: false }];
+  const window = page({ url: "https://suplex.sh/start?gclid=abc", stored: "granted", gtag: { gl: { decorate, decorators }, glBridge: { decorate: bridge } } });
+  const win = window as unknown as HostedWindow & { SuplexAnalytics: { grantConsent(): void } };
+  win.SuplexAnalytics.grantConsent();
+  const link = window.document.createElement("a");
+  link.setAttribute("href", "https://suplex.sh/download?platform=macos-arm64");
+  window.document.body.appendChild(link);
+  await new Promise(resolve => window.setTimeout(resolve, 0));
+  link.click();
+  expect(link.getAttribute("href")).toBe("https://suplex.sh/download?platform=macos-arm64");
+  expect(window.document.querySelector("#download")!.getAttribute("href")).toBe("/download?platform=macos-arm64&visitor=x");
+  expect(decorate).not.toHaveBeenCalled();
+  expect(bridge).not.toHaveBeenCalled();
+  expect(callback).not.toHaveBeenCalled();
   window.close();
 });
 

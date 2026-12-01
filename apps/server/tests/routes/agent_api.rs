@@ -3663,14 +3663,22 @@ pub(crate) mod tests {
             .await
         };
         let body = json!({"updatedAt": token, "idempotencyKey": "delivery-defaults-001", "runProjectTests": false});
+        let (_, caps_before) = agent.call(reqwest::Method::GET, "/api/agent/capabilities", None).await;
+        assert_eq!(caps_before["capabilities"]["projectDeliveryDefaults"], false);
+        assert!(!caps_before["autonomousCommands"].as_array().unwrap().contains(&json!("update_project_delivery_defaults")));
         let (status, denied) = write("project_api".into(), body.clone()).await;
         assert_eq!((status, denied["code"].as_str()), (404, Some("project_delivery_defaults_grant_required")), "{denied}");
         agent.server.state.with_database(|database| database.connection().execute(
             "UPDATE suplex_external_agents SET project_delivery_defaults_granted_at = ?1 WHERE id = ?2",
             params![Utc::now().to_rfc3339(), agent.agent_id],
         ).unwrap());
+        let (_, caps_after) = agent.call(reqwest::Method::GET, "/api/agent/capabilities", None).await;
+        assert_eq!(caps_after["capabilities"]["projectDeliveryDefaults"], true);
+        assert!(caps_after["autonomousCommands"].as_array().unwrap().contains(&json!("update_project_delivery_defaults")));
         let (status, hidden) = write("project_api_2".into(), body.clone()).await;
         assert_eq!((status, hidden["code"].as_str()), (404, Some("not_found")));
+        let (status, empty) = write("project_api".into(), json!({"updatedAt": token, "idempotencyKey": "delivery-defaults-empty"})).await;
+        assert_eq!((status, empty["code"].as_str()), (400, Some("request_invalid")));
         let (status, stale) = write("project_api".into(), json!({"updatedAt": "2020-01-01T00:00:00.000Z", "idempotencyKey": "delivery-defaults-stale", "runProjectTests": false})).await;
         assert_eq!((status, stale["code"].as_str()), (412, Some("revision_stale")));
         let (status, invalid) = write("project_api".into(), json!({"updatedAt": token, "idempotencyKey": "delivery-defaults-invalid", "visualEvidence": "unknown"})).await;
@@ -3683,11 +3691,19 @@ pub(crate) mod tests {
             "visualEvidence": original["visualEvidence"],
         }));
         assert_ne!(written["updatedAt"], token);
-        assert_eq!(write("project_api".into(), body).await, (200, written.clone()));
+        assert_eq!(write("project_api".into(), body.clone()).await, (200, written.clone()));
+        let (status, conflict) = write("project_api".into(), json!({"updatedAt": token, "idempotencyKey": "delivery-defaults-001", "runProjectTests": true})).await;
+        assert_eq!((status, conflict["code"].as_str()), (409, Some("idempotency_conflict")));
         let (_, read) = agent.call(reqwest::Method::GET, &format!("/api/agent/tasks/{}", existing["id"].as_str().unwrap()), None).await;
         assert_eq!(read["runProjectTests"], true);
         let (status, created) = agent.call(reqwest::Method::POST, "/api/agent/tasks", Some(json!({"projectId":"project_api","title":"Uses updated defaults","idempotencyKey":"delivery-defaults-task"}))).await;
         assert_eq!((status, created["runProjectTests"].clone()), (201, json!(false)), "{created}");
+        agent.server.state.with_database(|database| database.connection().execute(
+            "UPDATE suplex_external_agents SET project_delivery_defaults_granted_at = NULL WHERE id = ?1",
+            params![agent.agent_id],
+        ).unwrap());
+        let (status, revoked) = write("project_api".into(), body).await;
+        assert_eq!((status, revoked["code"].as_str()), (404, Some("project_delivery_defaults_grant_required")));
     }
 
     /// An agent finds profiles by name, puts them on a backlog task, and reads the names back.

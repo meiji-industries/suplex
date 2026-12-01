@@ -917,6 +917,10 @@
                           "type": "boolean",
                           "description": "True when an administrator lets this agent change the default agents of its projects."
                         },
+                        "projectDeliveryDefaults": {
+                          "type": "boolean",
+                          "description": "True when an administrator lets this agent change the delivery defaults of its projects."
+                        },
                         "applyUpdate": {
                           "type": "boolean",
                           "description": "True when an administrator lets this agent apply Suplex updates to this host."
@@ -930,6 +934,7 @@
                         "merge",
                         "humanDecisions",
                         "projectAgents",
+                        "projectDeliveryDefaults",
                         "applyUpdate"
                       ],
                       "additionalProperties": false
@@ -977,6 +982,7 @@
                           "archive_move_run",
                           "get_task_session_history",
                           "update_project_agents",
+                          "update_project_delivery_defaults",
                           "get_system_health",
                           "apply_update"
                         ]

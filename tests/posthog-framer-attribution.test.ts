@@ -1372,30 +1372,39 @@ test("the suplex.sh configuration never asks the Google tag for a _gl", () => {
   window.close();
 });
 
-// The second source: google_tag_data.glBridge.decorate(values, url, useFragment), with the
-// values from the Google tag's linker decorators (google_tag_data.gl.decorators).
+// The second source: google_tag_data.glBridge.decorate(values, url), as in the Google tag's
+// linker code: it returns the URL with a `_gl` made from `values`. The values come from the
+// callbacks of the tag's linker decorators (google_tag_data.gl.decorators).
 const BRIDGED = "1*brg*_ga*R0ExLjEuMTIz";
 type Decorator = { callback: () => unknown; domains: unknown[]; fragment: boolean; forms: boolean };
-const SUPLEX_DECORATOR: Decorator = { callback: () => ({ _ga: "GA1.1.123" }), domains: ["suplex.sh"], fragment: false, forms: false };
+function decorator(callback: () => unknown = () => ({ _ga: "GA1.1.123" })): Decorator & { callback: ReturnType<typeof vi.fn> } {
+  return { callback: vi.fn(callback), domains: ["suplex.sh"], fragment: false, forms: false };
+}
+function bridgedUrl(values: unknown, url: string) {
+  const pairs = Object.entries(values as Record<string, string | number>).map(([key, value]) => `${key}*${btoa(String(value))}`);
+  return `${url}?_gl=1*brg*${pairs.join("*")}`;
+}
 function glBridge({
-  decorate = (_values: unknown, url: string, fragment: boolean) => `${url}${fragment ? "#" : "?"}_gl=${BRIDGED}`,
-  decorators = [SUPLEX_DECORATOR],
+  decorate = bridgedUrl,
+  decorators = [decorator()],
   gl = {},
-}: { decorate?: (values: unknown, url: string, fragment: boolean) => unknown; decorators?: Decorator[]; gl?: Record<string, unknown> } = {}) {
+}: { decorate?: (values: unknown, url: string) => unknown; decorators?: Decorator[]; gl?: Record<string, unknown> } = {}) {
   const spy = vi.fn(decorate);
-  return { data: { gl: { ...gl, decorators }, glBridge: { decorate: spy } }, decorate: spy };
+  return { data: { gl: { ...gl, decorators }, glBridge: { decorate: spy } }, decorate: spy, decorators };
 }
 
-test("glBridge mints the _gl when gl.decorate is missing, once, with only https://suplex.sh/", async () => {
+test("glBridge mints the _gl when gl.decorate is missing, once, with only https://suplex.sh/ and the tag's values", async () => {
   const tag = glBridge();
   const window = landing({ url: NO_GL, stored: "granted", gtag: tag.data });
   expect(href(window, "#start").searchParams.get("_gl")).toBe(BRIDGED);
   expect(href(window, "#own").searchParams.getAll("_gl")).toEqual(["own"]);
-  expect(tag.decorate.mock.calls).toEqual([[{ _ga: "GA1.1.123" }, "https://suplex.sh/", false]]);
+  expect(tag.decorate.mock.calls).toEqual([[{ _ga: "GA1.1.123" }, "https://suplex.sh/"]]);
   addLink(window, "late");
   await settle(window);
   expect(open(window, "#late").searchParams.get("_gl")).toBe(BRIDGED);
+  (window as unknown as AnalyticsWindow).SuplexAnalytics.grantConsent();
   expect(tag.decorate).toHaveBeenCalledTimes(1);
+  expect(tag.decorators[0]!.callback).toHaveBeenCalledTimes(1);
   expect(JSON.stringify(tag.decorate.mock.calls)).not.toMatch(/page-query|gclid|getsuplex/);
   window.close();
 
@@ -1403,7 +1412,8 @@ test("glBridge mints the _gl when gl.decorate is missing, once, with only https:
   const welcome = welcomePage({ url: "https://getsuplex.ai/welcome?platform=windows-x64&gclid=abc", stored: "granted", gtag: welcomeTag.data });
   loadClient(welcome);
   expect(downloadFrames(welcome)[0]!.searchParams.get("_gl")).toBe(BRIDGED);
-  expect(welcomeTag.decorate).toHaveBeenCalledTimes(1);
+  expect(href(welcome, "#dl").searchParams.get("_gl")).toBe(BRIDGED);
+  expect(welcomeTag.decorate.mock.calls).toEqual([[{ _ga: "GA1.1.123" }, "https://suplex.sh/"]]);
   welcome.close();
 });
 
@@ -1413,6 +1423,7 @@ test("gl.decorate wins over glBridge, and glBridge is asked when gl.decorate giv
   const window = landing({ url: NO_GL, stored: "granted", gtag: both.data });
   expect(href(window, "#start").searchParams.get("_gl")).toBe(MINTED);
   expect(both.decorate).not.toHaveBeenCalled();
+  expect(both.decorators[0]!.callback).not.toHaveBeenCalled();
   window.close();
 
   for (const decorate of [
@@ -1428,26 +1439,33 @@ test("gl.decorate wins over glBridge, and glBridge is asked when gl.decorate giv
   }
 });
 
-test("glBridge uses the fragment decorators and RegExp domains as the Google tag does", () => {
-  const fragment = glBridge({ decorators: [{ ...SUPLEX_DECORATOR, domains: [/(^|\.)suplex\.sh$/], fragment: true }] });
-  const window = landing({ url: NO_GL, stored: "granted", gtag: fragment.data });
-  expect(href(window, "#start").searchParams.get("_gl")).toBe(BRIDGED);
-  expect(fragment.decorate.mock.calls).toEqual([[{ _ga: "GA1.1.123" }, "https://suplex.sh/", true]]);
+test("glBridge gets the values of every decorator, and a throwing callback does not stop the others", () => {
+  const tag = glBridge({ decorators: [
+    decorator(() => { throw new Error("cookie"); }),
+    decorator(() => ({ _ga: "GA1.1.123", empty: "", object: { nested: "x" }, missing: null, nan: Number.NaN })),
+    decorator(() => "not an object"),
+    decorator(() => ({ _gcl_aw: "GCL.1.abc", count: 2 })),
+  ] });
+  const window = landing({ url: NO_GL, stored: "granted", gtag: tag.data });
+  expect(tag.decorate.mock.calls).toEqual([[{ _ga: "GA1.1.123", _gcl_aw: "GCL.1.abc", count: 2 }, "https://suplex.sh/"]]);
+  expect(href(window, "#start").searchParams.get("_gl")).toMatch(/^1\*brg\*_ga\*/);
+  for (const item of tag.decorators) expect(item.callback).toHaveBeenCalledTimes(1);
   window.close();
 });
 
 test("a missing, failing, or unusable glBridge adds no _gl and throws nothing, and a later decoration tries again", async () => {
   for (const [name, gtag] of [
-    ["no glBridge", { gl: { decorators: [SUPLEX_DECORATOR] } }],
-    ["no decorate", { gl: { decorators: [SUPLEX_DECORATOR] }, glBridge: {} }],
+    ["no glBridge", { gl: { decorators: [decorator()] } }],
+    ["no decorate", { gl: { decorators: [decorator()] }, glBridge: {} }],
     ["throws", glBridge({ decorate: () => { throw new Error("bridge"); } }).data],
     ["returns nothing", glBridge({ decorate: () => undefined }).data],
     ["returns no _gl", glBridge({ decorate: (_values, url) => url }).data],
     ["returns a _gl without a payload", glBridge({ decorate: (_values, url) => `${url}?_gl=1*abc*` }).data],
     ["returns a _gl over 512 characters", glBridge({ decorate: (_values, url) => `${url}?_gl=1*a*_ga*${"a".repeat(512)}` }).data],
     ["no decorators", glBridge({ decorators: [] }).data],
-    ["no decorator for suplex.sh", glBridge({ decorators: [{ ...SUPLEX_DECORATOR, domains: ["example.com"] }] }).data],
-    ["a decorator callback throws", glBridge({ decorators: [{ ...SUPLEX_DECORATOR, callback: () => { throw new Error("cookie"); } }] }).data],
+    ["decorators missing", { gl: {}, glBridge: { decorate: bridgedUrl } }],
+    ["an empty value map", glBridge({ decorators: [decorator(() => ({})), decorator(() => ({ _ga: "" }))] }).data],
+    ["a decorator callback throws", glBridge({ decorators: [decorator(() => { throw new Error("cookie"); })] }).data],
   ] as Array<[string, unknown]>) {
     const window = landing({ url: NO_GL, stored: "granted", gtag });
     addLink(window, "late");
@@ -1458,11 +1476,17 @@ test("a missing, failing, or unusable glBridge adds no _gl and throws nothing, a
     window.close();
   }
 
+  // An empty value map does not ask glBridge.
+  const empty = glBridge({ decorators: [decorator(() => ({}))] });
+  const quiet = landing({ url: NO_GL, stored: "granted", gtag: empty.data });
+  expect(empty.decorate).not.toHaveBeenCalled();
+  quiet.close();
+
   let calls = 0;
-  const tag = glBridge({ decorate: (_values, url) => {
+  const tag = glBridge({ decorate: (values, url) => {
     calls += 1;
     if (calls === 1) throw new Error("bridge not ready");
-    return `${url}?_gl=${BRIDGED}`;
+    return bridgedUrl(values, url);
   } });
   const window = landing({ url: NO_GL, stored: "granted", gtag: tag.data });
   expect(href(window, "#start").searchParams.has("_gl")).toBe(false);
@@ -1473,7 +1497,7 @@ test("a missing, failing, or unusable glBridge adds no _gl and throws nothing, a
   window.close();
 });
 
-test("glBridge is never asked without consent, with a privacy signal, with a URL _gl, or on suplex.sh", async () => {
+test("glBridge and the decorator callbacks are never called without consent, with a privacy signal, with a URL _gl, or on suplex.sh", async () => {
   for (const [name, site] of [
     ["no choice", { url: NO_GL }],
     ["denied", { url: NO_GL, stored: "denied" }],
@@ -1488,8 +1512,19 @@ test("glBridge is never asked without consent, with a privacy signal, with a URL
     open(window, "#late");
     expect(href(window, "#start").searchParams.get("_gl"), name).not.toBe(BRIDGED);
     expect(tag.decorate, name).not.toHaveBeenCalled();
+    expect(tag.decorators[0]!.callback, name).not.toHaveBeenCalled();
     window.close();
   }
+
+  // A `_gl` that the current URL gets is used, and the Google tag is not asked.
+  const current = glBridge();
+  const page = landing({ url: NO_GL, gtag: current.data });
+  page.history.replaceState({}, "", "/pricing?_gl=1*now");
+  accept(page);
+  expect(href(page, "#start").searchParams.get("_gl")).toBe("1*now");
+  expect(current.decorate).not.toHaveBeenCalled();
+  expect(current.decorators[0]!.callback).not.toHaveBeenCalled();
+  page.close();
 
   const tag = glBridge();
   const window = welcomePage({ url: "https://getsuplex.ai/welcome?platform=windows-x64", stored: "granted", suplexSh: true, gtag: tag.data });
@@ -1497,5 +1532,6 @@ test("glBridge is never asked without consent, with a privacy signal, with a URL
   (window as unknown as AnalyticsWindow).SuplexAnalytics.grantConsent();
   expect(href(window, "#start").searchParams.has("_gl")).toBe(false);
   expect(tag.decorate).not.toHaveBeenCalled();
+  expect(tag.decorators[0]!.callback).not.toHaveBeenCalled();
   window.close();
 });

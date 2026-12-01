@@ -183,41 +183,39 @@
     } catch (_) { return ""; }
   }
 
-  // True when a Google tag linker decorator lists suplex.sh, as its own link decoration checks.
-  function decoratesSuplexSh(domains) {
-    var host = new URL(siteOrigin).hostname;
-    if (!domains || typeof domains.length !== "number") return false;
-    for (var i = 0; i < domains.length; i++) {
-      var domain = domains[i];
-      if (typeof domain === "string" ? domain && host.indexOf(domain) >= 0 : domain && typeof domain.test === "function" && domain.test(host)) return true;
+  // The values that the Google tag itself puts in `_gl`: what the callbacks of its linker
+  // decorators (google_tag_data.gl.decorators) return, merged. Only own, non-empty string or
+  // finite number values are kept. One failing callback does not stop the others. This file
+  // never reads document.cookie.
+  function googleTagValues(gl) {
+    var values = {};
+    var decorators = gl && gl.decorators;
+    if (!decorators || typeof decorators.length !== "number") return values;
+    for (var i = 0; i < decorators.length; i++) {
+      try {
+        var decorator = decorators[i];
+        if (!decorator || typeof decorator.callback !== "function") continue;
+        var result = decorator.callback();
+        if (!result || typeof result !== "object") continue;
+        Object.keys(result).forEach(function (key) {
+          var value = result[key];
+          if ((typeof value === "string" && value) || (typeof value === "number" && isFinite(value))) values[key] = value;
+        });
+      } catch (_) { /* one decorator does not stop the others */ }
     }
-    return false;
+    return values;
   }
 
-  // The second source: google_tag_data.glBridge.decorate(values, url, useFragment). The Google
-  // tag builds `values` from the callbacks of the linker decorators for the destination
-  // (google_tag_data.gl.decorators). This file passes those callbacks' result to the Google tag
-  // without reading it, and only https://suplex.sh/ as the URL.
+  // The second source: google_tag_data.glBridge.decorate(values, url), which returns the URL
+  // with a `_gl` made from `values`. It gets only https://suplex.sh/ and the Google tag's own
+  // values. An empty map would give a `_gl` without data, so glBridge is not asked then.
   function mintFromGlBridge(data) {
     try {
       var bridge = data.glBridge;
-      var decorators = data.gl && data.gl.decorators;
-      if (!bridge || typeof bridge.decorate !== "function" || !decorators || typeof decorators.length !== "number") return "";
-      var query = {};
-      var fragment = {};
-      var found = { query: false, fragment: false };
-      for (var i = 0; i < decorators.length; i++) {
-        var decorator = decorators[i];
-        if (!decorator || typeof decorator.callback !== "function" || !decoratesSuplexSh(decorator.domains)) continue;
-        var values;
-        try { values = decorator.callback(); } catch (_) { continue; }
-        if (!values || typeof values !== "object") continue;
-        Object.assign(decorator.fragment ? fragment : query, values);
-        found[decorator.fragment ? "fragment" : "query"] = true;
-      }
-      if (found.query) return mintedFrom(bridge.decorate(query, siteOrigin + "/", false));
-      if (found.fragment) return mintedFrom(bridge.decorate(fragment, siteOrigin + "/", true));
-      return "";
+      if (!bridge || typeof bridge.decorate !== "function") return "";
+      var values = googleTagValues(data.gl);
+      if (!Object.keys(values).length) return "";
+      return mintedFrom(bridge.decorate(values, siteOrigin + "/"));
     } catch (_) { return ""; }
   }
 

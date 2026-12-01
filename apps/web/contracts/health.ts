@@ -1,3 +1,4 @@
+import type { StorageAlert } from "./generated/StorageAlert.js";
 import type { HealthCheckId, ProviderHarnessKind } from "./health-checks.js";
 
 export type HealthStatus = "healthy" | "warning" | "unhealthy";
@@ -24,5 +25,7 @@ export interface HealthSnapshot {
   ready: boolean;
   checks: HealthCheck[];
   herdr?: { reachable: boolean; socketPath: string } | undefined;
+  /** Present only while free space, the artifact root, or the database log needs attention. */
+  storageAlert?: StorageAlert | null | undefined;
 }
 

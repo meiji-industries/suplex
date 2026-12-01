@@ -46,6 +46,8 @@ vi.mock("../components/app/system-health.js", async () => {
     SystemHealthProvider: ({ children }: { children: ReactNode }) => React.createElement(React.Fragment, null, children),
     SystemHealthAlert: () => null,
     useSystemHealth: () => ({ watch: () => undefined, snapshot: undefined, freshness: "stale" }),
+    // The storage banner in every frame reads the same context; no snapshot means no banner.
+    useOptionalSystemHealth: () => ({ watch: () => undefined, snapshot: undefined, freshness: "stale" }),
     getSystemHealthLevel: () => "red",
   };
 });

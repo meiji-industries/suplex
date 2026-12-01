@@ -18,6 +18,7 @@ pub mod github_triggers;
 pub mod moves;
 pub mod oauth;
 pub mod projects;
+pub mod storage;
 pub mod system;
 pub mod task_answers;
 pub mod task_templates;

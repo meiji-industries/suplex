@@ -63,6 +63,7 @@ pub mod routes {
     pub mod provider_login;
     pub mod pwa;
     pub mod quick_shell;
+    pub mod storage;
     pub mod sync;
     pub mod task_agents;
     pub mod task_artifacts;
@@ -274,6 +275,7 @@ pub fn router(state: AppState) -> Router {
         .merge(routes::task_templates::router())
         .merge(routes::moves::router())
         .merge(routes::quick_shell::router())
+        .merge(routes::storage::router())
         .merge(routes::sync::router())
         .merge(routes::tasks::router())
         .merge(routes::today::router())

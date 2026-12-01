@@ -40,7 +40,8 @@ const MAX_CANDIDATES_PER_PASS: i64 = 100;
 
 /// The last activity of a task: its own or its control's latest write, or its
 /// last status change. Older rows have an empty `status_changed_at`.
-const LAST_ACTIVITY: &str = "MAX(t.updated_at, c.updated_at, c.status_changed_at)";
+/// On-demand storage cleanup selects tasks with the same definition.
+pub(super) const LAST_ACTIVITY: &str = "MAX(t.updated_at, c.updated_at, c.status_changed_at)";
 
 /// The statuses that automatic archive selects. The candidate query and the
 /// check at each archive step both read this list.
@@ -184,7 +185,7 @@ pub fn spawn(database_path: std::path::PathBuf, shutdown: watch::Receiver<bool>)
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         identity::auth,
@@ -197,18 +198,19 @@ mod tests {
     use serde_json::json;
     use std::{fs, path::PathBuf};
 
-    const OLD: &str = "2026-01-01T00:00:00.000Z";
+    pub(in crate::tasks::archive) const OLD: &str = "2026-01-01T00:00:00.000Z";
 
-    struct Fixture {
-        base: PathBuf,
-        repository_path: PathBuf,
+    /// A repository, a project, and a database. Storage cleanup tests reuse it.
+    pub(in crate::tasks::archive) struct Fixture {
+        pub base: PathBuf,
+        pub repository_path: PathBuf,
         worktree_root: PathBuf,
         sha: String,
-        database_path: PathBuf,
-        user_id: String,
+        pub database_path: PathBuf,
+        pub user_id: String,
     }
 
-    fn fixture() -> Fixture {
+    pub(in crate::tasks::archive) fn fixture() -> Fixture {
         let base =
             std::env::temp_dir().join(format!("suplex-auto-archive-{}", uuid::Uuid::new_v4()));
         let repository_path = base.join("repository");
@@ -247,7 +249,7 @@ mod tests {
 
     impl Fixture {
         /// A task with `status`, last active at `activity`, with a worktree when `worktree`.
-        fn task(
+        pub(in crate::tasks::archive) fn task(
             &self,
             name: &str,
             status: &str,
@@ -335,7 +337,7 @@ mod tests {
             .unwrap();
         }
 
-        fn archived_at(&self, id: &str) -> Option<String> {
+        pub(in crate::tasks::archive) fn archived_at(&self, id: &str) -> Option<String> {
             let database = SuplexDatabase::open(&self.database_path, OpenMode::ReadOnly).unwrap();
             database
                 .connection()

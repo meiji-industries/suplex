@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { HEALTH_CHECK_IDS, PROVIDER_HARNESS_KINDS } from "./health-checks.js";
+import { StorageAlertSchema } from "./storage.js";
 
 const primitive = z.union([z.string(), z.number(), z.boolean()]);
 
@@ -24,4 +25,5 @@ export const HealthSnapshotSchema = z.object({
   ready: z.boolean(),
   checks: z.array(HealthCheckSchema),
   herdr: z.object({ reachable: z.boolean(), socketPath: z.string() }).optional(),
+  storageAlert: StorageAlertSchema.nullish(),
 });

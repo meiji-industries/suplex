@@ -165,19 +165,69 @@
   // memory only, and dropped when the choice is withdrawn or a privacy signal is set.
   var mintedLinker = "";
 
-  // Asks the Google tag (Conversion Linker) to decorate a URL that has no page query, and reads
-  // only its `_gl`. A missing API, a throw, or an unusable result gives "".
-  function mintLinker() {
+  // The `_gl` of a URL that the Google tag decorated: a URL string, or an object with an `href`.
+  // Only a `_gl` with a payload (`1*<hash>*<payload>`) and at most 512 characters is used.
+  function mintedFrom(result) {
+    var raw = typeof result === "string" ? result : result && typeof result.href === "string" ? result.href : "";
+    if (!raw) return "";
+    var url = new URL(raw, siteOrigin);
+    var value = linkerFrom(url.search) || linkerFrom(url.hash.slice(1));
+    return /^1\*[^*]+\*[^*]+\*/.test(value) ? value : "";
+  }
+
+  // The first source: google_tag_data.gl.decorate, given only https://suplex.sh/.
+  function mintFromGl(data) {
     try {
-      var data = window.google_tag_data;
-      var gl = data && data.gl;
-      if (!gl || typeof gl.decorate !== "function") return "";
-      var result = gl.decorate(siteOrigin + "/");
-      var raw = typeof result === "string" ? result : result && typeof result.href === "string" ? result.href : "";
-      if (!raw) return "";
-      var url = new URL(raw, siteOrigin);
-      return linkerFrom(url.search) || linkerFrom(url.hash.slice(1));
+      var gl = data.gl;
+      return gl && typeof gl.decorate === "function" ? mintedFrom(gl.decorate(siteOrigin + "/")) : "";
     } catch (_) { return ""; }
+  }
+
+  // True when a Google tag linker decorator lists suplex.sh, as its own link decoration checks.
+  function decoratesSuplexSh(domains) {
+    var host = new URL(siteOrigin).hostname;
+    if (!domains || typeof domains.length !== "number") return false;
+    for (var i = 0; i < domains.length; i++) {
+      var domain = domains[i];
+      if (typeof domain === "string" ? domain && host.indexOf(domain) >= 0 : domain && typeof domain.test === "function" && domain.test(host)) return true;
+    }
+    return false;
+  }
+
+  // The second source: google_tag_data.glBridge.decorate(values, url, useFragment). The Google
+  // tag builds `values` from the callbacks of the linker decorators for the destination
+  // (google_tag_data.gl.decorators). This file passes those callbacks' result to the Google tag
+  // without reading it, and only https://suplex.sh/ as the URL.
+  function mintFromGlBridge(data) {
+    try {
+      var bridge = data.glBridge;
+      var decorators = data.gl && data.gl.decorators;
+      if (!bridge || typeof bridge.decorate !== "function" || !decorators || typeof decorators.length !== "number") return "";
+      var query = {};
+      var fragment = {};
+      var found = { query: false, fragment: false };
+      for (var i = 0; i < decorators.length; i++) {
+        var decorator = decorators[i];
+        if (!decorator || typeof decorator.callback !== "function" || !decoratesSuplexSh(decorator.domains)) continue;
+        var values;
+        try { values = decorator.callback(); } catch (_) { continue; }
+        if (!values || typeof values !== "object") continue;
+        Object.assign(decorator.fragment ? fragment : query, values);
+        found[decorator.fragment ? "fragment" : "query"] = true;
+      }
+      if (found.query) return mintedFrom(bridge.decorate(query, siteOrigin + "/", false));
+      if (found.fragment) return mintedFrom(bridge.decorate(fragment, siteOrigin + "/", true));
+      return "";
+    } catch (_) { return ""; }
+  }
+
+  // Asks the Google tag (Conversion Linker) for a `_gl`: gl.decorate first, then glBridge. Both
+  // are unsupported Google tag internals. A missing API, a throw, or an unusable result gives "".
+  function mintLinker() {
+    var data;
+    try { data = window.google_tag_data; } catch (_) { return ""; }
+    if (!data || typeof data !== "object") return "";
+    return mintFromGl(data) || mintFromGlBridge(data);
   }
 
   // The `_gl` of the current URL, else of the landing URL, else a minted one. The surface that

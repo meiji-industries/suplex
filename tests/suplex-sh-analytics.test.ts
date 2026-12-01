@@ -120,8 +120,10 @@ test("the real SDK on a suplex.sh page sends the page and session entry URL with
 });
 
 test("a consented suplex.sh page never asks the Google tag for a _gl", async () => {
-  const decorate = vi.fn((url: string) => `${url}?_gl=1*mint`);
-  const window = page({ url: "https://suplex.sh/start?gclid=abc", stored: "granted", gtag: { gl: { decorate } } });
+  const decorate = vi.fn((url: string) => `${url}?_gl=1*mint*_ga*MTIz`);
+  const bridge = vi.fn((_values: unknown, url: string) => `${url}?_gl=1*brg*_ga*MTIz`);
+  const decorators = [{ callback: () => ({ _ga: "GA1.1.123" }), domains: ["suplex.sh"], fragment: false, forms: false }];
+  const window = page({ url: "https://suplex.sh/start?gclid=abc", stored: "granted", gtag: { gl: { decorate, decorators }, glBridge: { decorate: bridge } } });
   const win = window as unknown as HostedWindow & { SuplexAnalytics: { grantConsent(): void } };
   win.SuplexAnalytics.grantConsent();
   const link = window.document.createElement("a");
@@ -132,6 +134,7 @@ test("a consented suplex.sh page never asks the Google tag for a _gl", async () 
   expect(link.getAttribute("href")).toBe("https://suplex.sh/download?platform=macos-arm64");
   expect(window.document.querySelector("#download")!.getAttribute("href")).toBe("/download?platform=macos-arm64&visitor=x");
   expect(decorate).not.toHaveBeenCalled();
+  expect(bridge).not.toHaveBeenCalled();
   window.close();
 });
 

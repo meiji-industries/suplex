@@ -380,14 +380,25 @@ does not have to accept again. It adds:
   value, else the first touch. A referrer-only last touch falls back to the
   first touch.
 - `_gl`, from the page URL when links are decorated, or else from the landing
-  URL. When neither URL has one, the script asks the Google tag for one: it
-  calls `window.google_tag_data.gl.decorate("https://suplex.sh/")` and reads
-  only the `_gl` of the result (a URL string, or an element with an `href`). It
-  sends no page query to the Google tag. It keeps the value in memory and asks
-  again only when it has no value, such as when the Google tag was not ready or
-  returned no `_gl`. A `_gl` that the page URL gets later is used instead. A
-  missing or failing Google tag, or a value over 512 characters, gives no
-  `_gl`. Only the website asks; the suplex.sh configuration changes no link and
+  URL. When neither URL has one, the script asks the Google tag for one, from
+  two sources in this order:
+  1. `window.google_tag_data.gl.decorate("https://suplex.sh/")`.
+  2. `window.google_tag_data.glBridge.decorate(values, "https://suplex.sh/",
+     useFragment)`. The Google tag's linker code makes `values` from the
+     callbacks of its linker decorators (`google_tag_data.gl.decorators`) whose
+     domains match `suplex.sh`. The script calls those callbacks and gives
+     their result to `glBridge` without reading it. A fragment decorator sets
+     `useFragment`. Without a matching decorator, the script does not call
+     `glBridge`.
+
+  Both are undocumented Google tag internals that Google can change. The
+  script reads only the `_gl` of the result (a URL string, or an object with an
+  `href`, in the query or the fragment). It uses the value only when it has a
+  payload (`1*<hash>*<payload>`) and has at most 512 characters. It sends no
+  page URL, page query, or page element to the Google tag. It keeps the value
+  in memory and asks again only when it has no value, such as when the Google
+  tag was not ready or returned no usable `_gl`. A `_gl` that the page URL
+  gets later is used instead. A missing or failing Google tag gives no `_gl`. Only the website asks; the suplex.sh configuration changes no link and
   never asks. The script reads `_gl` before a click, never in the click
   handler.
 - `visitor`, the visitor's PostHog distinct ID, when it matches

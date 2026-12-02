@@ -201,6 +201,21 @@ impl Bridge {
                 )
                 .await
             }
+            "suplex_update_project_delivery_defaults" => {
+                let (project_id, body) =
+                    super::project_delivery_defaults_arguments(args).map_err(invalid)?;
+                let body = serde_json::to_value(body).map_err(|error| error.to_string())?;
+                self.request(
+                    Method::PATCH,
+                    &format!(
+                        "/api/agent/projects/{}/delivery-defaults",
+                        encode(&project_id)
+                    ),
+                    Some(body),
+                    &[],
+                )
+                .await
+            }
             "suplex_list_tasks" => {
                 let parsed = super::list_arguments(args).map_err(invalid)?;
                 let mut fields = serde_json::to_value(&parsed)
@@ -825,6 +840,56 @@ mod tests {
                 json!("rootProfileId"),
                 json!("profile_native_worker")
             )
+        );
+
+        let defaults_write = json!({
+            "projectId": "project_api",
+            "updatedAt": written["body"]["updatedAt"],
+            "idempotencyKey": "bridge-delivery-defaults-1",
+            "runProjectTests": false
+        });
+        let defaults_denied = call(
+            "suplex_update_project_delivery_defaults",
+            defaults_write.clone(),
+        )
+        .await;
+        assert_eq!(
+            (
+                defaults_denied["status"].clone(),
+                defaults_denied["body"]["code"].clone()
+            ),
+            (
+                json!(404),
+                json!("project_delivery_defaults_grant_required")
+            )
+        );
+        agent.server.state.with_database(|database| {
+            database
+                .connection()
+                .execute(
+                    "UPDATE suplex_external_agents SET project_delivery_defaults_granted_at = ?1 WHERE id = ?2",
+                    rusqlite::params![chrono::Utc::now().to_rfc3339(), agent.agent_id],
+                )
+                .unwrap();
+        });
+        let defaults_written = call(
+            "suplex_update_project_delivery_defaults",
+            defaults_write.clone(),
+        )
+        .await;
+        assert_eq!(defaults_written["status"], 200, "{defaults_written}");
+        assert_eq!(
+            defaults_written["body"]["deliveryDefaults"]["runProjectTests"],
+            false
+        );
+        assert_eq!(
+            call("suplex_update_project_delivery_defaults", defaults_write).await,
+            defaults_written
+        );
+        let refreshed_me = call("suplex_whoami", json!({})).await;
+        assert_eq!(
+            refreshed_me["body"]["projects"][0]["deliveryDefaults"]["runProjectTests"],
+            false
         );
     }
 

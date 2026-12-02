@@ -183,6 +183,13 @@ class SuplexClient:
         payload["idempotencyKey"] = key or idempotency_key(f"project-agents:{project_id}", payload)
         return self.call("PATCH", f"/api/agent/projects/{urllib.parse.quote(project_id, safe='')}/agents", payload)
 
+    def update_project_delivery_defaults(self, project_id: str, updated_at: str, key: str | None = None, **defaults) -> dict:
+        """Change one or more delivery defaults (deliveryTarget, runProjectTests, visualEvidence) of a granted
+        project. Needs the administrator's project delivery defaults grant."""
+        payload = {"updatedAt": updated_at, **defaults}
+        payload["idempotencyKey"] = key or idempotency_key(f"project-delivery-defaults:{project_id}", payload)
+        return self.call("PATCH", f"/api/agent/projects/{urllib.parse.quote(project_id, safe='')}/delivery-defaults", payload)
+
     def list_tasks(self, **query) -> dict:
         search = urllib.parse.urlencode({key: value for key, value in query.items() if value is not None})
         return self.call("GET", f"/api/agent/tasks?{search}" if search else "/api/agent/tasks")
@@ -480,6 +487,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--worker-profile")
     sub.add_argument("--alt-profile")
     sub.add_argument("--key", help="idempotency key; derived from the request when omitted")
+    sub = commands.add_parser("project-delivery-defaults", help="change a project's delivery defaults")
+    sub.add_argument("project")
+    sub.add_argument("--updated-at", required=True, help="the project's updatedAt from whoami")
+    sub.add_argument("--delivery-target", choices=("local_worktree", "remote_branch", "pull_request_draft", "pull_request_ready", "merged"))
+    tests_group = sub.add_mutually_exclusive_group()
+    tests_group.add_argument("--run-project-tests", dest="run_project_tests", action="store_const", const=True, default=None)
+    tests_group.add_argument("--no-run-project-tests", dest="run_project_tests", action="store_const", const=False)
+    sub.add_argument("--visual-evidence", choices=("off", "capture", "required"))
+    sub.add_argument("--key", help="idempotency key; derived from the request when omitted")
 
     tasks = commands.add_parser("tasks", help="read, create, change, and command tasks").add_subparsers(dest="action", metavar="ACTION", required=True, parser_class=_Parser)
     sub = tasks.add_parser("list", help="list tasks in granted projects")
@@ -609,6 +625,11 @@ def dispatch(client: SuplexClient, args: argparse.Namespace, stdin=None):
         if not profiles:
             raise _UsageError("give at least one of --root-profile, --worker-profile, or --alt-profile")
         return client.update_project_agents(args.project, args.updated_at, key=args.key, **profiles)
+    if command == "project-delivery-defaults":
+        defaults = _set({}, deliveryTarget=args.delivery_target, runProjectTests=args.run_project_tests, visualEvidence=args.visual_evidence)
+        if not defaults:
+            raise _UsageError("give at least one of --delivery-target, --run-project-tests/--no-run-project-tests, or --visual-evidence")
+        return client.update_project_delivery_defaults(args.project, args.updated_at, key=args.key, **defaults)
 
     if command == "tasks":
         if action == "list":
@@ -751,6 +772,7 @@ def _self_check() -> None:
     client.get_task_session_history("t 1", "s/1", before="m")
     client.list_profiles(role="worker", project_id="p 1")
     client.update_project_agents("p/1", "2026-01-01T00:00:00.000Z", key="k", rootProfileId="r")
+    client.update_project_delivery_defaults("p/1", "2026-01-01T00:00:00.000Z", key="k", runProjectTests=False)
     client.get_system_health()
     client.update_status()
     client.update_status(check=True)
@@ -762,6 +784,7 @@ def _self_check() -> None:
         ("GET", "/api/agent/tasks/t%201/sessions/s%2F1/history?before=m"),
         ("GET", "/api/agent/profiles?includeArchived=false&role=worker&projectId=p+1"),
         ("PATCH", "/api/agent/projects/p%2F1/agents"),
+        ("PATCH", "/api/agent/projects/p%2F1/delivery-defaults"),
         ("GET", "/api/agent/health"),
         ("GET", "/api/agent/update"),
         ("GET", "/api/agent/update?check=true"),
@@ -823,6 +846,8 @@ def _self_check() -> None:
         (["profiles", "--role", "root"], "GET", "/api/agent/profiles?includeArchived=false&role=root", None),
         (["project-agents", "p1", "--updated-at", "u1", "--worker-profile", "w1", "--key", "k"], "PATCH", "/api/agent/projects/p1/agents",
          {"updatedAt": "u1", "workerProfileId": "w1", "idempotencyKey": "k"}),
+        (["project-delivery-defaults", "p1", "--updated-at", "u1", "--no-run-project-tests", "--visual-evidence", "capture", "--key", "k"], "PATCH", "/api/agent/projects/p1/delivery-defaults",
+         {"updatedAt": "u1", "runProjectTests": False, "visualEvidence": "capture", "idempotencyKey": "k"}),
         (["tasks", "list", "--project", "p1", "--limit", "5", "--query", "filter=failed_checks"], "GET", "/api/agent/tasks?filter=failed_checks&projectId=p1&limit=5", None),
         (["tasks", "get", "t 1"], "GET", "/api/agent/tasks/t%201", None),
         (["tasks", "create", "--project", "p1", "--title", "Add search", "--description-file", "-", "--depends-on", "t0", "--key", "k"], "POST", "/api/agent/tasks",

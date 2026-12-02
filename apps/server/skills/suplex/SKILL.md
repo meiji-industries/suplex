@@ -17,7 +17,8 @@ Use the first transport that is available. All three speak the same API:
    `suplex_list_templates`, `suplex_list_profiles`, `suplex_list_tasks`,
    `suplex_get_task`, `suplex_get_task_delivery`, `suplex_create_task`,
    `suplex_update_task`, `suplex_update_project_agents`,
-   `suplex_set_task_dependencies`, `suplex_command_task`, `suplex_list_moves`,
+   `suplex_update_project_delivery_defaults`, `suplex_set_task_dependencies`,
+   `suplex_command_task`, `suplex_list_moves`,
    `suplex_get_move`, `suplex_create_move`, `suplex_update_move`,
    `suplex_delete_move`, `suplex_archive_move`, `suplex_unarchive_move`,
    `suplex_start_move`, `suplex_list_move_runs`,
@@ -505,6 +506,23 @@ profile returns `422` with `field`, `value`, and `reason`.
 ```python
 project = next(p for p in client.whoami()["projects"] if p["id"] == project_id)
 client.update_project_agents(project_id, project["updatedAt"], workerProfileId=worker["id"])
+```
+
+### Change a project's delivery defaults
+
+`suplex_update_project_delivery_defaults`
+(`PATCH /api/agent/projects/{projectId}/delivery-defaults`) changes one or more
+of `deliveryTarget`, `runProjectTests`, and `visualEvidence`. Omitted fields keep
+their stored values. New tasks inherit these defaults when the request, template,
+and workflow leave them unset; existing tasks keep their settings. It needs the
+administrator grant **Change project delivery defaults**; `suplex_whoami` reports
+it as `projectDeliveryDefaultsGrant`. Without it, Suplex returns
+`404 project_delivery_defaults_grant_required`. Send the project's `updatedAt`
+from `suplex_whoami`. A stale value returns `412 revision_stale`.
+
+```python
+project = next(p for p in client.whoami()["projects"] if p["id"] == project_id)
+client.update_project_delivery_defaults(project_id, project["updatedAt"], runProjectTests=False)
 ```
 
 ## Reading approval, blocked, waiting_human, and stale answers

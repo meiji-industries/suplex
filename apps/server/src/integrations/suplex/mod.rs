@@ -128,6 +128,13 @@ pub fn project_agents_arguments(
         .map(|tool| (tool.project_id, tool.body))
 }
 
+pub fn project_delivery_defaults_arguments(
+    fields: &Map<String, Value>,
+) -> Result<(String, agent_api::ProjectDeliveryDefaultsBody), InvalidArguments> {
+    parsed::<agent_api::ProjectTool<agent_api::ProjectDeliveryDefaultsBody>>(fields)
+        .map(|tool| (tool.project_id, tool.body))
+}
+
 pub fn update_status_arguments(
     fields: &Map<String, Value>,
 ) -> Result<agent_api::AgentUpdateQuery, InvalidArguments> {
@@ -249,6 +256,7 @@ mod tests {
                 "suplex_create_task",
                 "suplex_update_task",
                 "suplex_update_project_agents",
+                "suplex_update_project_delivery_defaults",
                 "suplex_set_task_dependencies",
                 "suplex_command_task",
                 "suplex_list_moves",

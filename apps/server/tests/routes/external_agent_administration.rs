@@ -479,4 +479,38 @@ pub(crate) mod tests {
         assert_eq!(me(&server, &headers).await["projectAgentsGrant"], false);
         assert_eq!(server.send(reqwest::Method::PUT, &format!("/api/admin/external-agents/{id}/project-agents-grant"), Some(server.member_cookie.as_str()), Some(json!({"granted":true}))).await.0, 404);
     }
+
+    #[tokio::test]
+    async fn administrators_toggle_project_delivery_defaults_grants_for_paired_agents() {
+        let server = server(None).await;
+        let admin = Some(server.admin_cookie.as_str());
+        let (_, created) = server.send(reqwest::Method::POST, "/api/admin/external-agents", admin, Some(json!({"name":"Project delivery defaults agent","companyId":"company_api","projectIds":["project_api"]}))).await;
+        assert!(created["agent"]["projectDeliveryDefaultsGrantedAt"].is_null());
+        let id = created["agent"]["id"].as_str().unwrap();
+        let (_, paired) = server.send(reqwest::Method::POST, "/api/agent/pairing/exchange", None, Some(json!({"pairingCode":created["pairingCode"],"profileId":"project-delivery-defaults"}))).await;
+        let bearer = format!("Bearer {}", paired["credential"].as_str().unwrap());
+        let headers = [("authorization", bearer.as_str())];
+        async fn me(server: &Server, headers: &[(&str, &str)]) -> Value {
+            server.request(reqwest::Method::GET, "/api/agent/me", headers, None).await.json::<Value>().await.unwrap()
+        }
+        let write = |token: Value| json!({"updatedAt": token, "idempotencyKey": "admin-defaults-grant-1", "runProjectTests": false});
+        let identity = me(&server, &headers).await;
+        assert_eq!(identity["projectDeliveryDefaultsGrant"], false);
+        assert_eq!(identity["capabilities"]["projectDeliveryDefaults"], false);
+        let token = identity["projects"][0]["updatedAt"].clone();
+        assert_eq!(server.request(reqwest::Method::PATCH, "/api/agent/projects/project_api/delivery-defaults", &headers, Some(write(token.clone()))).await.status(), 404);
+        let (status, granted) = server.send(reqwest::Method::PUT, &format!("/api/admin/external-agents/{id}/project-delivery-defaults-grant"), admin, Some(json!({"granted":true}))).await;
+        assert_eq!(status, 200);
+        assert!(granted["agent"]["projectDeliveryDefaultsGrantedAt"].is_string());
+        assert!(granted["agent"]["projectDeliveryDefaultsGrantedByUserId"].is_string());
+        let refreshed = me(&server, &headers).await;
+        assert_eq!(refreshed["projectDeliveryDefaultsGrant"], true);
+        assert_eq!(refreshed["capabilities"]["projectDeliveryDefaults"], true);
+        assert_eq!(server.request(reqwest::Method::PATCH, "/api/agent/projects/project_api/delivery-defaults", &headers, Some(write(token))).await.status(), 200);
+        let (status, revoked) = server.send(reqwest::Method::PUT, &format!("/api/admin/external-agents/{id}/project-delivery-defaults-grant"), admin, Some(json!({"granted":false}))).await;
+        assert_eq!(status, 200);
+        assert!(revoked["agent"]["projectDeliveryDefaultsGrantedAt"].is_null());
+        assert_eq!(me(&server, &headers).await["projectDeliveryDefaultsGrant"], false);
+        assert_eq!(server.send(reqwest::Method::PUT, &format!("/api/admin/external-agents/{id}/project-delivery-defaults-grant"), Some(server.member_cookie.as_str()), Some(json!({"granted":true}))).await.0, 404);
+    }
 }

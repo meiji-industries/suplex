@@ -2,7 +2,7 @@ import { readJsonUnchecked } from "../../lib/api.js";
 import { copyToClipboard } from "../../lib/clipboard.js";
 import type { ApiExternalAgent } from "../../shell/view-shared.js";
 import { externalAgentSetupInstructions } from "./external-agent-setup-instructions.js";
-import { replaceExternalAgentProjects, revokeExternalAgent as revokeAgent, setExternalAgentAnswerGrant, setExternalAgentApplyUpdateGrant, setExternalAgentMovesGrant, setExternalAgentProjectAgentsGrant, setExternalAgentSystemHealthGrant, setExternalAgentTranscriptsGrant } from "./external-agent-api.js";
+import { replaceExternalAgentProjects, revokeExternalAgent as revokeAgent, setExternalAgentAnswerGrant, setExternalAgentApplyUpdateGrant, setExternalAgentMovesGrant, setExternalAgentProjectAgentsGrant, setExternalAgentProjectDeliveryDefaultsGrant, setExternalAgentSystemHealthGrant, setExternalAgentTranscriptsGrant } from "./external-agent-api.js";
 import type { Dispatch, SetStateAction } from "react";
 
 type PairingCode = {
@@ -197,6 +197,14 @@ export function createExternalAgentActions({
       setError("Unable to update project agents permission");
     }
   };
+  const setProjectDeliveryDefaultsGrant = async (agent: ApiExternalAgent, granted: boolean): Promise<void> => {
+    try {
+      await setExternalAgentProjectDeliveryDefaultsGrant(agent.id, granted);
+      await reload();
+    } catch {
+      setError("Unable to update project delivery defaults permission");
+    }
+  };
   const setSystemHealthGrant = async (agent: ApiExternalAgent, granted: boolean): Promise<void> => {
     try {
       await setExternalAgentSystemHealthGrant(agent.id, granted);
@@ -246,6 +254,7 @@ export function createExternalAgentActions({
     setMovesGrant,
     setTranscriptsGrant,
     setProjectAgentsGrant,
+    setProjectDeliveryDefaultsGrant,
     setSystemHealthGrant,
     setApplyUpdateGrant,
     copyPairingCode,

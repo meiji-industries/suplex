@@ -27,6 +27,11 @@ export function setExternalAgentProjectAgentsGrant(agentId: string, granted: boo
   return readJsonUnchecked<ExternalAgentResult>(`${agentPath(agentId)}/project-agents-grant`, { method: "PUT", body: JSON.stringify({ granted }) });
 }
 
+/** Let the agent change its projects' delivery defaults, or stop it. */
+export function setExternalAgentProjectDeliveryDefaultsGrant(agentId: string, granted: boolean): Promise<ExternalAgentResult> {
+  return readJsonUnchecked<ExternalAgentResult>(`${agentPath(agentId)}/project-delivery-defaults-grant`, { method: "PUT", body: JSON.stringify({ granted }) });
+}
+
 /** Let the agent read the host health snapshot, or stop it. */
 export function setExternalAgentSystemHealthGrant(agentId: string, granted: boolean): Promise<ExternalAgentResult> {
   return readJsonUnchecked<ExternalAgentResult>(`${agentPath(agentId)}/system-health-grant`, { method: "PUT", body: JSON.stringify({ granted }) });

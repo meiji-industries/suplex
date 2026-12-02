@@ -64,7 +64,7 @@ pub(crate) fn body_failure(status_code: StatusCode, runtime: bool) -> Response {
 
 /// `agentApiTaskFailureCode`: the runtime code for a task failure.
 fn runtime_task_code(status_code: u16, code: &str, message: &str) -> &'static str {
-    const PASSED: [&str; 35] = [
+    const PASSED: [&str; 36] = [
         "cursor_invalid",
         "native_session_unavailable",
         "project_not_found",
@@ -88,6 +88,7 @@ fn runtime_task_code(status_code: u16, code: &str, message: &str) -> &'static st
         "moves_grant_required",
         "transcripts_grant_required",
         "project_agents_grant_required",
+        "project_delivery_defaults_grant_required",
         "system_health_grant_required",
         "apply_update_grant_required",
         "update_apply_unavailable",
@@ -102,7 +103,10 @@ fn runtime_task_code(status_code: u16, code: &str, message: &str) -> &'static st
         "move_archived",
     ];
     // The grant code is the same for every project, so it names no project.
-    if status_code == 404 && code != "project_agents_grant_required" {
+    if status_code == 404
+        && code != "project_agents_grant_required"
+        && code != "project_delivery_defaults_grant_required"
+    {
         return "not_found";
     }
     if message == "This idempotency key belongs to a different request" {

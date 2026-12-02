@@ -1,6 +1,9 @@
 //! Agent API request contracts.
 
-use crate::tasks::control::{DeliveryTarget, SessionKind, TaskStatus};
+use crate::tasks::{
+    control::{DeliveryTarget, SessionKind, TaskStatus},
+    response::VisualEvidence,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -268,6 +271,21 @@ pub struct ProjectAgentsBody {
     pub worker_profile_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alt_profile_id: Option<String>,
+}
+
+/// `PATCH /api/agent/projects/{projectId}/delivery-defaults`: the partial
+/// defaults to change. `updatedAt` is the project's current concurrency token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDeliveryDefaultsBody {
+    pub updated_at: String,
+    pub idempotency_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery_target: Option<DeliveryTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_project_tests: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visual_evidence: Option<VisualEvidence>,
 }
 
 /// `GET /api/agent/update`: `check` asks the owning system for the latest
@@ -661,6 +679,39 @@ impl Contract for ProjectAgentsBody {
 impl Contract for ProjectTool<ProjectAgentsBody> {
     fn schema(input: Option<&Value>) -> ContractResult<Value> {
         project_agents_fields(Fields::new(input)?.req("projectId", text(1, 128)))
+    }
+}
+
+const PROJECT_DELIVERY_DEFAULT_FIELDS: [&str; 3] =
+    ["deliveryTarget", "runProjectTests", "visualEvidence"];
+
+fn project_delivery_defaults_fields(fields: Fields) -> ContractResult<Value> {
+    let mut fields = fields
+        .req("updatedAt", text(1, 64))
+        .req("idempotencyKey", trimmed(1, 128))
+        .opt("deliveryTarget", choice::<DeliveryTarget>)
+        .opt("runProjectTests", flag)
+        .opt("visualEvidence", one_of(VISUAL_EVIDENCE));
+    fields.strict_keys();
+    if fields.refinable()
+        && PROJECT_DELIVERY_DEFAULT_FIELDS
+            .iter()
+            .all(|name| fields.raw(name).is_none())
+    {
+        fields.fail("custom", ".");
+    }
+    fields.finish()
+}
+
+impl Contract for ProjectDeliveryDefaultsBody {
+    fn schema(input: Option<&Value>) -> ContractResult<Value> {
+        project_delivery_defaults_fields(Fields::new(input)?)
+    }
+}
+
+impl Contract for ProjectTool<ProjectDeliveryDefaultsBody> {
+    fn schema(input: Option<&Value>) -> ContractResult<Value> {
+        project_delivery_defaults_fields(Fields::new(input)?.req("projectId", text(1, 128)))
     }
 }
 

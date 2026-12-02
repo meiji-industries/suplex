@@ -1,7 +1,7 @@
 [
   {
     "name": "suplex_whoami",
-    "description": "Read this paired agent's identity, capabilities, and granted projects with their project delivery defaults in deliveryDefaults and their default agents in rootProfileId, workerProfileId, and altProfileId, with providerPolicy and updatedAt. projectAgentsGrant reports whether suplex_update_project_agents is available. systemHealthGrant reports whether suplex_get_system_health is available. applyUpdateGrant reports whether suplex_apply_update is available. agentTaskPolicy is a deprecated alias of deliveryDefaults with the same shape. taskCommands lists exactly the lifecycle commands accepted by suplex_command_task. autonomousCommands also includes task creation and, when enabled, runtime delivery commands. MCP exposes task lifecycle commands only. It does not expose runtime delivery or merge commands. A paired agent can answer a task's Coordinator question with answer_human_question only after an administrator lets it answer on their behalf. Task limit decisions and command cleanup confirmations stay with a person. Suplex can perform delivery for a task's configured target, including a merge after review, without an agent command.",
+    "description": "Read this paired agent's identity, capabilities, and granted projects with their project delivery defaults in deliveryDefaults and their default agents in rootProfileId, workerProfileId, and altProfileId, with providerPolicy and updatedAt. projectAgentsGrant reports whether suplex_update_project_agents is available. projectDeliveryDefaultsGrant reports whether suplex_update_project_delivery_defaults is available. systemHealthGrant reports whether suplex_get_system_health is available. applyUpdateGrant reports whether suplex_apply_update is available. agentTaskPolicy is a deprecated alias of deliveryDefaults with the same shape. taskCommands lists exactly the lifecycle commands accepted by suplex_command_task. autonomousCommands also includes task creation and, when enabled, runtime delivery commands. MCP exposes task lifecycle commands only. It does not expose runtime delivery or merge commands. A paired agent can answer a task's Coordinator question with answer_human_question only after an administrator lets it answer on their behalf. Task limit decisions and command cleanup confirmations stay with a person. Suplex can perform delivery for a task's configured target, including a merge after review, without an agent command.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -603,6 +603,25 @@
         "updatedAt",
         "idempotencyKey"
       ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "suplex_update_project_delivery_defaults",
+    "description": "Change one or more delivery defaults of a granted project. New tasks use these defaults when their request, template, and workflow leave a value unspecified; existing tasks keep their settings. It needs the administrator's project delivery defaults grant: suplex_whoami reports it as projectDeliveryDefaultsGrant. Send the project's updatedAt from suplex_whoami or the last write. A stale updatedAt is refused with revision_stale. The same idempotencyKey and arguments return the first result without a second write.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "projectId": {"type": "string", "minLength": 1, "maxLength": 128},
+        "updatedAt": {"type": "string", "minLength": 1, "maxLength": 64},
+        "idempotencyKey": {"type": "string", "minLength": 1, "maxLength": 128},
+        "deliveryTarget": {"type": "string", "enum": ["local_worktree", "remote_branch", "pull_request_draft", "pull_request_ready", "merged"]},
+        "runProjectTests": {"type": "boolean"},
+        "visualEvidence": {"type": "string", "enum": ["off", "capture", "required"]}
+      },
+      "required": ["projectId", "updatedAt", "idempotencyKey"],
+      "minProperties": 4,
       "additionalProperties": false
     }
   },

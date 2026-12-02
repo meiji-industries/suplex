@@ -588,6 +588,26 @@ providerPolicy, updatedAt }` with the new `updatedAt`.
   writes nothing. A different body returns `409 idempotency_conflict`.
 - A write records the audit event `project_updated` with the agent as actor.
 
+## Changing a project's delivery defaults
+
+`PATCH /api/agent/projects/:projectId/delivery-defaults` changes one or more
+of `deliveryTarget`, `runProjectTests`, and `visualEvidence`. It needs
+the administrator grant **Change project delivery defaults**, which is separate
+from all existing grants. `GET /api/agent/me` reports
+`projectDeliveryDefaultsGrant`; capabilities reports
+`projectDeliveryDefaults` and lists `update_project_delivery_defaults` when
+the grant is on. A missing grant returns
+`404 project_delivery_defaults_grant_required`; a project outside the pairing
+grant is concealed with `404 not_found`.
+
+The body takes the project's `updatedAt`, an `idempotencyKey`, and at least
+one delivery-default field. Omitted fields retain their stored values. The
+response is `{ projectId, deliveryDefaults, updatedAt }`. A stale revision
+returns `412 revision_stale`, and a repeated key returns the first result
+unless its body differs, in which case it returns `409 idempotency_conflict`.
+New tasks continue to use the existing request, template, workflow, then
+project precedence; existing tasks retain their stored settings.
+
 ## Creating a task
 
 `POST /api/agent/tasks` creates a backlog task. Send `"queue": true` to queue

@@ -10,7 +10,10 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::{
-    http::contracts::typed::agent_api::{ProfileListQuery, ProjectAgentsBody},
+    http::contracts::typed::{
+        agent_api::{ProfileListQuery, ProjectAgentsBody, ProjectDeliveryDefaultsBody},
+        projects::ProjectDeliveryDefaults,
+    },
     identity::external_agents::Principal,
     platform::database::{DatabaseResult, SuplexDatabase},
     profiles::{
@@ -77,6 +80,27 @@ pub struct AgentProjectAgents {
     pub alt_profile_id: String,
     pub provider_policy: Option<ProjectProviderPolicy>,
     pub updated_at: String,
+}
+
+/// The delivery defaults of a granted project. `updatedAt` is the concurrency
+/// token of `PATCH /api/agent/projects/{projectId}/delivery-defaults`.
+#[derive(serde::Serialize, serde::Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AgentProjectDeliveryDefaults {
+    pub project_id: String,
+    pub delivery_defaults: ProjectDeliveryDefaults,
+    pub updated_at: String,
+}
+
+impl From<&Project> for AgentProjectDeliveryDefaults {
+    fn from(project: &Project) -> Self {
+        Self {
+            project_id: project.id.clone(),
+            delivery_defaults: project.delivery_defaults,
+            updated_at: project.updated_at.clone(),
+        }
+    }
 }
 
 impl From<&Project> for AgentProjectAgents {
@@ -238,6 +262,30 @@ fn require_project_agents_grant(
     ))
 }
 
+/// The administrator's delivery-defaults grant, as stored now. It is separate
+/// from every other project and task grant.
+fn require_project_delivery_defaults_grant(
+    database: &SuplexDatabase,
+    principal: &Principal,
+) -> DatabaseResult<()> {
+    let granted: Option<bool> = database
+        .connection()
+        .query_row(
+            "SELECT project_delivery_defaults_granted_at IS NOT NULL FROM suplex_external_agents WHERE id = ?1 AND company_id = ?2 AND status = 'paired' AND revoked_at IS NULL",
+            params![principal.agent_id, principal.company_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if granted == Some(true) {
+        return Ok(());
+    }
+    Err(fail(
+        "Not found. An administrator must turn on \"Change project delivery defaults\" for this agent in its actions on the Agents page.",
+        404,
+        "project_delivery_defaults_grant_required",
+    ))
+}
+
 /// A Project > Agents refusal as the field, value, and reason of the agent API.
 fn field_failure(
     error: Box<dyn std::error::Error + Send + Sync>,
@@ -359,6 +407,65 @@ pub fn update_project_agents(
                 js_json::stringify(&result),
                 rfc3339_millis(now)
             ],
+        )?;
+        Ok(result)
+    })
+}
+
+/// `PATCH /api/agent/projects/{projectId}/delivery-defaults`: partial Project
+/// Settings defaults with the same grant, revision, and idempotency behavior as
+/// the project agents write.
+pub fn update_project_delivery_defaults(
+    database: &mut SuplexDatabase,
+    principal: &Principal,
+    project_id: &str,
+    body: &ProjectDeliveryDefaultsBody,
+) -> DatabaseResult<Value> {
+    require_project_delivery_defaults_grant(database, principal)?;
+    require_scope(
+        database,
+        principal,
+        &principal.company_id,
+        project_id,
+        true,
+        None,
+    )?;
+    let hash = sha256_hex(js_json::stringify(
+        &json!({"projectId": project_id, "body": serde_json::to_value(body)?}),
+    ));
+    let now = Utc::now();
+    database.transaction(true, |database| {
+        let stored: Option<(String, String)> = database.connection().query_row(
+            "SELECT request_hash, result_json FROM suplex_external_agent_project_delivery_default_receipts WHERE agent_id = ?1 AND project_id = ?2 AND idempotency_key = ?3",
+            params![principal.agent_id, project_id, body.idempotency_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        if let Some((stored_hash, result)) = stored {
+            if stored_hash != hash {
+                return Err(fail("This idempotency key belongs to a different request", 409, "idempotency_conflict"));
+            }
+            return Ok(serde_json::from_str(&result)?);
+        }
+        let before = projects::get_in_company(database, &principal.company_id, project_id)?;
+        let defaults = ProjectDeliveryDefaults {
+            delivery_target: body.delivery_target.unwrap_or(before.delivery_defaults.delivery_target),
+            run_project_tests: body.run_project_tests.unwrap_or(before.delivery_defaults.run_project_tests),
+            visual_evidence: body.visual_evidence.unwrap_or(before.delivery_defaults.visual_evidence),
+        };
+        let written = projects::set_delivery_defaults_from_agent(
+            database, &principal.agent_id, &principal.company_id, project_id, &defaults,
+            &body.updated_at, now,
+        )?;
+        let Some(project) = written else {
+            return Err(fail_with(
+                "Project revision is stale. Read the project again and send its updatedAt.",
+                412, "revision_stale", json!({"updatedAt": before.updated_at}),
+            ));
+        };
+        let result = serde_json::to_value(AgentProjectDeliveryDefaults::from(&project))?;
+        database.connection().execute(
+            "INSERT INTO suplex_external_agent_project_delivery_default_receipts (agent_id, project_id, idempotency_key, request_hash, result_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![principal.agent_id, project_id, body.idempotency_key, hash, js_json::stringify(&result), rfc3339_millis(now)],
         )?;
         Ok(result)
     })

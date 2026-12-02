@@ -59,6 +59,8 @@ pub struct Principal {
     pub transcripts_grant: bool,
     /// Read from the database on every request. A project write checks it again.
     pub project_agents_grant: bool,
+    /// Read from the database on every request. A defaults write checks it again.
+    pub project_delivery_defaults_grant: bool,
     /// Read from the database on every request, so revocation applies immediately.
     pub system_health_grant: bool,
     /// Read from the database on every request. The apply command checks it again.
@@ -108,6 +110,8 @@ pub struct AdminAgent {
     pub transcripts_granted_at: Option<String>,
     pub project_agents_granted_by_user_id: Option<String>,
     pub project_agents_granted_at: Option<String>,
+    pub project_delivery_defaults_granted_by_user_id: Option<String>,
+    pub project_delivery_defaults_granted_at: Option<String>,
     pub system_health_granted_by_user_id: Option<String>,
     pub system_health_granted_at: Option<String>,
     pub apply_update_granted_by_user_id: Option<String>,
@@ -417,7 +421,7 @@ const ADMIN_COLUMNS: &str = "SELECT e.id, ag.name, ag.avatar_seed, e.company_id,
     e.paired_at, \
     (SELECT c.created_at FROM suplex_external_agent_credentials c WHERE c.agent_id = e.id AND c.revoked_at IS NULL ORDER BY c.created_at DESC LIMIT 1) AS credential_created_at, \
     CASE WHEN EXISTS (SELECT 1 FROM suplex_oauth_grants og WHERE og.agent_id = e.id) THEN 'oauth' ELSE 'credential' END AS connection_kind, \
-    e.last_used_at, e.revoked_at, e.created_at, e.updated_at, e.answer_granted_by_user_id, e.answer_granted_at, e.moves_granted_by_user_id, e.moves_granted_at, e.transcripts_granted_by_user_id, e.transcripts_granted_at, e.project_agents_granted_by_user_id, e.project_agents_granted_at, e.system_health_granted_by_user_id, e.system_health_granted_at, e.apply_update_granted_by_user_id, e.apply_update_granted_at \
+    e.last_used_at, e.revoked_at, e.created_at, e.updated_at, e.answer_granted_by_user_id, e.answer_granted_at, e.moves_granted_by_user_id, e.moves_granted_at, e.transcripts_granted_by_user_id, e.transcripts_granted_at, e.project_agents_granted_by_user_id, e.project_agents_granted_at, e.project_delivery_defaults_granted_by_user_id, e.project_delivery_defaults_granted_at, e.system_health_granted_by_user_id, e.system_health_granted_at, e.apply_update_granted_by_user_id, e.apply_update_granted_at \
     FROM suplex_external_agents e JOIN suplex_agents ag ON ag.id = e.id";
 
 fn admin_row(row: &Row<'_>) -> rusqlite::Result<AdminAgent> {
@@ -444,10 +448,12 @@ fn admin_row(row: &Row<'_>) -> rusqlite::Result<AdminAgent> {
         transcripts_granted_at: row.get(19)?,
         project_agents_granted_by_user_id: row.get(20)?,
         project_agents_granted_at: row.get(21)?,
-        system_health_granted_by_user_id: row.get(22)?,
-        system_health_granted_at: row.get(23)?,
-        apply_update_granted_by_user_id: row.get(24)?,
-        apply_update_granted_at: row.get(25)?,
+        project_delivery_defaults_granted_by_user_id: row.get(22)?,
+        project_delivery_defaults_granted_at: row.get(23)?,
+        system_health_granted_by_user_id: row.get(24)?,
+        system_health_granted_at: row.get(25)?,
+        apply_update_granted_by_user_id: row.get(26)?,
+        apply_update_granted_at: row.get(27)?,
         created_at: row.get(12)?,
         updated_at: row.get(13)?,
     })
@@ -717,6 +723,31 @@ pub fn set_project_agents_grant(
     admin_agent(database, agent_id)
 }
 
+/// Let an external agent change the delivery defaults of its granted projects,
+/// or revoke that authority.
+pub fn set_project_delivery_defaults_grant(
+    database: &mut SuplexDatabase,
+    actor_user_id: &str,
+    agent_id: &str,
+    granted: bool,
+    now: DateTime<Utc>,
+) -> DatabaseResult<AdminAgent> {
+    require_admin(database, actor_user_id)?;
+    if !valid_id(agent_id) {
+        return Err(not_found("agent_not_found"));
+    }
+    let stamp = rfc3339_millis(now);
+    database.transaction(false, |database| {
+        let company_id = match agent_state(database, agent_id)? { Some((company_id, status)) if status != ExternalAgentStatus::Revoked => company_id, _ => return Err(not_found("agent_not_found")) };
+        database.connection().execute(
+            "UPDATE suplex_external_agents SET project_delivery_defaults_granted_by_user_id = ?1, project_delivery_defaults_granted_at = ?2, updated_at = ?4 WHERE id = ?3",
+            params![granted.then_some(actor_user_id), granted.then_some(&stamp), agent_id, stamp],
+        )?;
+        audit(database, (Some(actor_user_id), None), "external_agent_project_delivery_defaults_grant_updated", &company_id, metadata(&[("agentId", agent_id), ("projectDeliveryDefaultsGranted", if granted { "true" } else { "false" })]), now)
+    })?;
+    admin_agent(database, agent_id)
+}
+
 /// Let an external agent read the host health snapshot, or revoke that authority.
 pub fn set_system_health_grant(
     database: &mut SuplexDatabase,
@@ -824,21 +855,23 @@ struct StoredGrants {
     moves: bool,
     transcripts: bool,
     project_agents: bool,
+    project_delivery_defaults: bool,
     system_health: bool,
     apply_update: bool,
 }
 
 fn stored_grants(database: &SuplexDatabase, agent_id: &str) -> DatabaseResult<StoredGrants> {
     Ok(database.connection().query_row(
-        "SELECT moves_granted_at IS NOT NULL, transcripts_granted_at IS NOT NULL, project_agents_granted_at IS NOT NULL, system_health_granted_at IS NOT NULL, apply_update_granted_at IS NOT NULL FROM suplex_external_agents WHERE id = ?1",
+        "SELECT moves_granted_at IS NOT NULL, transcripts_granted_at IS NOT NULL, project_agents_granted_at IS NOT NULL, project_delivery_defaults_granted_at IS NOT NULL, system_health_granted_at IS NOT NULL, apply_update_granted_at IS NOT NULL FROM suplex_external_agents WHERE id = ?1",
         [agent_id],
         |row| {
             Ok(StoredGrants {
                 moves: row.get(0)?,
                 transcripts: row.get(1)?,
                 project_agents: row.get(2)?,
-                system_health: row.get(3)?,
-                apply_update: row.get(4)?,
+                project_delivery_defaults: row.get(3)?,
+                system_health: row.get(4)?,
+                apply_update: row.get(5)?,
             })
         },
     )?)
@@ -1049,6 +1082,7 @@ pub fn authenticate(
             moves_grant: stored.moves,
             transcripts_grant: stored.transcripts,
             project_agents_grant: stored.project_agents,
+            project_delivery_defaults_grant: stored.project_delivery_defaults,
             system_health_grant: stored.system_health,
             apply_update_grant: stored.apply_update,
         })
@@ -1139,6 +1173,7 @@ pub fn provision_oauth_agent(
         moves_grant: false,
         transcripts_grant: false,
         project_agents_grant: false,
+        project_delivery_defaults_grant: false,
         system_health_grant: false,
         apply_update_grant: false,
     })
@@ -1180,6 +1215,7 @@ pub fn oauth_principal(
             moves_grant: stored.moves,
             transcripts_grant: stored.transcripts,
             project_agents_grant: stored.project_agents,
+            project_delivery_defaults_grant: stored.project_delivery_defaults,
             system_health_grant: stored.system_health,
             apply_update_grant: stored.apply_update,
         })

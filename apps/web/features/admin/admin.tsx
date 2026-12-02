@@ -185,6 +185,7 @@ export function AdminView(): ReactElement {
     setMovesGrant,
     setTranscriptsGrant,
     setProjectAgentsGrant,
+    setProjectDeliveryDefaultsGrant,
     setSystemHealthGrant,
     setApplyUpdateGrant,
     copyPairingCode,
@@ -365,6 +366,7 @@ export function AdminView(): ReactElement {
               onSetMovesGrant={setMovesGrant}
               onSetTranscriptsGrant={setTranscriptsGrant}
               onSetProjectAgentsGrant={setProjectAgentsGrant}
+              onSetProjectDeliveryDefaultsGrant={setProjectDeliveryDefaultsGrant}
               onSetSystemHealthGrant={setSystemHealthGrant}
               onSetApplyUpdateGrant={setApplyUpdateGrant}
               onRevokeAgent={revokeExternalAgent}

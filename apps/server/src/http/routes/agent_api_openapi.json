@@ -917,6 +917,10 @@
                           "type": "boolean",
                           "description": "True when an administrator lets this agent change the default agents of its projects."
                         },
+                        "projectDeliveryDefaults": {
+                          "type": "boolean",
+                          "description": "True when an administrator lets this agent change the delivery defaults of its projects."
+                        },
                         "applyUpdate": {
                           "type": "boolean",
                           "description": "True when an administrator lets this agent apply Suplex updates to this host."
@@ -930,6 +934,7 @@
                         "merge",
                         "humanDecisions",
                         "projectAgents",
+                        "projectDeliveryDefaults",
                         "applyUpdate"
                       ],
                       "additionalProperties": false
@@ -977,6 +982,7 @@
                           "archive_move_run",
                           "get_task_session_history",
                           "update_project_agents",
+                          "update_project_delivery_defaults",
                           "get_system_health",
                           "apply_update"
                         ]
@@ -2049,6 +2055,38 @@
               }
             }
           }
+        }
+      }
+    },
+    "/api/agent/projects/{projectId}/delivery-defaults": {
+      "patch": {
+        "operationId": "updateAgentApiProjectDeliveryDefaults",
+        "summary": "Change a project's delivery defaults",
+        "description": "Changes one or more delivery defaults. New tasks use these defaults when their request, template, and workflow omit the value; existing tasks keep their settings. Needs the administrator grant Change project delivery defaults, read on each request. updatedAt is the project's updatedAt from GET /api/agent/me or the last write. A different value returns 412 revision_stale with the current updatedAt. A repeated idempotencyKey with the same body returns the first result; a different body returns 409 idempotency_conflict.",
+        "security": [{"AgentApiBearer": []}],
+        "parameters": [{"name": "projectId", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {
+          "updatedAt": {"type": "string", "minLength": 1, "maxLength": 64},
+          "idempotencyKey": {"type": "string", "minLength": 1, "maxLength": 128},
+          "deliveryTarget": {"type": "string", "enum": ["local_worktree", "remote_branch", "pull_request_draft", "pull_request_ready", "merged"]},
+          "runProjectTests": {"type": "boolean"},
+          "visualEvidence": {"type": "string", "enum": ["off", "capture", "required"]}
+        }, "required": ["updatedAt", "idempotencyKey"], "minProperties": 3, "additionalProperties": false}}}},
+        "responses": {
+          "200": {"description": "The project's delivery defaults and new revision", "content": {"application/json": {"schema": {"type": "object", "properties": {
+            "projectId": {"type": "string"},
+            "deliveryDefaults": {"type": "object", "properties": {
+              "deliveryTarget": {"type": "string"},
+              "runProjectTests": {"type": "boolean"},
+              "visualEvidence": {"type": "string"}
+            }, "required": ["deliveryTarget", "runProjectTests", "visualEvidence"], "additionalProperties": false},
+            "updatedAt": {"type": "string"}
+          }, "required": ["projectId", "deliveryDefaults", "updatedAt"], "additionalProperties": false}}}},
+          "400": {"description": "Invalid request"},
+          "401": {"description": "Invalid credential"},
+          "404": {"description": "Grant required or project unavailable"},
+          "409": {"description": "Idempotency conflict"},
+          "412": {"description": "Project revision is stale"}
         }
       }
     },

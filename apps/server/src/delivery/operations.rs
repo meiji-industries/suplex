@@ -2856,6 +2856,8 @@ fn target_reached(
 
 /// The trigger pull request is still the open, same-repository pull request the
 /// dispatch recorded, and ready unless the dispatch admitted a draft.
+/// Retargeting the base branch (such as stacking onto another pull request)
+/// preserves pull request identity; delivery reads the live base from GitHub.
 fn trigger_identity_holds(policy: &DeliveryPolicy, pull: &PullRequestInspection) -> bool {
     let same_repository = |repository: &github_triggers_inspection::Repository| {
         repository.id == policy.repository_id
@@ -2868,7 +2870,6 @@ fn trigger_identity_holds(policy: &DeliveryPolicy, pull: &PullRequestInspection)
         && same_repository(&pull.base_repository)
         && pull.head_repository.as_ref().is_some_and(same_repository)
         && pull.head_branch == policy.head_branch
-        && pull.base_branch == policy.base_branch
 }
 
 /// TypeScript `PullRequestTitleSchema` after trimming.
@@ -3440,6 +3441,19 @@ pub(crate) mod tests {
         assert!(trigger_identity_holds(&policy(true), &pull(false)));
         assert!(!trigger_identity_holds(&policy(false), &pull(true)));
         assert!(trigger_identity_holds(&policy(false), &pull(false)));
+        let retargeted = PullRequestInspection {
+            base_branch: "feature/parent".into(),
+            ..pull(false)
+        };
+        assert!(
+            trigger_identity_holds(&policy(false), &retargeted),
+            "retargeting a pull request base branch (e.g. stacking) preserves PR identity"
+        );
+        let moved_head_branch = PullRequestInspection {
+            head_branch: "other-feature".into(),
+            ..pull(false)
+        };
+        assert!(!trigger_identity_holds(&policy(false), &moved_head_branch));
         let closed = PullRequestInspection {
             state: "closed".into(),
             ..pull(true)
@@ -3516,6 +3530,55 @@ pub(crate) mod tests {
         assert_eq!(
             serde_json::json!(control)["humanQuestion"],
             "The trigger pull request changes a protected path. Review delivery manually."
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn trigger_policy_allows_retargeted_base_branch_for_stacked_pull_requests() {
+        let (directory, operations, task_id, _) = workflow_task("standard");
+        let database = operations.open(OpenMode::ReadWrite).unwrap();
+        let policy = json!({"headSha": "a".repeat(40), "baseSha": "b".repeat(40), "headBranch": "feature", "baseBranch": "main", "protectedPaths": [], "repositoryId": 9, "repositoryName": "owner/repo", "deliveryTarget": "merged"});
+        database
+            .connection()
+            .execute_batch("PRAGMA foreign_keys = OFF")
+            .unwrap();
+        database.connection().execute(
+            "INSERT INTO suplex_github_trigger_dispatches (id, rule_id, company_id, project_id, repository_id, repository_name, pull_request_number, authority_user_id, request_json, policy_json, preset_json, profiles_json, idempotency_key, task_id, created_at, updated_at) VALUES ('dispatch_stacked', 'rule_1', 'company_flow', 'project_flow', 9, 'owner/repo', 7, 'user', '{}', ?1, '{}', '{}', 'key_stacked', ?2, 'now', 'now')",
+            params![policy.to_string(), task_id],
+        ).unwrap();
+        database
+            .connection()
+            .execute(
+                "UPDATE suplex_task_controls SET status = 'active' WHERE task_id = ?1",
+                [&task_id],
+            )
+            .unwrap();
+        drop(database);
+        let side = |branch: &str, sha: char| json!({"ref": branch, "sha": sha.to_string().repeat(40), "repo": {"id": 9, "full_name": "owner/repo"}});
+        let pull = json!({"number": 7, "html_url": "https://github.com/owner/repo/pull/7", "state": "open", "draft": false, "changed_files": 0, "labels": [], "title": "Stacked candidate", "head": side("feature", 'a'), "base": side("feature/parent", 'd')});
+        let github = loopback_github(vec![
+            ("/repos/owner/repo/pulls/7", pull),
+            ("/repos/owner/repo/pulls/7/files?per_page=100&page=1", json!([])),
+        ])
+        .await;
+        let operations = DeliveryOperations::with_github(
+            operations.database_path(),
+            operations.artifact_root(),
+            github,
+        );
+        let control = operations.get(&task_id).unwrap();
+        let (inspected_policy, inspected_pull) = operations
+            .inspect_trigger_policy(&control, None, false)
+            .await
+            .unwrap()
+            .expect("the task carries a trigger policy");
+        assert_eq!(inspected_policy.dispatch_id, "dispatch_stacked");
+        assert_eq!(inspected_pull.base_branch, "feature/parent");
+        assert_eq!(
+            operations.get(&task_id).unwrap().status,
+            crate::tasks::control::TaskStatus::Active,
+            "retargeting a pull request onto another base branch must not move the task to waiting_human"
         );
         std::fs::remove_dir_all(directory).unwrap();
     }

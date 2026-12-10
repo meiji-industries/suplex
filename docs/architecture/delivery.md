@@ -50,6 +50,21 @@ capability checks. It does not provide a universal target-based fence around
 all repository actions. Do not infer such a fence from a target's name or add
 one as a documentation-derived requirement.
 
+## Trigger pull requests
+
+A task from a GitHub trigger delivers to the pull request its dispatch admitted.
+Each push and merge reads that pull request from GitHub. A closed pull request,
+a fork head, another head branch, or a draft the dispatch did not admit asks a
+person. New commits return to the Coordinator as repair work.
+
+A trigger rule admits only pull requests that target the project base branch.
+A person can change the base branch after the task starts, for example to stack
+the pull request on another. Suplex then reads the delivery range against the
+base GitHub reports, and continues to push and review. Only the merge compares
+the base with the admitted one: Suplex does not merge a trigger pull request
+into another branch, and asks a person instead. A person can merge on GitHub or
+set the base branch back, and delivery continues.
+
 ## Merge refusals
 
 `merge_pull_request` sends an exact-head merge to GitHub and reports the answer.

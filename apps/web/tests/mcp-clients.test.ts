@@ -28,7 +28,7 @@ test("Claude Code is first and default, and Codex is second", () => {
 
 test("the catalog lists the common clients in group order", () => {
   expect(MCP_CLIENTS.map((client) => client.label)).toEqual([
-    "Claude Code", "Codex", "Gemini CLI", "Antigravity", "GitHub Copilot CLI", "OpenCode", "Amp", "Goose",
+    "Claude Code", "Codex", "Gemini CLI", "Antigravity CLI", "GitHub Copilot CLI", "OpenCode", "Amp", "Goose",
     "Cursor", "VS Code", "Windsurf (Devin Desktop)", "Zed", "JetBrains AI Assistant", "Cline", "Roo Code", "Kiro",
     "Claude Desktop", "ChatGPT", "Warp",
     "Any MCP client (manual)",
@@ -44,7 +44,7 @@ test("client descriptions follow the 25-word limit for UI descriptions", () => {
 test("command snippets match the documented syntax", () => {
   expect(mcpClient("claude-code").render(mcpUrl)).toBe(`claude mcp add --transport http suplex ${mcpUrl}\nclaude mcp login suplex`);
   expect(mcpClient("codex").render(mcpUrl)).toBe(`codex mcp add suplex --url ${mcpUrl}\ncodex mcp login suplex`);
-  expect(mcpClient("antigravity").render(mcpUrl)).toBe(`agy mcp add suplex ${mcpUrl}`);
+  expect(mcpClient("antigravity").render(mcpUrl)).toBe(`agy mcp add --type http suplex ${mcpUrl}`);
   expect(mcpClient("vscode").render(mcpUrl)).toBe(`code --add-mcp '{"name":"suplex","type":"http","url":"${mcpUrl}"}'`);
   expect(JSON.parse(mcpClient("cline").render(mcpUrl))).toEqual({ mcpServers: { suplex: { type: "streamableHttp", url: mcpUrl } } });
   expect(JSON.parse(mcpClient("windsurf").render(mcpUrl))).toEqual({ mcpServers: { suplex: { serverUrl: mcpUrl } } });

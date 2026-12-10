@@ -120,6 +120,12 @@ fn reconciliation_prompt(
     observed: &Observation,
     abilities: MergeAbilities,
 ) -> String {
+    // GitHub owns the base branch. The captured one is the fallback.
+    let base_branch = observed
+        .base_branch
+        .as_deref()
+        .filter(|branch| crate::projects::git::valid_branch(branch))
+        .unwrap_or(base_branch);
     let state = format!(
         "GitHub reports pull request #{} at head {} with mergeable {}, merge state {}, and {} failing checks.",
         observed.number.map_or("null".into(), |n| n.to_string()),
@@ -995,6 +1001,19 @@ mod tests {
         let prompt = reconciliation_prompt("main", &observed, MergeAbilities::default());
         assert!(prompt.contains("Integrate the current main head"));
         assert!(!prompt.contains("ask_human"));
+    }
+
+    #[test]
+    fn reconciliation_prompt_uses_observed_base_branch() {
+        let mut observed = open_pull();
+        observed.base_branch = Some("feature/parent".into());
+        observed.mergeable = Some("CONFLICTING".into());
+        let prompt = reconciliation_prompt("main", &observed, MergeAbilities::default());
+        assert!(
+            prompt.contains("Integrate the current feature/parent head"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("current main head"), "{prompt}");
     }
 
     #[test]

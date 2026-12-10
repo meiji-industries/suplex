@@ -188,7 +188,11 @@ pub fn derive_task_integration(
                 .and_then(|o| o.number)
                 .or(task.pull_request.as_ref().map(|pull| pull.number)),
             url: observation.and_then(|o| o.url.clone()),
-            target_branch: task.configuration.base_branch.clone(),
+            // GitHub owns the base branch. The captured one is the fallback.
+            target_branch: observation
+                .and_then(|o| o.base_branch.clone())
+                .filter(|branch| crate::projects::git::valid_branch(branch))
+                .unwrap_or_else(|| task.configuration.base_branch.clone()),
             head_sha: observation.and_then(|o| o.head_sha.clone()),
             base_sha: observation.and_then(|o| o.base_sha.clone()),
             mergeable: observation.and_then(|o| o.mergeable.clone()),
@@ -237,8 +241,7 @@ pub fn is_upstream_of(upstream: &TaskResponse, task: &TaskResponse) -> bool {
     task.configuration.base_branch == upstream.configuration.branch
 }
 
-fn merge_commands(task: &TaskResponse) -> Vec<String> {
-    let base = &task.configuration.base_branch;
+fn merge_commands(base: &str) -> Vec<String> {
     vec![
         format!("git fetch origin {base}"),
         format!("git merge origin/{base}"),
@@ -297,7 +300,7 @@ pub fn derive_action_required(
             Agent,
             ActionReason::ConflictingPullRequest,
             "GitHub reports merge conflicts on the pull request. The task owner must merge the base branch and resolve the conflicts.",
-            merge_commands(task),
+            merge_commands(&pull.target_branch),
             false,
         );
     }
@@ -322,7 +325,7 @@ pub fn derive_action_required(
             Agent,
             ActionReason::StaleDelivery,
             "The pull request is behind the base branch. The task owner must update the branch and push the result.",
-            merge_commands(task),
+            merge_commands(&pull.target_branch),
             false,
         );
     }
@@ -533,6 +536,35 @@ pub(crate) mod tests {
                 .reason_code,
             ActionReason::ObservationUnavailable
         );
+    }
+
+    #[test]
+    fn integration_uses_valid_observed_base_branch_and_falls_back_to_captured_base() {
+        let task = task(TaskStatus::Delivered, DeliveryTarget::PullRequestDraft);
+        let check = |base_branch: Option<&str>, expected_base: &str| {
+            let observed = Observation {
+                exists: true,
+                number: Some(7),
+                state: Some("open".into()),
+                is_draft: Some(false),
+                mergeable: Some("CONFLICTING".into()),
+                base_branch: base_branch.map(str::to_owned),
+                ..Observation::default()
+            };
+            let integration = derive_task_integration(&task, Some(&observed), None, "now");
+            assert_eq!(integration.pull_request.target_branch, expected_base);
+            let action = derive_action_required(&task, &integration, None).unwrap();
+            assert_eq!(
+                action.suggested_commands,
+                vec![
+                    format!("git fetch origin {expected_base}"),
+                    format!("git merge origin/{expected_base}"),
+                ]
+            );
+        };
+        check(Some("feature/parent"), "feature/parent");
+        check(None, "main");
+        check(Some("x;id"), "main");
     }
 
     #[test]

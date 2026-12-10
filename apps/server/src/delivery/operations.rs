@@ -2789,11 +2789,13 @@ impl DeliveryOperations {
 
     /// TypeScript `inspectTriggerPolicy`: a GitHub trigger task delivers only
     /// while its captured pull request keeps its identity and open reviewable state.
+    /// `merging` adds the checks of the merge: the admitted base branch and the
+    /// protected paths. A push to a retargeted pull request passes.
     async fn inspect_trigger_policy(
         &self,
         control: &TaskControlRow,
         expected_head: Option<&str>,
-        protected_paths: bool,
+        merging: bool,
     ) -> DatabaseResult<Option<(DeliveryPolicy, PullRequestInspection)>> {
         let task_id = control.task_id.as_str();
         let Some(policy) = github_triggers_dispatches::trigger_delivery_policy(
@@ -2824,7 +2826,20 @@ impl DeliveryOperations {
                 "head_diverged",
             )?);
         }
-        if protected_paths && !pull.matching_paths(&policy.protected_paths).is_empty() {
+        // Concrete harm prevented: a merge into a branch the trigger rule did not admit.
+        // Evidence: the base branch GitHub reports now, against the base branch in the
+        // dispatch, which is a Suplex authorization record.
+        if merging && pull.base_branch != policy.base_branch {
+            return Err(self.trigger_blocked(
+                control,
+                &format!(
+                    "The trigger pull request targets {}, not {}. Suplex merges a trigger pull request only into its admitted base branch. Review delivery manually.",
+                    pull.base_branch, policy.base_branch
+                ),
+                "merge_not_eligible",
+            )?);
+        }
+        if merging && !pull.matching_paths(&policy.protected_paths).is_empty() {
             return Err(self.trigger_blocked(
                 control,
                 "The trigger pull request changes a protected path. Review delivery manually.",
@@ -2856,8 +2871,8 @@ fn target_reached(
 
 /// The trigger pull request is still the open, same-repository pull request the
 /// dispatch recorded, and ready unless the dispatch admitted a draft.
-/// Retargeting the base branch (such as stacking onto another pull request)
-/// preserves pull request identity; delivery reads the live base from GitHub.
+/// A retargeted base branch keeps the pull request identity. The merge checks the
+/// admitted base branch in `inspect_trigger_policy`.
 fn trigger_identity_holds(policy: &DeliveryPolicy, pull: &PullRequestInspection) -> bool {
     let same_repository = |repository: &github_triggers_inspection::Repository| {
         repository.id == policy.repository_id
@@ -3535,7 +3550,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn trigger_policy_allows_retargeted_base_branch_for_stacked_pull_requests() {
+    async fn a_retargeted_trigger_pull_request_passes_a_push_and_asks_a_person_before_a_merge() {
         let (directory, operations, task_id, _) = workflow_task("standard");
         let database = operations.open(OpenMode::ReadWrite).unwrap();
         let policy = json!({"headSha": "a".repeat(40), "baseSha": "b".repeat(40), "headBranch": "feature", "baseBranch": "main", "protectedPaths": [], "repositoryId": 9, "repositoryName": "owner/repo", "deliveryTarget": "merged"});
@@ -3559,7 +3574,10 @@ pub(crate) mod tests {
         let pull = json!({"number": 7, "html_url": "https://github.com/owner/repo/pull/7", "state": "open", "draft": false, "changed_files": 0, "labels": [], "title": "Stacked candidate", "head": side("feature", 'a'), "base": side("feature/parent", 'd')});
         let github = loopback_github(vec![
             ("/repos/owner/repo/pulls/7", pull),
-            ("/repos/owner/repo/pulls/7/files?per_page=100&page=1", json!([])),
+            (
+                "/repos/owner/repo/pulls/7/files?per_page=100&page=1",
+                json!([]),
+            ),
         ])
         .await;
         let operations = DeliveryOperations::with_github(
@@ -3579,6 +3597,23 @@ pub(crate) mod tests {
             operations.get(&task_id).unwrap().status,
             crate::tasks::control::TaskStatus::Active,
             "retargeting a pull request onto another base branch must not move the task to waiting_human"
+        );
+        let merge = operations
+            .inspect_trigger_policy(&control, Some(&"a".repeat(40)), true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            DeliveryError::code_of(merge.as_ref()).unwrap(),
+            "merge_not_eligible"
+        );
+        let control = operations.get(&task_id).unwrap();
+        assert_eq!(
+            control.status,
+            crate::tasks::control::TaskStatus::WaitingHuman
+        );
+        assert_eq!(
+            serde_json::json!(control)["humanQuestion"],
+            "The trigger pull request targets feature/parent, not main. Suplex merges a trigger pull request only into its admitted base branch. Review delivery manually."
         );
         std::fs::remove_dir_all(directory).unwrap();
     }

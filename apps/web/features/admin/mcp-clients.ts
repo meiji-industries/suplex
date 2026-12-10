@@ -39,10 +39,10 @@ export const MCP_CLIENTS: readonly McpClient[] = [
     docsUrl: "https://geminicli.com/docs/tools/mcp-server/",
   },
   {
-    id: "antigravity", label: "Antigravity", group: "Terminal agents", format: "shell",
-    description: "Run this command. Then run /mcp in Antigravity and select Authenticate to start OAuth.",
-    render: (url) => `agy mcp add suplex ${url}`,
-    docsUrl: "https://antigravity.google/docs/mcp",
+    id: "antigravity", label: "Antigravity CLI", group: "Terminal agents", format: "shell",
+    description: "Run this command. Then run /mcp in Antigravity CLI, select the server, and select Authenticate to start OAuth.",
+    render: (url) => `agy mcp add --type http suplex ${url}`,
+    docsUrl: "https://antigravity.google/docs/mcp?tab=cli",
   },
   {
     id: "copilot-cli", label: "GitHub Copilot CLI", group: "Terminal agents", format: "shell",

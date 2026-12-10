@@ -9,7 +9,7 @@ import { Badge } from "../../components/ui/badge.js";
 import { Field, FieldContent, FieldLabel, FieldTitle } from "../../components/ui/field.js";
 import { RadioGroup, RadioGroupItem } from "../../components/ui/radio-group.js";
 import { toolIcons } from "../../components/app/tool-icons.js";
-import { setExperiments } from "../../shell/experiments-api.js";
+import { refreshExperiments } from "../../shell/experiments-api.js";
 import { useCompanyContext } from "../../shell/company-context.js";
 import { withCompany } from "../../lib/api.js";
 import { copyToClipboard } from "../../lib/clipboard.js";
@@ -75,7 +75,7 @@ export function TerminalSettingsView(): ReactElement {
     try {
       const saved = await updateEnvironmentSettings({ hostTerminalEnabled: choice === "suplex" });
       setSettings(saved);
-      setExperiments({ todayPage: saved.todayPageEnabled, hostTerminal: saved.hostTerminalEnabled });
+      void refreshExperiments();
     } catch (error) {
       setSettings(previous);
       setMessage(error instanceof Error ? error.message : "Terminal settings could not be saved");

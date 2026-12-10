@@ -29,6 +29,7 @@ import { TerminalSettingsView } from "../features/settings/terminal-settings.js"
 import { LicensesView } from "../features/settings/licenses-settings.js";
 import { BackupSettingsView } from "../features/settings/backup-settings.js";
 import { EnvironmentSettingsView } from "../features/settings/environment-settings.js";
+import { ExperimentsSettingsView } from "../features/settings/experiments-settings.js";
 import { WorkflowSettingsView } from "../features/settings/workflow-settings.js";
 import { TriggerSettingsView } from "../features/settings/trigger-settings.js";
 import { BillingSettingsView } from "../features/settings/billing-settings.js";
@@ -68,6 +69,7 @@ function AppView(): ReactElement {
   if (pathname === "/admin/providers") return <ProviderSettingsView />;
   if (pathname === "/admin/terminal") return <TerminalSettingsView />;
   if (pathname === "/admin/environment") return <EnvironmentSettingsView />;
+  if (pathname === "/admin/experiments") return <ExperimentsSettingsView />;
   if (pathname === "/admin/backups") return <BackupSettingsView />;
   if (pathname === "/admin/workflows") return <WorkflowSettingsView />;
   if (pathname === "/admin/triggers") return <TriggerSettingsView />;

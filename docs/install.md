@@ -143,19 +143,20 @@ a provider API key in the environment.
 
 ### Antigravity
 
-Antigravity is experimental. It is off unless the Suplex host process has the
-environment variable `SUPLEX_ANTIGRAVITY=1`. Only the value `1` turns it on.
-Set it where Suplex starts, for example `SUPLEX_ANTIGRAVITY=1 suplex up`, or
-add `Environment=SUPLEX_ANTIGRAVITY=1` to the service unit, then restart
-Suplex. `suplex-bootstrap` offers Antigravity only when it runs with the same
-variable, and when you select it, it sets the variable for the VM service.
+Antigravity is experimental and off by default. Turn it on in **Settings →
+Experiments** (administrator access required), or force it on for the host
+process with `SUPLEX_ANTIGRAVITY=1` (for example `SUPLEX_ANTIGRAVITY=1 suplex
+up` or `Environment=SUPLEX_ANTIGRAVITY=1` in the service unit).
+`suplex-bootstrap` offers Antigravity only when it runs with
+`SUPLEX_ANTIGRAVITY=1`, and when you select it, it sets the variable for the VM
+service.
 
 While Antigravity is off, Suplex does not list it in Settings, onboarding, or
 the model lists, and does not start `agy` to check it. System health has no
 Antigravity check. Suplex refuses a new Antigravity agent, an Antigravity
 sign-in or install pane, and a task or move on an Antigravity agent. A turn on
-an agent saved while it was on fails with a message that names the variable;
-Suplex does not use another provider for it. The history of earlier
+an agent saved while it was on fails with a message pointing to Settings →
+Experiments; Suplex does not use another provider for it. The history of earlier
 Antigravity sessions stays readable.
 
 Install Antigravity with

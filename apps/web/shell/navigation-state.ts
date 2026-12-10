@@ -1,5 +1,5 @@
 const applicationPaths = [
-  /^\/admin(?:\/(?:agents|companies|invitations|providers|api-mcp|prompts|environment|workflows|triggers|onboarding))?$/,
+  /^\/admin(?:\/(?:agents|companies|invitations|providers|terminal|api-mcp|prompts|environment|experiments|backups|workflows|triggers|onboarding))?$/,
   /^\/companies\/[^/]+\/settings$/,
   /^\/profile$/,
   /^\/licenses$/,

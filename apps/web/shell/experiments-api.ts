@@ -17,6 +17,12 @@ export function setExperiments(next: ExperimentsResponse): void {
   for (const listener of listeners) listener();
 }
 
+/** Reloads the host experiments after an administrator changes one. */
+export function refreshExperiments(): Promise<void> {
+  loading = readJson("/api/experiments").then(body => ExperimentsSchema.parse(body), () => OFF).then(setExperiments);
+  return loading;
+}
+
 function load(): Promise<void> {
   // A failed read shows the default, which keeps every experiment off.
   loading ??= readJson("/api/experiments").then(body => ExperimentsSchema.parse(body), () => OFF).then(setExperiments);

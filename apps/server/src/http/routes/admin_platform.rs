@@ -11,7 +11,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use chrono::Utc;
 use serde_json::{Map, Value, json};
@@ -21,7 +21,8 @@ use crate::{
     http::{
         AppState,
         contracts::typed::system::{
-            EnvironmentPatch, EnvironmentSettingsResponse, ExperimentsResponse, TelemetryResponse,
+            AdminExperimentsResponse, EnvironmentPatch, EnvironmentSettingsResponse,
+            ExperimentItemResponse, ExperimentToggleBody, ExperimentsResponse, TelemetryResponse,
             TelemetryUserRole,
         },
         session,
@@ -34,6 +35,7 @@ use crate::{
         database::SuplexDatabase,
         development,
         environment_settings::{self, EnvironmentSettings, js_number},
+        experiments::{self, Experiment},
         factory_reset,
     },
 };
@@ -46,6 +48,8 @@ pub fn router() -> Router<AppState> {
             "/api/admin/environment",
             get(read_environment).patch(update_environment),
         )
+        .route("/api/admin/experiments", get(list_experiments))
+        .route("/api/admin/experiments/{key}", put(update_experiment))
         .route("/api/experiments", get(read_experiments))
         .route("/api/telemetry", get(read_telemetry))
         .route("/api/admin/telemetry/notice", post(acknowledge_telemetry))
@@ -64,16 +68,20 @@ async fn providers(State(state): State<AppState>, headers: HeaderMap) -> Respons
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let endpoints =
-        match state.with_database(|database| crate::profiles::local_endpoints::list(database)) {
-            Ok(endpoints) => endpoints,
-            Err(error) => return finish(ApiError::response(error), cookies),
-        };
+    let (endpoints, antigravity_enabled) = match state.with_database(|database| {
+        let endpoints = crate::profiles::local_endpoints::list(database)?;
+        let antigravity_enabled = experiments::is_enabled(database, Experiment::Antigravity);
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((endpoints, antigravity_enabled))
+    }) {
+        Ok(value) => value,
+        Err(error) => return finish(ApiError::response(error), cookies),
+    };
     let directory = std::env::current_dir().unwrap_or_default();
-    let observed = crate::profiles::provider_catalog::read_providers(
+    let observed = crate::profiles::provider_catalog::read_providers_with(
         &directory.to_string_lossy(),
         true,
         &endpoints,
+        antigravity_enabled,
     )
     .await;
     finish(private(Json(observed).into_response()), cookies)
@@ -85,16 +93,20 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let endpoints =
-        match state.with_database(|database| crate::profiles::local_endpoints::list(database)) {
-            Ok(endpoints) => endpoints,
-            Err(error) => return finish(ApiError::response(error), cookies),
-        };
+    let (endpoints, antigravity_enabled) = match state.with_database(|database| {
+        let endpoints = crate::profiles::local_endpoints::list(database)?;
+        let antigravity_enabled = experiments::is_enabled(database, Experiment::Antigravity);
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((endpoints, antigravity_enabled))
+    }) {
+        Ok(value) => value,
+        Err(error) => return finish(ApiError::response(error), cookies),
+    };
     let directory = std::env::current_dir().unwrap_or_default();
-    let providers = crate::profiles::provider_catalog::read_providers(
+    let providers = crate::profiles::provider_catalog::read_providers_with(
         &directory.to_string_lossy(),
         false,
         &endpoints,
+        antigravity_enabled,
     )
     .await;
     let response = Json(crate::profiles::provider_catalog::list_models(&providers)).into_response();
@@ -193,16 +205,75 @@ async fn read_experiments(
     State(state): State<AppState>,
     _user: crate::http::access::SessionUser,
 ) -> Response {
-    match state.with_database(|database| environment_settings::read(database)) {
-        Ok(settings) => private(
-            Json(ExperimentsResponse {
-                today_page: settings.today_page_enabled,
-                host_terminal: settings.host_terminal_enabled,
+    match state.with_database(|database| {
+        let settings = environment_settings::read(database)?;
+        let today_page = experiments::is_enabled(database, Experiment::TodayPage);
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(ExperimentsResponse {
+            today_page,
+            host_terminal: settings.host_terminal_enabled,
+        })
+    }) {
+        Ok(response) => private(Json(response).into_response()),
+        Err(_) => internal(),
+    }
+}
+
+async fn list_experiments(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let (_, cookies) = match administrator(&state, &headers, &Method::GET, ADMIN_REQUIRED) {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    let response = match state.with_database(|database| experiments::list(database)) {
+        Ok(items) => private(
+            Json(AdminExperimentsResponse {
+                experiments: items.into_iter().map(ExperimentItemResponse::from).collect(),
             })
             .into_response(),
         ),
         Err(_) => internal(),
+    };
+    finish(response, cookies)
+}
+
+async fn update_experiment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Valid(body): Valid<ExperimentToggleBody>,
+) -> Response {
+    let (user, cookies) = match administrator(&state, &headers, &Method::PUT, ADMIN_REQUIRED) {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    let Some(experiment) = Experiment::parse(&key) else {
+        return finish(
+            auth::error(StatusCode::NOT_FOUND, "Experiment not found"),
+            cookies,
+        );
+    };
+    let result = state.with_database(|database| {
+        let previous = experiments::is_enabled(database, experiment);
+        let updated = experiments::set(database, experiment, body.enabled)?;
+        record_audit(
+            database,
+            Some(&user.id),
+            "experiment_updated",
+            json!({
+                "key": experiment.as_str(),
+                "previousEnabled": previous.to_string(),
+                "enabled": updated.enabled.to_string(),
+            }),
+        )?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(updated)
+    });
+    if let Ok(updated) = &result {
+        experiments::apply_runtime(experiment, updated.enabled);
     }
+    let response = match result {
+        Ok(updated) => private(Json(ExperimentItemResponse::from(updated)).into_response()),
+        Err(_) => internal(),
+    };
+    finish(response, cookies)
 }
 
 /// `GET /api/telemetry`: whether this user must see the telemetry notice.
@@ -305,13 +376,9 @@ async fn update_environment(
                 default_max_turns: patch
                     .default_max_turns
                     .unwrap_or(previous.default_max_turns),
-                today_page_enabled: patch
-                    .today_page_enabled
-                    .unwrap_or(previous.today_page_enabled),
                 host_terminal_enabled: patch
                     .host_terminal_enabled
                     .unwrap_or(previous.host_terminal_enabled),
-                git2_enabled: patch.git2_enabled.unwrap_or(previous.git2_enabled),
                 telemetry_enabled: patch
                     .telemetry_enabled
                     .unwrap_or(previous.telemetry_enabled),
@@ -332,12 +399,8 @@ async fn update_environment(
                 "defaultBudgetUsd": js_number(updated.default_budget_usd).to_string(),
                 "previousDefaultMaxTurns": previous.default_max_turns.to_string(),
                 "defaultMaxTurns": updated.default_max_turns.to_string(),
-                "previousTodayPageEnabled": previous.today_page_enabled.to_string(),
-                "todayPageEnabled": updated.today_page_enabled.to_string(),
                 "previousHostTerminalEnabled": previous.host_terminal_enabled.to_string(),
                 "hostTerminalEnabled": updated.host_terminal_enabled.to_string(),
-                "previousGit2Enabled": previous.git2_enabled.to_string(),
-                "git2Enabled": updated.git2_enabled.to_string(),
                 "previousTelemetryEnabled": previous.telemetry_enabled.to_string(),
                 "telemetryEnabled": updated.telemetry_enabled.to_string(),
                 "previousAutoArchiveAfterDays": previous.auto_archive_after_days.to_string(),
@@ -348,9 +411,6 @@ async fn update_environment(
         )?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(updated)
     });
-    if let Ok(settings) = &result {
-        crate::projects::git::set_libgit2_transport(settings.git2_enabled);
-    }
     let response = match result {
         Ok(settings) => private(Json(EnvironmentSettingsResponse::from(settings)).into_response()),
         Err(_) => internal(),
@@ -358,11 +418,9 @@ async fn update_environment(
     finish(response, cookies)
 }
 
-/// The restored or reset database can hold a different experiment setting.
+/// The restored or reset database can hold different experiment settings.
 fn refresh_git_transport(state: &AppState) {
-    if let Ok(settings) = state.with_database(|database| environment_settings::read(database)) {
-        crate::projects::git::set_libgit2_transport(settings.git2_enabled);
-    }
+    state.with_database(|database| experiments::sync_runtime(database));
 }
 
 /// The backup service for this installation.

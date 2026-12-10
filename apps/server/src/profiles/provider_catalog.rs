@@ -196,12 +196,8 @@ async fn read_pi_models(cli: &PiCli, environment: &HashMap<String, String>) -> V
 /// `readProviders`. OpenCode's own vendors fold into its row as vendor-qualified
 /// model ids; neither observation sends a model request. `probe` checks each sign-in.
 /// Each local endpoint follows the tool rows as its own row; `probe` asks it for its models.
-/// Antigravity has a row only when its flag is on.
-pub async fn read_providers(directory: &str, probe: bool, endpoints: &[LocalEndpoint]) -> Value {
-    read_providers_with(directory, probe, endpoints, antigravity_cli::enabled()).await
-}
-
-async fn read_providers_with(
+/// Antigravity has a row only when `antigravity` is true.
+pub async fn read_providers_with(
     directory: &str,
     probe: bool,
     endpoints: &[LocalEndpoint],
@@ -367,10 +363,9 @@ async fn read_tools(directory: String, probe: bool, antigravity: bool) -> ToolLi
     .filter(|(_, id, _)| antigravity || *id != antigravity_cli::PROVIDER)
     .collect::<Vec<_>>();
     let connections = if probe {
-        join_all(
-            rows.iter()
-                .map(|(_, id, _)| crate::profiles::provider_connection::provider_connection(id)),
-        )
+        join_all(rows.iter().map(|(_, id, _)| {
+            crate::profiles::provider_connection::provider_connection_with(id, antigravity)
+        }))
         .await
     } else {
         vec![

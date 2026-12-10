@@ -560,6 +560,52 @@ async fn a_turn_does_not_start_while_the_flag_is_off() {
     fs::remove_dir_all(&fixture.base).unwrap();
 }
 
+/// Turning on Antigravity in `suplex_experiments` allows a turn to start
+/// without `SUPLEX_ANTIGRAVITY=1` in the environment.
+#[tokio::test]
+async fn a_turn_starts_when_enabled_in_experiments_table() {
+    let fixture = fixture("experiment-on", "");
+    let database_path = fixture.base.join("suplex.sqlite");
+    let mut database = crate::platform::database::SuplexDatabase::open(
+        &database_path,
+        crate::platform::database::OpenMode::Migrate,
+    )
+    .unwrap();
+    crate::platform::experiments::set(
+        &mut database,
+        crate::platform::experiments::Experiment::Antigravity,
+        true,
+    )
+    .unwrap();
+    drop(database);
+    let mut environment = fixture.environment.clone();
+    environment.remove(super::cli::FLAG);
+    let mut launch = scope(
+        &fixture,
+        &database_path,
+        "session_worker",
+        TaskRole::Worker(WorkerPurpose::Implementation),
+        WorkflowLaunch::default(),
+    );
+    launch.inherited_environment = &environment;
+    let mut claimed = false;
+    let observation = ANTIGRAVITY_TASK_RUNTIME
+        .dispatch(&launch, "msg_1", "RUN_TOOL", &mut |_| {
+            claimed = true;
+            Ok(true)
+        })
+        .await
+        .unwrap();
+    assert!(claimed);
+    assert!(observation.admission_observed);
+    let directory = launch.runtime_directory().unwrap();
+    ANTIGRAVITY_TASK_RUNTIME
+        .stop(&directory, Some("antigravity-session-1"))
+        .await
+        .unwrap();
+    fs::remove_dir_all(&fixture.base).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn dispatch_resumes_after_lost_local_records_and_stop_ends_a_running_turn() {
     let fixture = fixture("dispatch", "");

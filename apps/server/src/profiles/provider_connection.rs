@@ -63,11 +63,17 @@ async fn devin_connection() -> Value {
 /// One sign-in probe for a harness kind. The Claude Code probe reports the
 /// signed-in account for the provider listing.
 // A listing calls this once per kind; `provider_catalog` shares one listing between concurrent callers.
-pub async fn provider_connection(kind: &str) -> Value {
+pub async fn provider_connection_with(kind: &str, antigravity_enabled: bool) -> Value {
     match kind {
         "devin" => devin_connection().await,
-        "claude-code" => connection_from_health(&provider_readiness::check(kind, None, true).await),
-        _ => connection_from_health(&provider_readiness::check(kind, None, false).await),
+        "claude-code" => connection_from_health(
+            &provider_readiness::check_with_antigravity(kind, None, true, antigravity_enabled)
+                .await,
+        ),
+        _ => connection_from_health(
+            &provider_readiness::check_with_antigravity(kind, None, false, antigravity_enabled)
+                .await,
+        ),
     }
 }
 

@@ -23,6 +23,7 @@ use crate::{
 /// The stored part of a task's health, read with the task's saved sessions.
 pub(crate) struct StoredHealth {
     logins: Vec<ConnectionKey>,
+    antigravity_enabled: bool,
     retries: u32,
     active: bool,
     last_completed_at: Option<DateTime<Utc>>,
@@ -35,6 +36,7 @@ impl StoredHealth {
     pub(crate) fn fixture() -> Self {
         Self {
             logins: Vec::new(),
+            antigravity_enabled: false,
             retries: 0,
             active: true,
             last_completed_at: None,
@@ -60,6 +62,10 @@ pub(crate) fn stored(
         .collect::<Result<HashMap<String, u32>, _>>()?;
     Ok(StoredHealth {
         logins: logins(rows),
+        antigravity_enabled: crate::platform::experiments::is_enabled(
+            database,
+            crate::platform::experiments::Experiment::Antigravity,
+        ),
         retries: suplex_retries(rows, &requeues),
         active: status == TaskStatus::Active,
         last_completed_at: rows.turns.iter().filter_map(completed_at).max(),
@@ -78,6 +84,17 @@ pub(crate) fn observe(
 ) -> TaskHealth {
     let mut providers = Vec::new();
     for key in &stored.logins {
+        if key.provider == crate::tasks::control::HarnessKind::Antigravity
+            && !stored.antigravity_enabled
+        {
+            providers.push(TaskProviderConnection {
+                provider: key.provider,
+                status: crate::profiles::connection_cache::ProviderConnectionStatus::NotConnected,
+                summary: format!("{}.", crate::runtimes::antigravity::cli::OFF_MESSAGE),
+                observed_at: crate::shared::time::now_millis_rfc3339(),
+            });
+            continue;
+        }
         let connection = connection_cache::HOST.read(key);
         providers.push(TaskProviderConnection {
             provider: key.provider,

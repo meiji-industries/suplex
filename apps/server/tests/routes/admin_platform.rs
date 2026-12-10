@@ -114,7 +114,7 @@ mod tests {
         assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
         assert_eq!(
             json_body(&body),
-            json!({"minFreeDiskGb":5,"defaultBudgetUsd":15,"defaultMaxTurns":40,"todayPageEnabled":false,"hostTerminalEnabled":false,"git2Enabled":false,"telemetryEnabled":true,"autoArchiveAfterDays":30,"updateChannel":"stable"})
+            json!({"minFreeDiskGb":5,"defaultBudgetUsd":15,"defaultMaxTurns":40,"hostTerminalEnabled":false,"telemetryEnabled":true,"autoArchiveAfterDays":30,"updateChannel":"stable"})
         );
         let patch = |body: &str| {
             fixture.call(
@@ -126,7 +126,7 @@ mod tests {
         };
         assert_eq!(
             json_body(&patch(r#"{"minFreeDiskGb":7.5}"#).await.2),
-            json!({"minFreeDiskGb":7.5,"defaultBudgetUsd":15,"defaultMaxTurns":40,"todayPageEnabled":false,"hostTerminalEnabled":false,"git2Enabled":false,"telemetryEnabled":true,"autoArchiveAfterDays":30,"updateChannel":"stable"})
+            json!({"minFreeDiskGb":7.5,"defaultBudgetUsd":15,"defaultMaxTurns":40,"hostTerminalEnabled":false,"telemetryEnabled":true,"autoArchiveAfterDays":30,"updateChannel":"stable"})
         );
         assert_eq!(
             json_body(
@@ -134,18 +134,10 @@ mod tests {
                     .await
                     .2
             ),
-            json!({"minFreeDiskGb":7.5,"defaultBudgetUsd":20,"defaultMaxTurns":30,"todayPageEnabled":false,"hostTerminalEnabled":false,"git2Enabled":false,"telemetryEnabled":true,"autoArchiveAfterDays":30,"updateChannel":"stable"})
-        );
-        assert_eq!(
-            json_body(&patch(r#"{"todayPageEnabled":true}"#).await.2)["todayPageEnabled"],
-            true
+            json!({"minFreeDiskGb":7.5,"defaultBudgetUsd":20,"defaultMaxTurns":30,"hostTerminalEnabled":false,"telemetryEnabled":true,"autoArchiveAfterDays":30,"updateChannel":"stable"})
         );
         assert_eq!(
             json_body(&patch(r#"{"hostTerminalEnabled":true}"#).await.2)["hostTerminalEnabled"],
-            true
-        );
-        assert_eq!(
-            json_body(&patch(r#"{"git2Enabled":true}"#).await.2)["git2Enabled"],
             true
         );
         assert_eq!(
@@ -155,7 +147,7 @@ mod tests {
                     .await
                     .2
             ),
-            json!({"minFreeDiskGb":7.5,"defaultBudgetUsd":20,"defaultMaxTurns":30,"todayPageEnabled":true,"hostTerminalEnabled":true,"git2Enabled":true,"telemetryEnabled":true,"autoArchiveAfterDays":30,"updateChannel":"stable"})
+            json!({"minFreeDiskGb":7.5,"defaultBudgetUsd":20,"defaultMaxTurns":30,"hostTerminalEnabled":true,"telemetryEnabled":true,"autoArchiveAfterDays":30,"updateChannel":"stable"})
         );
         assert_eq!(
             json_body(&patch(r#"{"autoArchiveAfterDays":0}"#).await.2)["autoArchiveAfterDays"],
@@ -181,11 +173,6 @@ mod tests {
             json_body(&patch(r#"{"updateChannel":"stable"}"#).await.2)["updateChannel"],
             "stable"
         );
-        // The transport is process-wide: put it back for parallel tests.
-        assert_eq!(
-            json_body(&patch(r#"{"git2Enabled":false}"#).await.2)["git2Enabled"],
-            false
-        );
         for invalid in [
             r#"{"updateChannel":"beta"}"#,
             r#"{"updateChannel":null}"#,
@@ -194,9 +181,7 @@ mod tests {
             r#"{"other":1}"#,
             r#"{"defaultMaxTurns":1.5}"#,
             r#"{"minFreeDiskGb":2000}"#,
-            r#"{"todayPageEnabled":"yes"}"#,
             r#"{"hostTerminalEnabled":"yes"}"#,
-            r#"{"git2Enabled":"yes"}"#,
             r#"{"telemetryEnabled":"yes"}"#,
             r#"{"autoArchiveAfterDays":-1}"#,
             r#"{"autoArchiveAfterDays":1.5}"#,
@@ -246,9 +231,113 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             json_body(&body),
-            json!({"todayPage":true,"hostTerminal":true})
+            json!({"todayPage":false,"hostTerminal":true})
         );
         assert_eq!(notice("{}").await.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn administrators_list_and_toggle_experiments() {
+        let fixture = fixture().await;
+        let state = &fixture.state;
+        let (status, headers, body) = fixture
+            .call("GET", "/api/admin/experiments", None, vec![])
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+        let list = json_body(&body);
+        let keys: Vec<&str> = list["experiments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, vec!["today-page", "git2", "antigravity"]);
+
+        let fixture_ref = &fixture;
+        let toggle = |key: &str, body: &str| {
+            let path = format!("/api/admin/experiments/{key}");
+            let body = body.as_bytes().to_vec();
+            async move {
+                fixture_ref
+                    .call("PUT", &path, Some("application/json"), body)
+                    .await
+            }
+        };
+        let (status, _, body) = toggle("today-page", r#"{"enabled":true}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body)["enabled"], true);
+
+        let (status, _, body) = fixture.call("GET", "/api/experiments", None, vec![]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            json_body(&body),
+            json!({"todayPage":true,"hostTerminal":false})
+        );
+
+        let (status, _, body) = toggle("git2", r#"{"enabled":true}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body)["enabled"], true);
+        // The transport is process-wide: put it back for parallel tests.
+        let (status, _, body) = toggle("git2", r#"{"enabled":false}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body)["enabled"], false);
+
+        let (status, _, body) = toggle("antigravity", r#"{"enabled":true}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body)["enabled"], true);
+        let (_, _, providers_body) = fixture
+            .call("GET", "/api/admin/providers", None, vec![])
+            .await;
+        assert!(
+            json_body(&providers_body)["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == "antigravity")
+        );
+        let (status, _, body) = toggle("antigravity", r#"{"enabled":false}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body)["enabled"], false);
+
+        assert_eq!(
+            toggle("unknown-experiment", r#"{"enabled":true}"#).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            toggle("today-page", r#"{"enabled":"yes"}"#).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(toggle("today-page", r#"{}"#).await.0, StatusCode::BAD_REQUEST);
+
+        let audit: String = state
+            .with_database(|database| {
+                database.connection().query_row(
+                    "SELECT metadata_json FROM suplex_audit_events WHERE action = 'experiment_updated' ORDER BY created_at LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(json_body(audit.as_bytes())["key"], "today-page");
+
+        state.with_database(|database| {
+            database
+                .connection()
+                .execute("UPDATE suplex_users SET role = 'member'", [])
+                .unwrap()
+        });
+        assert_eq!(
+            fixture
+                .call("GET", "/api/admin/experiments", None, vec![])
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            toggle("today-page", r#"{"enabled":false}"#).await.0,
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[tokio::test]

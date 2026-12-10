@@ -197,9 +197,19 @@ async fn choose_defaults(State(state): State<AppState>, headers: HeaderMap) -> R
     // OpenCode model must come from a vendor that OpenCode lists. A local
     // endpoint has no preferred default, so its probe is skipped here.
     let directory = std::env::current_dir().unwrap_or_default();
-    let observed =
-        crate::profiles::provider_catalog::read_providers(&directory.to_string_lossy(), true, &[])
-            .await;
+    let antigravity_enabled = state.with_database(|database| {
+        crate::platform::experiments::is_enabled(
+            database,
+            crate::platform::experiments::Experiment::Antigravity,
+        )
+    });
+    let observed = crate::profiles::provider_catalog::read_providers_with(
+        &directory.to_string_lossy(),
+        true,
+        &[],
+        antigravity_enabled,
+    )
+    .await;
     let rows = observed["providers"]
         .as_array()
         .cloned()

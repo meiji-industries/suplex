@@ -256,7 +256,10 @@ pub fn create(
     assert_provider_enabled(
         &input.provider,
         None,
-        crate::runtimes::antigravity::cli::enabled(),
+        crate::platform::experiments::is_enabled(
+            database,
+            crate::platform::experiments::Experiment::Antigravity,
+        ),
     )?;
     let id = profile_id()?;
     let now_iso = rfc3339_millis(now);
@@ -297,7 +300,10 @@ pub fn update(
         assert_provider_enabled(
             &input.provider,
             Some(&current.provider),
-            crate::runtimes::antigravity::cli::enabled(),
+            crate::platform::experiments::is_enabled(
+                database,
+                crate::platform::experiments::Experiment::Antigravity,
+            ),
         )?;
         if changes.archived == Some(true) && current.archived_at.is_none() {
             super::defaults::assert_not_default(database, id, "archive")?;

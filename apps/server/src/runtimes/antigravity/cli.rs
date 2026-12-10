@@ -21,14 +21,14 @@ use crate::runtimes::task_harness::ExecutableSpec;
 /// The profile provider and harness kind.
 pub const PROVIDER: &str = "antigravity";
 
-/// Antigravity is experimental. It is off unless the Suplex host process has
-/// `SUPLEX_ANTIGRAVITY=1`. When it is off, Suplex does not list, probe, sign
-/// in to, or start Antigravity. It still reads the history of sessions that
-/// Antigravity ran before.
+/// Antigravity is experimental. It is off unless enabled in Settings >
+/// Experiments (or forced on with `SUPLEX_ANTIGRAVITY=1`). When it is off,
+/// Suplex does not list, probe, sign in to, or start Antigravity. It still
+/// reads the history of sessions that Antigravity ran before.
 pub const FLAG: &str = "SUPLEX_ANTIGRAVITY";
 
 /// The reason an action that needs Antigravity cannot continue when it is off.
-pub const OFF_MESSAGE: &str = "Antigravity is off on this Suplex host. To turn it on, set SUPLEX_ANTIGRAVITY=1 and restart Suplex";
+pub const OFF_MESSAGE: &str = "Antigravity is off on this Suplex host. Turn on Antigravity in Settings > Experiments";
 
 /// The one interpretation of [`FLAG`]: only the value `1` turns Antigravity
 /// on. An absent or different value keeps it off.
@@ -165,7 +165,7 @@ mod tests {
             assert!(!enabled_in(&with(off)), "{off:?}");
         }
         assert_eq!(require_enabled(PROVIDER, false), Err(OFF_MESSAGE));
-        assert!(OFF_MESSAGE.contains("SUPLEX_ANTIGRAVITY=1"));
+        assert!(OFF_MESSAGE.contains("Settings > Experiments"));
         assert_eq!(require_enabled(PROVIDER, true), Ok(()));
         assert_eq!(require_enabled("opencode", false), Ok(()));
     }

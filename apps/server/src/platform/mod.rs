@@ -8,6 +8,7 @@ pub mod database;
 pub mod development;
 pub mod embedded;
 pub mod environment_settings;
+pub mod experiments;
 pub mod factory_reset;
 pub mod health;
 pub mod install;

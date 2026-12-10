@@ -267,6 +267,7 @@ mod tests {
                 "codex",
                 "codex login",
                 "/",
+                None,
             )
             .unwrap();
         let address = fixture.serve().await;
@@ -319,6 +320,7 @@ mod tests {
                 .state
                 .provider_logins
                 .close(&fixture.state.herdr, &session.pane_id)
+                .is_some()
         );
         assert_eq!(
             terminal.next().await,
@@ -346,6 +348,7 @@ mod tests {
                 "codex",
                 "echo signed-in-$((6*7)); read answer; echo \"answer:$answer\"; read done",
                 "/",
+                None,
             )
             .unwrap();
         assert!(session.host);
@@ -353,7 +356,14 @@ mod tests {
             fixture
                 .state
                 .provider_logins
-                .start_host(&fixture.state.herdr, "provider:codex", "codex", "x", "/")
+                .start_host(
+                    &fixture.state.herdr,
+                    "provider:codex",
+                    "codex",
+                    "x",
+                    "/",
+                    None,
+                )
                 .unwrap(),
             session
         );
@@ -395,6 +405,75 @@ mod tests {
         }
         assert!(fixture.state.provider_logins.get(&session.pane_id).is_none());
         fixture.state.host_terminals.close_all().await;
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[tokio::test]
+    async fn provider_connection_routes_report_status_and_enforce_admin_access() {
+        let mut fixture = fixture();
+        fixture.state.herdr = login_herdr().0;
+        let address = fixture.serve().await;
+        let client = reqwest::Client::new();
+        let request = |method: Method, path: &str| {
+            client
+                .request(method, format!("http://{address}{path}"))
+                .header("host", "127.0.0.1:4113")
+                .header("origin", "http://127.0.0.1:4113")
+                .header("cookie", &fixture.cookie)
+        };
+        let response = request(Method::GET, "/api/admin/providers/claude-code/connection")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["cache-control"], "private, no-store");
+        let body: Value = response.json().await.unwrap();
+        assert!(matches!(
+            body["status"].as_str(),
+            Some("connected" | "not-connected" | "unknown")
+        ));
+        assert_eq!(body["loginCommand"], "claude auth login");
+
+        let created: Value = request(Method::POST, "/api/admin/provider-instances")
+            .json(&json!({"provider":"claude-code","label":"Dedicated"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = created["id"].as_str().unwrap();
+        let instance_conn = request(
+            Method::GET,
+            &format!("/api/admin/provider-instances/{id}/connection"),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(instance_conn.status(), 200);
+        let instance_body: Value = instance_conn.json().await.unwrap();
+        assert_eq!(instance_body["loginCommand"], "claude auth login");
+
+        assert_eq!(
+            request(
+                Method::GET,
+                "/api/admin/provider-instances/instance_missing/connection"
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+            404
+        );
+        fixture.execute("UPDATE suplex_users SET role = 'member'", &[]);
+        assert_eq!(
+            request(Method::GET, "/api/admin/providers/claude-code/connection")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
         let _ = std::fs::remove_dir_all(&fixture.root);
     }
 }

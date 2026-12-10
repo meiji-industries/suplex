@@ -2,4 +2,4 @@
 import type { HarnessKind } from "./HarnessKind.js";
 import type { ProviderConnectionStatus } from "./ProviderConnectionStatus.js";
 
-export type TaskProviderConnection = { provider: HarnessKind, status: ProviderConnectionStatus, summary: string, observedAt: string, };
+export type TaskProviderConnection = { provider: HarnessKind, providerInstanceId?: string, label?: string, status: ProviderConnectionStatus, summary: string, observedAt: string, };

@@ -8,8 +8,11 @@ use crate::{
     terminals::host::{HostTerminals, Spec},
 };
 
-use super::provider_readiness::{
-    binary_name, claude_routing_variable, install_remedy, resolve_executable,
+use super::{
+    connection_cache::ConnectionKey,
+    provider_readiness::{
+        binary_name, claude_routing_variable, install_remedy, resolve_executable,
+    },
 };
 use crate::tasks::control::HarnessKind;
 
@@ -130,6 +133,8 @@ pub struct ProviderLoginSession {
     pub label: String,
     /// The sign-in runs in a host terminal, not in Herdr.
     pub host: bool,
+    /// The cached provider login invalidated when this sign-in pane closes.
+    pub connection_key: Option<ConnectionKey>,
 }
 
 /// The registry is the authority for which panes the terminal route can
@@ -185,6 +190,7 @@ impl ProviderLogins {
         label: &str,
         command: &str,
         cwd: &str,
+        connection_key: Option<ConnectionKey>,
     ) -> HerdrResult<ProviderLoginSession> {
         let mut sessions = self.sessions();
         if let Some(existing) = sessions
@@ -207,6 +213,7 @@ impl ProviderLogins {
             workspace_id: workspace.workspace_id,
             label: label.into(),
             host: false,
+            connection_key,
         };
         Ok(self.replace(herdr, &mut sessions, session))
     }
@@ -220,6 +227,7 @@ impl ProviderLogins {
         label: &str,
         command: &str,
         cwd: &str,
+        connection_key: Option<ConnectionKey>,
     ) -> pty_process::Result<ProviderLoginSession> {
         let mut sessions = self.sessions();
         if let Some(existing) = sessions.iter().find(|session| {
@@ -237,6 +245,7 @@ impl ProviderLogins {
             workspace_id: String::new(),
             label: label.into(),
             host: true,
+            connection_key,
         };
         Ok(self.replace(herdr, &mut sessions, session))
     }
@@ -255,17 +264,14 @@ impl ProviderLogins {
         self.host.attach(pane_id)
     }
 
-    pub fn close(&self, herdr: &Herdr, pane_id: &str) -> bool {
+    pub fn close(&self, herdr: &Herdr, pane_id: &str) -> Option<ProviderLoginSession> {
         let mut sessions = self.sessions();
-        let Some(index) = sessions
+        let index = sessions
             .iter()
-            .position(|session| session.pane_id == pane_id)
-        else {
-            return false;
-        };
+            .position(|session| session.pane_id == pane_id)?;
         let session = sessions.remove(index);
         self.end(herdr, &session);
-        true
+        Some(session)
     }
 }
 
@@ -391,17 +397,32 @@ pub(crate) mod tests {
                 "claude-code",
                 "claude auth login",
                 "/",
+                None,
             )
             .unwrap();
         assert_eq!(first.pane_id, "pane-login-1");
         assert_eq!(
             logins
-                .start(&herdr, "provider:claude-code", "claude-code", "x", "/")
+                .start(
+                    &herdr,
+                    "provider:claude-code",
+                    "claude-code",
+                    "x",
+                    "/",
+                    None
+                )
                 .unwrap(),
             first
         );
         let second = logins
-            .start(&herdr, "provider:devin", "devin", "devin auth login", "/")
+            .start(
+                &herdr,
+                "provider:devin",
+                "devin",
+                "devin auth login",
+                "/",
+                None,
+            )
             .unwrap();
         assert_eq!(second.pane_id, "pane-login-2");
         let calls = calls.lock().unwrap().clone();
@@ -421,8 +442,8 @@ pub(crate) mod tests {
             )
         );
         assert!(logins.get("pane-login-1").is_none());
-        assert!(!logins.close(&herdr, "pane-login-1"));
-        assert!(logins.close(&herdr, "pane-login-2"));
+        assert!(logins.close(&herdr, "pane-login-1").is_none());
+        assert!(logins.close(&herdr, "pane-login-2").is_some());
         assert!(logins.get("pane-login-2").is_none());
     }
 }

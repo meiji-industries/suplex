@@ -836,12 +836,18 @@ impl DeliveryOperations {
             .plan_approval
             .as_ref()
             .is_some_and(|approval| approval.question_id == question_id);
+        let provider_auth_question = control
+            .workflow_state
+            .provider_auth
+            .as_ref()
+            .is_some_and(|auth| auth.question_id == question_id);
         if control.status != TaskStatus::WaitingHuman
             || control.delivery_target == DeliveryTarget::LocalWorktree
             || control.workflow_state.delivery_wait.is_some()
             || control.limit_pause.is_some()
             || control.recovery_turn_id.is_some()
             || plan_question
+            || provider_auth_question
         {
             return Ok(());
         }

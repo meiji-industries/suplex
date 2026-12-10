@@ -20,7 +20,7 @@ const staticSegments = new Set([
   "access", "account", "activity", "admin", "agent", "agents", "analytics", "answer", "answer-grant", "api", "apply-update-grant",
   "api-mcp", "approvals", "approve", "apps", "archive", "artifacts", "audit", "auth", "avatars", "backlog",
   "backups", "billing", "board", "cancel", "capabilities", "change", "check", "checkout", "checks",
-  "cleanup", "cleanup-preview", "client-lifecycle", "commands", "companies", "company_invite", "consent", "continue-delivery", "decision",
+  "cleanup", "cleanup-preview", "client-lifecycle", "commands", "companies", "company_invite", "connection", "consent", "continue-delivery", "decision",
   "default", "defaults", "delivery", "delivery-defaults", "deny", "dependencies", "device", "diff", "disarm", "disconnect", "duplicate",
   "email-updates", "environment", "exchange", "execution", "experiments", "external-agents", "factory-reset",
   "force-start", "github", "github-app", "github-labels", "github-triggers", "health", "herdr", "hermes", "hermes-agents",

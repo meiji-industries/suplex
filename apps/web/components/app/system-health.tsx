@@ -21,6 +21,8 @@ import { SidebarMenuButton } from "../ui/sidebar.js";
 import { GithubDeviceSignIn } from "./github-device-sign-in.js";
 import { Spinner } from "../ui/spinner.js";
 import { installHerdr } from "../../features/settings/lib/herdr-install-api.js";
+import { ProviderReconnectDialog, type ProviderReconnectTarget } from "../../features/settings/provider-reconnect-dialog.js";
+import type { HarnessKind } from "../../contracts/generated/HarnessKind.js";
 
 export type { HealthContextSelector } from "../../lib/health-refresh.js";
 export type HealthFreshness = "checking" | "current" | "stale";
@@ -253,11 +255,28 @@ function DiskSpaceUsage({ roots, minFreeBytes }: { roots: DiskRoot[]; minFreeByt
   );
 }
 
+const CHECK_PROVIDERS: Partial<Record<HealthCheckId, HarnessKind>> = {
+  "provider:opencode": "opencode",
+  "provider:claude-code": "claude-code",
+  "provider:codex": "codex",
+  "provider:pi": "pi",
+  "provider:omp": "omp",
+  "provider:antigravity": "antigravity",
+};
+
+function providerFromCheckId(id: HealthCheckId): HarnessKind | undefined {
+  return CHECK_PROVIDERS[id];
+}
+
 export function HealthRow({ check, compact = false, flush = false, expandable = true }: { check: HealthCheck; compact?: boolean; flush?: boolean; expandable?: boolean }): ReactElement {
   const { user } = useCompanyContext();
   const { refresh } = useSystemHealth();
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const [reconnectTarget, setReconnectTarget] = useState<ProviderReconnectTarget | null>(null);
   const disk = check.id === "disk-space" ? diskRoots(check.details) : [];
+  const signedOutProvider = check.status !== "healthy" && check.details.state === "signed-out"
+    ? providerFromCheckId(check.id)
+    : undefined;
   useEffect(() => {
     if (copyState !== "copied") return;
     const timer = window.setTimeout(() => setCopyState("idle"), 1500);
@@ -283,8 +302,10 @@ export function HealthRow({ check, compact = false, flush = false, expandable = 
         {check.remedy === "Open the Tailscale app and sign in" ? <Alert><Network /><AlertTitle>Sign in to Tailscale on the host</AlertTitle><AlertDescription>Open the Tailscale app and sign in. Then check the host again.</AlertDescription></Alert> : check.remedy && check.remedyKind === "link" ? <div className="space-y-2 rounded-md border bg-background p-3"><p className="text-xs font-medium">Open the instructions</p><p className="text-xs text-muted-foreground">Install instructions are on the official page. Then check again.</p><Button size="xs" variant="outline" nativeButton={false} render={<a href={check.remedy} target="_blank" rel="noreferrer" />}>Open the instructions</Button></div> : check.remedy ? <div className="space-y-2 rounded-md border bg-background p-3"><p className="text-xs font-medium">Run on the Suplex host</p><p className="text-xs text-muted-foreground">Open the Terminal on the host. Run this command, then check again.</p><div className="flex flex-wrap items-center gap-2"><code className="min-w-0 flex-1 break-all text-xs">{check.remedy}</code><Button size="xs" variant="outline" aria-label="Copy the command" onClick={async () => { setCopyState(await copyToClipboard(check.remedy ?? "", "Copied the repair command to clipboard") ? "copied" : "failed"); }}>{copyState === "copied" ? <Check /> : <Copy />}{copyState === "copied" ? "Copied" : "Copy"}</Button></div>{copyState === "failed" ? <p role="status" className="text-xs text-destructive">Suplex cannot copy the command. Select the command and copy it manually.</p> : null}</div> : null}
         {check.id === "gh-auth" && check.details.method === "device" && check.status !== "healthy" && user?.role === "admin" ? <GithubDeviceSignIn onConnected={() => refresh()} /> : null}
         {check.id === "herdr-readiness" && check.status === "unhealthy" && user?.role === "admin" ? <div className="mt-3"><HerdrInstallButton /></div> : null}
+        {signedOutProvider && user?.role === "admin" ? <div className="mt-3"><Button type="button" size="sm" onClick={() => setReconnectTarget({ provider: signedOutProvider, label: check.label, summary: check.summary, authFailed: false })}>Sign in to {check.label}</Button></div> : null}
         {disk.length === 0 ? <HealthTechnicalDetails check={check} /> : null}
       </Collapsible.Panel>
+      <ProviderReconnectDialog target={reconnectTarget} onOpenChange={open => { if (!open) setReconnectTarget(null); }} onReconnected={() => refresh()} />
     </Collapsible.Root>
   );
 }

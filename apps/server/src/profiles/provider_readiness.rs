@@ -320,10 +320,11 @@ pub fn install_remedy(kind: &str) -> (&'static str, &'static str) {
     }
 }
 
-fn login_remedy(kind: &str) -> &'static str {
+pub fn login_remedy(kind: &str) -> &'static str {
     match kind {
         "opencode" => "opencode auth login",
         "claude-code" => "claude auth login",
+        "devin" => "devin auth login",
         "antigravity" => antigravity_cli::LOGIN_COMMAND,
         _ => pi_cli::for_provider(kind).map_or("codex login", |cli| cli.login_command),
     }

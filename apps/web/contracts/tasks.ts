@@ -19,6 +19,8 @@ import { ProjectExecutionSchema } from "./project-execution.js";
 
 import { HumanQuestionOptionsSchema } from "./questions.js";
 
+import { HarnessKindSchema } from "./harness-kind.js";
+
 import { TaskLimitPauseSchema, TaskLimitsSchema } from "./task-limits.js";
 
 const id = z.string().min(1).max(256);
@@ -113,10 +115,18 @@ export const TaskQueueSchema = z.object({
   waitingOn: z.array(TaskQueueWaitSchema),
 }).strict();
 
+export const ProviderAuthPromptSchema = z.object({
+  provider: HarnessKindSchema,
+  providerInstanceId: z.string().min(1).exactOptional(),
+  label: z.string(),
+  agentRole: z.string(),
+  summary: z.string(),
+}).strict();
+
 const TaskQuestionBaseSchema = z.object({ id, text: z.string(), options: HumanQuestionOptionsSchema.default([]), requiresCommandCleanup: z.boolean() });
 
 export const TaskHumanQuestionSchema = z.discriminatedUnion("kind", [
-  TaskQuestionBaseSchema.extend({ kind: z.literal("question") }).strict(),
+  TaskQuestionBaseSchema.extend({ kind: z.literal("question"), providerAuth: ProviderAuthPromptSchema.exactOptional() }).strict(),
   TaskQuestionBaseSchema.extend({ kind: z.literal("task_limit"), pause: TaskLimitPauseSchema }).strict(),
 ]);
 

@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use super::advisor_bridge::AdvisorRole;
 use crate::http::contracts::task_reads::WorkerAssignmentMode;
 use crate::http::contracts::task_reads::WorkerAssignmentPurpose;
+use crate::profiles::provider_auth::ProviderAuthPrompt;
 use crate::tasks::control::{SessionKind, SessionRow, TaskControlRow, TurnRow, TurnStatus};
 
 pub const REPAIR_RATING_TARGET: i64 = 9;
@@ -148,10 +149,22 @@ pub struct WorkflowState {
     pub initial_root_selection_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_approval: Option<PlanApproval>,
+    /// Provider sign-in failure metadata scoped to an open human question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_auth: Option<StoredProviderAuth>,
     /// The user started the task before its prerequisites were delivered, so
     /// prerequisites no longer hold native dispatch. Plan limits still apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_start: Option<bool>,
+}
+
+/// Provider sign-in pause bound to the open question id that raised it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredProviderAuth {
+    pub question_id: String,
+    #[serde(flatten)]
+    pub prompt: ProviderAuthPrompt,
 }
 
 /// Approve then build: the plan the Coordinator last asked the user to
@@ -178,6 +191,7 @@ impl Default for WorkflowState {
             agent_selections: None,
             initial_root_selection_session_id: None,
             plan_approval: None,
+            provider_auth: None,
             manual_start: None,
         }
     }

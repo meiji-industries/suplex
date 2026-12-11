@@ -180,7 +180,7 @@ export function useTaskAgents(taskIds: string[]) {
 }
 
 /** The sync socket reads agents for at most this many watched tasks. */
-const WATCH_LIMIT = 50;
+export const WATCH_LIMIT = 50;
 /** `GET /api/companies/{id}/task-agents` reads at most this many tasks. */
 const BATCH_LIMIT = 10;
 const noHealth = new Map<string, TaskHealth>();

@@ -96,15 +96,18 @@ const AUTH_ERROR_PHRASES: &[&str] = &[
     "invalid_api_key",
     "invalid x-api-key",
     "authentication_error",
-    "authentication failed",
     "authentication required",
     "providerautherror",
     "unauthenticated",
     "no credentials",
     "missing api key",
     "login required",
-    "401 unauthorized",
 ];
+
+/// Longest error text that the phrase list reads. A provider runtime reports a
+/// sign-in failure in one short message. Longer text is agent prose that can
+/// quote these phrases.
+const MAX_PHRASE_TEXT_CHARS: usize = 600;
 
 fn summarize_error(raw: &str, fallback: &str) -> String {
     let cleaned = strip_ansi(raw)
@@ -144,12 +147,14 @@ pub fn detect_auth_failure(provider: HarnessKind, text: &str, native: &Value) ->
     }
 
     let stripped = strip_ansi(text);
-    let normalized = stripped.to_lowercase();
-    if AUTH_ERROR_PHRASES
-        .iter()
-        .any(|phrase| normalized.contains(phrase))
+    let compact = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let normalized = compact.to_lowercase();
+    if compact.chars().count() <= MAX_PHRASE_TEXT_CHARS
+        && AUTH_ERROR_PHRASES
+            .iter()
+            .any(|phrase| normalized.contains(phrase))
     {
-        return Some(summarize_error(&stripped, &fallback));
+        return Some(summarize_error(&compact, &fallback));
     }
     None
 }
@@ -228,6 +233,34 @@ mod tests {
         assert_eq!(
             question_text("Claude Code", "Coordinator"),
             "Claude Code is not signed in. Suplex paused the Coordinator turn. Sign in to Claude Code, then retry the task."
+        );
+    }
+
+    #[test]
+    fn ignores_agent_prose_and_git_errors_that_quote_sign_in_phrases() {
+        let prose = format!(
+            "I updated the session middleware. {} A visitor who is not logged in now gets a redirect.",
+            "The handler reads the cookie and checks the expiry. ".repeat(15)
+        );
+        assert!(prose.chars().count() > MAX_PHRASE_TEXT_CHARS);
+        assert_eq!(
+            detect_auth_failure(HarnessKind::ClaudeCode, &prose, &json!({})),
+            None
+        );
+        assert_eq!(
+            detect_auth_failure(
+                HarnessKind::ClaudeCode,
+                "remote: Invalid username or password. fatal: Authentication failed for 'https://example.com/repo.git/'",
+                &json!({})
+            ),
+            None
+        );
+        // A structured provider error has no length limit.
+        let native =
+            json!({"error": {"name": "ProviderAuthError", "data": {"message": "Token rejected"}}});
+        assert_eq!(
+            detect_auth_failure(HarnessKind::Opencode, &prose, &native).as_deref(),
+            Some("Token rejected")
         );
     }
 }

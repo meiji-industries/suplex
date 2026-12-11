@@ -34,7 +34,7 @@ import { CostValue } from "../../components/app/cost-value.js";
 import { hasUsageValue, useUsageDisplay } from "../analytics/lib/usage-display.js";
 import { useTaskCosts } from "../analytics/lib/analytics.js";
 import { relativeTime, type ApiProject } from "../../shell/view-shared.js";
-import { taskListKey, useTaskCache, useTaskData, useTaskHealth } from "./task-data.js";
+import { taskListKey, useTaskCache, useTaskData, useTaskHealth, WATCH_LIMIT } from "./task-data.js";
 import { TaskHealthBadges, type TaskHealth } from "./task-health.js";
 import { RECENT_DELIVERED_DAYS, queueOrder, recentItems } from "./lib/task-list.js";
 import { skipToken, useQuery } from "@tanstack/react-query";
@@ -122,7 +122,9 @@ export function TasksView({ mode = "list" }: { mode?: "list" | "board" }): React
   // Move runs show as delivered work on the board.
   const boardRuns = useShellRuns(mode === "board" && !selectedId && !archived ? companyId : undefined).filter(({ move }) => boardShow !== "tasks" && status === "all" && (boardStatus === "all" || boardStatus === "delivered") && (projectId === "all" || move.projectId === projectId) && move.name.toLowerCase().includes(query.trim().toLowerCase()));
   // The open active or paused task and active/paused board cards show task health from the agents value. The board watches at most 50 cards.
-  const healthIds = selectedId ? (selected?.status === "active" || selected?.status === "waiting_human") && !selected.archivedAt ? [selected.id] : [] : mode === "board" && !archived ? visible.filter(task => task.status === "active" || task.status === "waiting_human").map(task => task.id) : [];
+  const activeIds = visible.filter(task => task.status === "active").map(task => task.id);
+  const pausedIds = visible.filter(task => task.status === "waiting_human").map(task => task.id).slice(0, Math.max(0, WATCH_LIMIT - activeIds.length));
+  const healthIds = selectedId ? (selected?.status === "active" || selected?.status === "waiting_human") && !selected.archivedAt ? [selected.id] : [] : mode === "board" && !archived ? [...activeIds, ...pausedIds] : [];
   const taskHealth = useTaskHealth(healthIds);
   const liftedTask = lift ? tasks.find(task => task.id === lift.id) : undefined;
   const overlay = lift && liftedTask?.status === lift.from ? lift : null;

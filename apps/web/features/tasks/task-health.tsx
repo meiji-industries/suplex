@@ -6,10 +6,7 @@ import { Badge } from "../../components/ui/badge.js";
 import { Button } from "../../components/ui/button.js";
 import { ProviderIcon } from "../../components/app/provider-icons.js";
 import { providerLabel } from "../agents/agent-display.js";
-import type { ProviderAuthPrompt } from "../../contracts/generated/ProviderAuthPrompt.js";
 import type { TaskHealthSchema } from "../../contracts/task-responses.js";
-import type { Task } from "../../contracts/tasks.js";
-import type { TaskActivity } from "./task-work.js";
 import { useOptionalCompanyContext } from "../../shell/company-context.js";
 
 export type TaskHealth = z.infer<typeof TaskHealthSchema>;
@@ -35,71 +32,6 @@ function duration(milliseconds: number): string {
 
 export function providerConnectionLabel(connection: Pick<TaskHealthProvider, "provider" | "label">): string {
   return connection.label?.trim() ? connection.label.trim() : providerLabel(connection.provider);
-}
-
-const LEGACY_AUTH_ERROR_PHRASES = [
-  "failed to authenticate",
-  "claude auth login",
-  "claude setup-token",
-  "opencode auth login",
-  "codex login",
-  "agy acp --login",
-  "please run /login",
-  "run /login",
-  "not logged in",
-  "logged out",
-  "not signed in",
-  "login reached its time limit",
-  "oauth token has expired",
-  "oauth token expired",
-  "invalid api key",
-  "invalid_api_key",
-  "authentication_error",
-  "authentication failed",
-  "authentication required",
-  "providerautherror",
-  "unauthenticated",
-  "no credentials",
-  "missing api key",
-  "login required",
-  "401 unauthorized",
-];
-
-/**
- * Fallback for tasks paused on a generic native_error question before structured providerAuth existed:
- * inspects the latest errored turn output in activity so existing paused tasks also show the reconnect UI.
- */
-export function legacyProviderAuthFromActivity(task: Task, activity: TaskActivity): ProviderAuthPrompt | undefined {
-  if (task.status !== "waiting_human" || task.humanQuestion?.kind !== "question" || task.humanQuestion.providerAuth) return undefined;
-  const text = task.humanQuestion.text;
-  if (!text.startsWith("The agent stopped the Coordinator turn (error).") && !text.startsWith("Suplex could not start the ")) return undefined;
-  const latest = [...activity.turns].reverse().find(turn => turn.result);
-  if (!latest?.result) return undefined;
-  let parsed: { state?: unknown; text?: unknown; native?: { error?: { name?: unknown; data?: { message?: unknown } } } };
-  try { parsed = JSON.parse(latest.result) as typeof parsed; }
-  catch { return undefined; }
-  if (parsed.state !== "error") return undefined;
-  const rawText = typeof parsed.text === "string" ? parsed.text : "";
-  const nativeErrorName = typeof parsed.native?.error?.name === "string" ? parsed.native.error.name : "";
-  const nativeErrorMessage = typeof parsed.native?.error?.data?.message === "string" ? parsed.native.error.data.message : "";
-  const matchedStructured = nativeErrorName.toLowerCase() === "providerautherror";
-  const normalized = rawText.toLowerCase();
-  if (!matchedStructured && !LEGACY_AUTH_ERROR_PHRASES.some(phrase => normalized.includes(phrase))) return undefined;
-  const session = activity.sessions.find(item => item.id === latest.sessionId);
-  const roleProfile = session?.kind === "worker"
-    ? (session.advisorRole ? task.advisorProfiles[session.advisorRole] : task.workerProfile) ?? task.workerProfile
-    : task.rootProfile;
-  const provider = session?.harness ?? roleProfile.provider;
-  const summarySource = (matchedStructured && nativeErrorMessage ? nativeErrorMessage : rawText).replace(/\s+/g, " ").trim();
-  const summary = summarySource.length > 280 ? summarySource.slice(0, 280).replace(/\s+\S*$/, "") : summarySource || `${providerLabel(provider)} authentication failed.`;
-  const providerInstanceId = roleProfile.providerInstanceId ?? undefined;
-  return {
-    provider,
-    ...(providerInstanceId ? { providerInstanceId } : {}),
-    label: providerLabel(provider),
-    agentRole: session?.label ?? "Coordinator",
-    summary,
-  };
 }
 
 /**

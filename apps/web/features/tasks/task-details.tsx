@@ -31,7 +31,7 @@ import { TaskPullRequestCard } from "./pull-request-card.js";
 import { showWorktreeMenu, TaskWorktreeMenu } from "./task-worktree-menu.js";
 import { workflowDefinition } from "./workflow-presentation.js";
 import { copyToClipboard } from "../../lib/clipboard.js";
-import { legacyProviderAuthFromActivity, providerConnectionLabel, ProviderDisconnectedAlert, TaskHealthBadges, type TaskHealth, type TaskHealthProvider } from "./task-health.js";
+import { providerConnectionLabel, ProviderDisconnectedAlert, TaskHealthBadges, type TaskHealth, type TaskHealthProvider } from "./task-health.js";
 import { ProviderReconnectDialog, type ProviderReconnectTarget } from "../settings/provider-reconnect-dialog.js";
 import { inAppStoreShell } from "../../shell/app-store.js";
 
@@ -109,8 +109,7 @@ export function TaskDetailsPage({ task, project, onChange, backHref, titleAction
   const editable = isTaskEditable(task);
   const readError = error || activityQuery.error?.message || "";
   const act = (action: TaskAction, body?: unknown) => actions.perform(() => runTaskAction(task.id, action, body), "The action failed");
-  const legacyProviderAuth = legacyProviderAuthFromActivity(task, activity);
-  const questionProviderAuth = task.humanQuestion?.kind === "question" ? task.humanQuestion.providerAuth ?? legacyProviderAuth : undefined;
+  const questionProviderAuth = task.humanQuestion?.kind === "question" ? task.humanQuestion.providerAuth : undefined;
   const disconnectedProviders = (health?.providers ?? []).filter(provider => provider.status === "not-connected" && !(questionProviderAuth && questionProviderAuth.provider === provider.provider && (questionProviderAuth.providerInstanceId ?? null) === (provider.providerInstanceId ?? null)));
   const openReconnectForHealth = (provider: TaskHealthProvider): void => {
     setReconnectTarget({
@@ -134,7 +133,7 @@ export function TaskDetailsPage({ task, project, onChange, backHref, titleAction
           <TaskWork task={task} activity={activity} onChange={onChange} current={task.status !== "active" || task.pullRequest || task.humanQuestion ? <div data-task-current className="-mx-4 px-4 py-3 sm:-mx-6 sm:px-6 lg:-mx-10 lg:px-10"><div className="mx-auto max-w-4xl space-y-3">
             {showsPullRequestCard(task) ? <TaskPullRequestCard task={task} onChange={onChange} /> : task.status === "active" ? null : ["backlog", "queued"].includes(task.status) ? <TaskQueueStatus task={task} editable={editable} busy={busy} onEdit={() => actions.run("edit")} onAction={action => void act(action)} /> : questionProviderAuth ? null : <p className="text-xs text-muted-foreground">{task.status === "delivered" ? "The delivery target is complete." : task.status === "cancelled" ? "The task is cancelled." : "Coordinator needs your answer."}</p>}
             {task.pullRequest && ["backlog", "queued"].includes(task.status) && task.queue.waitingOn.length ? <TaskQueueWaits task={task} /> : null}
-            {task.humanQuestion ? <TaskQuestion key={task.humanQuestion.id} question={task.humanQuestion} busy={busy} watchingPullRequest={task.workflowState.deliveryWait?.reason === "question"} providerAuthOverride={legacyProviderAuth} onAnswer={answer => act("answer", { questionId: task.humanQuestion?.id, ...answer })} onLimitDecision={limitDecision => act("answer", { questionId: task.humanQuestion?.id, limitDecision })} onProviderReconnected={() => activityQuery.refresh().then(() => undefined)} /> : null}
+            {task.humanQuestion ? <TaskQuestion key={task.humanQuestion.id} question={task.humanQuestion} busy={busy} watchingPullRequest={task.workflowState.deliveryWait?.reason === "question"} onAnswer={answer => act("answer", { questionId: task.humanQuestion?.id, ...answer })} onLimitDecision={limitDecision => act("answer", { questionId: task.humanQuestion?.id, limitDecision })} onProviderReconnected={() => activityQuery.refresh().then(() => undefined)} /> : null}
           </div></div> : null} />
         </div></div>
       </div>

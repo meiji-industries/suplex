@@ -72,8 +72,8 @@ struct Entry {
     observed: Option<(Instant, ProviderConnection)>,
     /// True when a runtime turn failed authentication on this login. Local CLI
     /// readiness checks often inspect files without testing model access, so
-    /// this state stays until a sign-in refresh, a successful turn, or a cache
-    /// invalidation clears it.
+    /// this state stays until a turn completes on the login or a sign-in pane
+    /// for it closes.
     auth_failed: bool,
     /// What a read returns before the first probe of the login ends. It does
     /// not change until then, so each read in that time returns the same value.
@@ -262,17 +262,30 @@ impl ProviderConnections {
         }
     }
 
-    /// Stores a fresh probe observation (for example from an explicit sign-in
-    /// status check) and clears any previous runtime auth failure.
+    /// Stores a probe observation from an explicit sign-in status check. A local
+    /// probe does not test model access, so it does not replace a
+    /// runtime-observed authentication failure.
     pub fn record(&self, key: &ConnectionKey, observed: ProviderConnection) {
         let mut entries = self
             .entries
             .lock()
             .expect("provider connections lock poisoned");
         let entry = entries.entry(key.clone()).or_default();
-        entry.auth_failed = false;
+        if entry.auth_failed {
+            return;
+        }
         entry.unchecked = None;
         entry.observed = Some((Instant::now(), observed));
+    }
+
+    /// True while a runtime turn failed authentication on this login and no
+    /// later turn or closed sign-in pane cleared it.
+    pub fn auth_failed(&self, key: &ConnectionKey) -> bool {
+        self.entries
+            .lock()
+            .expect("provider connections lock poisoned")
+            .get(key)
+            .is_some_and(|entry| entry.auth_failed)
     }
 }
 
@@ -440,8 +453,26 @@ mod tests {
         assert_eq!(cache.read(&key).status, ProviderConnectionStatus::Connected);
         assert_eq!(probes.load(Ordering::SeqCst), 1);
 
-        // Recording a fresh probe replaces a failure immediately.
+        // A status check does not replace a runtime failure.
         cache.record_auth_failure(&key, "Expired again".into());
+        cache.record(
+            &key,
+            ProviderConnection {
+                status: ProviderConnectionStatus::Connected,
+                summary: "Signed in".into(),
+                observed_at: "later".into(),
+            },
+        );
+        assert!(cache.auth_failed(&key));
+        assert_eq!(
+            cache.read(&key).status,
+            ProviderConnectionStatus::NotConnected
+        );
+        assert_eq!(cache.read(&key).summary, "Expired again");
+
+        // A closed sign-in pane clears it, and a status check is stored again.
+        cache.invalidate(&key);
+        assert!(!cache.auth_failed(&key));
         cache.record(
             &key,
             ProviderConnection {

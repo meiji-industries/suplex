@@ -10,10 +10,14 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Spinner } from "../../components/ui/spinner.js";
 import { ProviderIcon } from "../../components/app/provider-icons.js";
 import { copyToClipboard } from "../../lib/clipboard.js";
+import { useIsMobile } from "../../lib/hooks/use-mobile.js";
 import { useOptionalCompanyContext } from "../../shell/company-context.js";
 import { checkProviderConnection, closeProviderLogin, startProviderLogin } from "./lib/provider-login-api.js";
 
 const PaneTerminal = lazy(() => import("../tasks/task-chat/live-pane-terminal.js").then(module => ({ default: module.PaneTerminal })));
+
+/** The last sign-in pane close. A new pane waits for it, because the server reuses a pane for the same login. */
+let pendingClose: Promise<void> = Promise.resolve();
 
 export type ProviderReconnectTarget = {
   provider: HarnessKind;
@@ -23,18 +27,6 @@ export type ProviderReconnectTarget = {
   /** True when a runtime turn failed authentication (local CLI probes can still report loggedIn: true for expired OAuth sessions). */
   authFailed?: boolean | undefined;
 };
-
-export function defaultProviderLoginCommand(provider: HarnessKind): string {
-  switch (provider) {
-    case "claude-code": return "claude auth login";
-    case "codex": return "codex login";
-    case "opencode": return "opencode auth login";
-    case "devin": return "devin auth login";
-    case "pi": return "pi";
-    case "omp": return "omp login";
-    case "antigravity": return "agy acp --login";
-  }
-}
 
 export function ProviderReconnectDialog({
   target,
@@ -51,12 +43,13 @@ export function ProviderReconnectDialog({
 }): ReactElement {
   const context = useOptionalCompanyContext();
   const isAdmin = context?.user?.role === "admin";
+  const isMobile = useIsMobile();
+  const canOpenTerminal = isAdmin && !isMobile;
   const [paneId, setPaneId] = useState<string | null>(null);
   const [opening, setOpening] = useState(false);
   const [terminalError, setTerminalError] = useState("");
   const [connection, setConnection] = useState<ProviderConnectionResponse | null>(null);
   const [checking, setChecking] = useState(false);
-  const [probeOptimistic, setProbeOptimistic] = useState(false);
   const [copied, setCopied] = useState(false);
   const [continuing, setContinuing] = useState(false);
   const [continueError, setContinueError] = useState("");
@@ -69,28 +62,34 @@ export function ProviderReconnectDialog({
     const active = paneRef.current;
     paneRef.current = null;
     setPaneId(null);
-    if (active) await closeProviderLogin(active);
+    if (active) {
+      pendingClose = closeProviderLogin(active);
+      await pendingClose;
+    }
   }, []);
 
-  const openTerminal = useCallback(async (nextTarget: ProviderReconnectTarget): Promise<void> => {
+  const openTerminal = useCallback(async (nextTarget: ProviderReconnectTarget, isCancelled: () => boolean = () => false): Promise<void> => {
     setOpening(true);
     setTerminalError("");
     try {
-      const session = await startProviderLogin({
-        provider: nextTarget.provider,
-        providerInstanceId: nextTarget.providerInstanceId,
-      });
+      await pendingClose;
+      if (isCancelled()) return;
+      const session = await startProviderLogin({ provider: nextTarget.provider, providerInstanceId: nextTarget.providerInstanceId });
+      if (isCancelled()) {
+        pendingClose = closeProviderLogin(session.paneId);
+        return;
+      }
       setPaneId(session.paneId);
     } catch (reason) {
-      setTerminalError(reason instanceof Error ? reason.message : "Suplex could not open a sign-in terminal.");
+      if (!isCancelled()) setTerminalError(reason instanceof Error ? reason.message : "Suplex could not open a sign-in terminal.");
     } finally {
-      setOpening(false);
+      if (!isCancelled()) setOpening(false);
     }
   }, []);
 
   const refreshConnection = useCallback(async (
     nextTarget: ProviderReconnectTarget,
-    options: { initial?: boolean; manual?: boolean } = {},
+    options: { manual?: boolean } = {},
   ): Promise<void> => {
     if (options.manual) setChecking(true);
     try {
@@ -99,11 +98,6 @@ export function ProviderReconnectDialog({
         providerInstanceId: nextTarget.providerInstanceId,
       });
       setConnection(observed);
-      if (options.initial && nextTarget.authFailed && observed.status === "connected") {
-        setProbeOptimistic(true);
-      } else if (options.manual || observed.status !== "connected") {
-        setProbeOptimistic(false);
-      }
     } catch {
       // Keep the last observation; sign-in and retry never depend on the probe.
     } finally {
@@ -116,31 +110,11 @@ export function ProviderReconnectDialog({
     setPaneId(null);
     setTerminalError("");
     setConnection(null);
-    setProbeOptimistic(false);
     setContinueError("");
     if (!isAdmin) return;
     let cancelled = false;
-    void refreshConnection(target, { initial: true });
-    void (async () => {
-      setOpening(true);
-      try {
-        const session = await startProviderLogin({
-          provider: target.provider,
-          providerInstanceId: target.providerInstanceId,
-        });
-        if (cancelled) {
-          await closeProviderLogin(session.paneId);
-          return;
-        }
-        setPaneId(session.paneId);
-      } catch (reason) {
-        if (!cancelled) {
-          setTerminalError(reason instanceof Error ? reason.message : "Suplex could not open a sign-in terminal.");
-        }
-      } finally {
-        if (!cancelled) setOpening(false);
-      }
-    })();
+    void refreshConnection(target);
+    if (canOpenTerminal) void openTerminal(target, () => cancelled);
     const timer = window.setInterval(() => {
       void refreshConnection(target);
     }, 3_000);
@@ -149,9 +123,9 @@ export function ProviderReconnectDialog({
       window.clearInterval(timer);
       const active = paneRef.current;
       paneRef.current = null;
-      if (active) void closeProviderLogin(active);
+      if (active) pendingClose = closeProviderLogin(active);
     };
-  }, [targetKey, isAdmin, refreshConnection]);
+  }, [targetKey, isAdmin, canOpenTerminal, refreshConnection]);
 
   useEffect(() => {
     if (!copied) return;
@@ -182,8 +156,10 @@ export function ProviderReconnectDialog({
   };
 
   const label = target?.label ?? "";
-  const verifiedConnected = connection?.status === "connected" && !probeOptimistic;
-  const loginCommand = connection?.loginCommand ?? (target ? defaultProviderLoginCommand(target.provider) : "");
+  const probeConnected = connection?.status === "connected";
+  const untested = probeConnected && (target?.authFailed === true || connection.runtimeAuthFailed);
+  const verifiedConnected = probeConnected && !untested;
+  const loginCommand = connection?.loginCommand ?? "";
   const busy = continuing || continueBusy;
 
   return (
@@ -196,14 +172,18 @@ export function ProviderReconnectDialog({
               <DialogTitle>Sign in to {label}</DialogTitle>
               {verifiedConnected
                 ? <Badge variant="secondary" data-provider-reconnect-status="connected"><CheckCircle2 />{connection.account ? `Connected · ${connection.account}` : "Connected"}</Badge>
-                : connection?.status === "not-connected" || target.authFailed
-                  ? <Badge variant="destructive" data-provider-reconnect-status="not-connected">{probeOptimistic ? "Sign-in necessary" : "Not signed in"}</Badge>
-                  : <Badge variant="outline" data-provider-reconnect-status="unknown"><CircleAlert />Status unknown</Badge>}
+                : untested
+                  ? <Badge variant="outline" data-provider-reconnect-status="untested"><CircleAlert />Model access is not tested</Badge>
+                  : connection?.status === "not-connected" || (connection === null && target.authFailed)
+                    ? <Badge variant="destructive" data-provider-reconnect-status="not-connected">Not signed in</Badge>
+                    : <Badge variant="outline" data-provider-reconnect-status="unknown"><CircleAlert />Status unknown</Badge>}
             </div>
             <DialogDescription>
               {verifiedConnected
                 ? `${label} is signed in. ${onContinue ? "Continue the task or close this dialog." : "Close this dialog."}`
-                : `${label} cannot run models until you sign in again.`}
+                : untested
+                  ? `${label} reports a sign-in. Suplex cannot test model access. Sign in again${onContinue ? ", then select Retry and continue" : ""}.`
+                  : `${label} cannot run models until you sign in again.`}
             </DialogDescription>
           </DialogHeader>
 
@@ -217,37 +197,45 @@ export function ProviderReconnectDialog({
 
           {isAdmin ? (
             <div className="space-y-3">
-              {terminalError ? (
-                <Alert variant="destructive">
-                  <Terminal />
-                  <AlertTitle>Sign-in terminal is not available</AlertTitle>
-                  <AlertDescription>
-                    <p className="text-muted-foreground">{terminalError}</p>
-                    <div className="mt-2 flex flex-wrap items-center gap-2 text-foreground">
-                      <Button type="button" size="sm" variant="outline" disabled={opening} onClick={() => void openTerminal(target)}>
-                        Retry terminal
-                      </Button>
+              {canOpenTerminal ? (
+                terminalError ? (
+                  <Alert variant="destructive">
+                    <Terminal />
+                    <AlertTitle>Sign-in terminal is not available</AlertTitle>
+                    <AlertDescription>
+                      <p className="text-muted-foreground">{terminalError}</p>
+                      <div className="mt-2 flex flex-wrap items-center gap-2 text-foreground">
+                        <Button type="button" size="sm" variant="outline" disabled={opening} onClick={() => void openTerminal(target)}>
+                          Retry the terminal
+                        </Button>
+                      </div>
+                    </AlertDescription>
+                  </Alert>
+                ) : (
+                  <div className="flex h-80 flex-col overflow-hidden rounded-md border bg-background sm:h-96" role="region" aria-label={`Sign-in terminal for ${label}`}>
+                    <div className="flex h-8 shrink-0 items-center justify-between border-b bg-muted/40 px-3 text-xs text-muted-foreground">
+                      <span className="truncate font-medium text-foreground">Sign-in terminal · {label}</span>
+                      {opening ? <span className="flex items-center gap-1.5"><Spinner />Sign-in starts</span> : <span>Sign in below</span>}
                     </div>
-                  </AlertDescription>
-                </Alert>
+                    <div className="min-h-0 flex-1 p-1.5">
+                      {paneId
+                        ? <Suspense fallback={null}><PaneTerminal path={`/api/admin/provider-login/${encodeURIComponent(paneId)}/terminal`} interactive paneId={paneId} label={`Sign-in pane for ${label}`} /></Suspense>
+                        : <div className="flex h-full items-center justify-center gap-2 text-xs text-muted-foreground" aria-busy="true"><Spinner /><span>Suplex starts the sign-in terminal.</span></div>}
+                    </div>
+                  </div>
+                )
               ) : (
-                <div className="flex h-80 flex-col overflow-hidden rounded-md border bg-background sm:h-96" role="region" aria-label={`Sign-in terminal for ${label}`}>
-                  <div className="flex h-8 shrink-0 items-center justify-between border-b bg-muted/40 px-3 text-xs text-muted-foreground">
-                    <span className="truncate font-medium text-foreground">Sign-in terminal · {label}</span>
-                    {opening ? <span className="flex items-center gap-1.5"><Spinner />Sign-in starts</span> : <span>Sign in below</span>}
-                  </div>
-                  <div className="min-h-0 flex-1 p-1.5">
-                    {paneId
-                      ? <Suspense fallback={null}><PaneTerminal path={`/api/admin/provider-login/${encodeURIComponent(paneId)}/terminal`} interactive paneId={paneId} label={`Sign-in pane for ${label}`} /></Suspense>
-                      : <div className="flex h-full items-center justify-center gap-2 text-xs text-muted-foreground" aria-busy="true"><Spinner /><span>Suplex starts the sign-in terminal.</span></div>}
-                  </div>
-                </div>
+                <Alert>
+                  <Terminal />
+                  <AlertTitle>Sign-in terminal is not available on this screen</AlertTitle>
+                  <AlertDescription>Run the command on the Suplex host. Then select Check the status.</AlertDescription>
+                </Alert>
               )}
 
               {loginCommand ? (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/20 px-3 py-2 text-xs">
-                  <span className="text-muted-foreground">Or run on the Suplex host: <code className="font-mono text-foreground">{loginCommand}</code></span>
-                  <Button type="button" size="xs" variant="outline" aria-label="Copy sign-in command" onClick={() => { void copyToClipboard(loginCommand, "Copied the sign-in command to clipboard").then(setCopied); }}>
+                  <span className="text-muted-foreground">{isMobile ? "Run on the Suplex host:" : "Or run on the Suplex host:"} <code className="break-all font-mono text-foreground">{loginCommand}</code></span>
+                  <Button type="button" size="xs" variant="outline" aria-label="Copy the sign-in command" onClick={() => { void copyToClipboard(loginCommand, "Copied the sign-in command to clipboard").then(setCopied); }}>
                     {copied ? <Check /> : <Copy />}{copied ? "Copied" : "Copy"}
                   </Button>
                 </div>
@@ -267,7 +255,7 @@ export function ProviderReconnectDialog({
             <div className="flex items-center gap-2">
               {isAdmin ? (
                 <Button type="button" size="sm" variant="outline" disabled={checking || busy} onClick={() => void refreshConnection(target, { manual: true })}>
-                  <RefreshCw className={checking ? "animate-spin" : undefined} />Check status
+                  {checking ? <Spinner /> : <RefreshCw />}Check the status
                 </Button>
               ) : null}
             </div>

@@ -433,6 +433,7 @@ mod tests {
             Some("connected" | "not-connected" | "unknown")
         ));
         assert_eq!(body["loginCommand"], "claude auth login");
+        assert_eq!(body["runtimeAuthFailed"], false);
 
         let created: Value = request(Method::POST, "/api/admin/provider-instances")
             .json(&json!({"provider":"claude-code","label":"Dedicated"}))
@@ -452,7 +453,9 @@ mod tests {
         .unwrap();
         assert_eq!(instance_conn.status(), 200);
         let instance_body: Value = instance_conn.json().await.unwrap();
-        assert_eq!(instance_body["loginCommand"], "claude auth login");
+        let command = instance_body["loginCommand"].as_str().unwrap();
+        assert!(command.contains("CLAUDE_CONFIG_DIR="), "{command}");
+        assert!(command.ends_with("auth login"), "{command}");
 
         assert_eq!(
             request(

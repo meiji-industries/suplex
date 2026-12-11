@@ -1995,118 +1995,114 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    struct AuthErrorHarness;
+    impl crate::runtimes::task_harness::NativeSessionReader for AuthErrorHarness {
+        fn history<'a>(
+            &'a self,
+            _session: &'a ReaderSession<'_>,
+        ) -> crate::runtimes::task_harness::HarnessFuture<'a, std::io::Result<Vec<Value>>> {
+            unreachable!("not called")
+        }
+        fn execution<'a>(
+            &'a self,
+            _session: &'a ReaderSession<'_>,
+        ) -> crate::runtimes::task_harness::HarnessFuture<
+            'a,
+            std::io::Result<(Vec<crate::runtimes::native::NativeTool>, Value)>,
+        > {
+            unreachable!("not called")
+        }
+        fn turn_evidence<'a>(
+            &'a self,
+            _session: &'a ReaderSession<'_>,
+            _turn_id: &'a str,
+        ) -> crate::runtimes::task_harness::HarnessFuture<
+            'a,
+            std::io::Result<Option<Vec<crate::runtimes::native::NativeTool>>>,
+        > {
+            unreachable!("not called")
+        }
+        fn timeline<'a>(
+            &'a self,
+            _session: &'a ReaderSession<'_>,
+            _pricing: Option<&'a crate::profiles::model_pricing::ModelPricingCatalog>,
+        ) -> crate::runtimes::task_harness::HarnessFuture<
+            'a,
+            std::io::Result<crate::runtimes::task_harness::NativeTimeline>,
+        > {
+            unreachable!("not called")
+        }
+        fn busy<'a>(
+            &'a self,
+            _session: &'a ReaderSession<'_>,
+        ) -> crate::runtimes::task_harness::HarnessFuture<'a, std::io::Result<bool>> {
+            unreachable!("not called")
+        }
+    }
+    impl TaskHarness for AuthErrorHarness {
+        fn new_session_id(&self) -> String {
+            "sess-auth".into()
+        }
+        fn observe<'a>(
+            &'a self,
+            _session: SessionRef<'a>,
+            _turn_id: &'a str,
+            _dispatch: crate::runtimes::task_harness::DispatchState,
+            _generation: Option<&'a str>,
+        ) -> crate::runtimes::task_harness::HarnessFuture<'a, std::io::Result<PromptObservation>>
+        {
+            unreachable!("not called")
+        }
+        fn dispatch<'a>(
+            &'a self,
+            _scope: &'a crate::runtimes::task_harness::TaskScope<'_>,
+            _turn_id: &'a str,
+            _prompt: &'a str,
+            _claim: crate::runtimes::task_harness::DispatchClaim<'a>,
+        ) -> crate::runtimes::task_harness::HarnessFuture<
+            'a,
+            Result<PromptObservation, Box<dyn std::error::Error + Send + Sync>>,
+        > {
+            unreachable!("not called")
+        }
+        fn recover_dispatch<'a>(
+            &'a self,
+            _session: SessionRef<'a>,
+            _turn_id: &'a str,
+            _generation: &'a str,
+        ) -> crate::runtimes::task_harness::HarnessFuture<'a, std::io::Result<PromptObservation>>
+        {
+            unreachable!("not called")
+        }
+        fn result_text<'a>(
+            &'a self,
+            _directory: &'a Path,
+            _turn_id: &'a str,
+        ) -> crate::runtimes::task_harness::HarnessFuture<'a, std::io::Result<String>> {
+            Box::pin(async {
+                Ok("Failed to authenticate: this login reached its time limit and cannot be renewed. Run claude auth login to sign in again".into())
+            })
+        }
+        fn native<'a>(
+            &'a self,
+            _directory: &'a Path,
+            _turn_id: &'a str,
+            base: Value,
+        ) -> crate::runtimes::task_harness::HarnessFuture<'a, std::io::Result<Value>> {
+            Box::pin(async move { Ok(base) })
+        }
+        fn stop<'a>(
+            &'a self,
+            _directory: &'a Path,
+            _native_session_id: Option<&'a str>,
+        ) -> crate::runtimes::task_harness::HarnessFuture<'a, std::io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
     #[tokio::test]
     async fn coordinator_provider_auth_error_pauses_with_structured_prompt_and_resumes_without_gate()
      {
-        struct AuthErrorHarness;
-        impl crate::runtimes::task_harness::NativeSessionReader for AuthErrorHarness {
-            fn history<'a>(
-                &'a self,
-                _session: &'a ReaderSession<'_>,
-            ) -> crate::runtimes::task_harness::HarnessFuture<'a, std::io::Result<Vec<Value>>>
-            {
-                unreachable!("not called")
-            }
-            fn execution<'a>(
-                &'a self,
-                _session: &'a ReaderSession<'_>,
-            ) -> crate::runtimes::task_harness::HarnessFuture<
-                'a,
-                std::io::Result<(Vec<crate::runtimes::native::NativeTool>, Value)>,
-            > {
-                unreachable!("not called")
-            }
-            fn turn_evidence<'a>(
-                &'a self,
-                _session: &'a ReaderSession<'_>,
-                _turn_id: &'a str,
-            ) -> crate::runtimes::task_harness::HarnessFuture<
-                'a,
-                std::io::Result<Option<Vec<crate::runtimes::native::NativeTool>>>,
-            > {
-                unreachable!("not called")
-            }
-            fn timeline<'a>(
-                &'a self,
-                _session: &'a ReaderSession<'_>,
-                _pricing: Option<&'a crate::profiles::model_pricing::ModelPricingCatalog>,
-            ) -> crate::runtimes::task_harness::HarnessFuture<
-                'a,
-                std::io::Result<crate::runtimes::task_harness::NativeTimeline>,
-            > {
-                unreachable!("not called")
-            }
-            fn busy<'a>(
-                &'a self,
-                _session: &'a ReaderSession<'_>,
-            ) -> crate::runtimes::task_harness::HarnessFuture<'a, std::io::Result<bool>>
-            {
-                unreachable!("not called")
-            }
-        }
-        impl TaskHarness for AuthErrorHarness {
-            fn new_session_id(&self) -> String {
-                "sess-auth".into()
-            }
-            fn observe<'a>(
-                &'a self,
-                _session: SessionRef<'a>,
-                _turn_id: &'a str,
-                _dispatch: crate::runtimes::task_harness::DispatchState,
-                _generation: Option<&'a str>,
-            ) -> crate::runtimes::task_harness::HarnessFuture<'a, std::io::Result<PromptObservation>>
-            {
-                unreachable!("not called")
-            }
-            fn dispatch<'a>(
-                &'a self,
-                _scope: &'a crate::runtimes::task_harness::TaskScope<'_>,
-                _turn_id: &'a str,
-                _prompt: &'a str,
-                _claim: crate::runtimes::task_harness::DispatchClaim<'a>,
-            ) -> crate::runtimes::task_harness::HarnessFuture<
-                'a,
-                Result<PromptObservation, Box<dyn std::error::Error + Send + Sync>>,
-            > {
-                unreachable!("not called")
-            }
-            fn recover_dispatch<'a>(
-                &'a self,
-                _session: SessionRef<'a>,
-                _turn_id: &'a str,
-                _generation: &'a str,
-            ) -> crate::runtimes::task_harness::HarnessFuture<'a, std::io::Result<PromptObservation>>
-            {
-                unreachable!("not called")
-            }
-            fn result_text<'a>(
-                &'a self,
-                _directory: &'a Path,
-                _turn_id: &'a str,
-            ) -> crate::runtimes::task_harness::HarnessFuture<'a, std::io::Result<String>>
-            {
-                Box::pin(async {
-                    Ok("Failed to authenticate: this login reached its time limit and cannot be renewed. Run claude auth login to sign in again".into())
-                })
-            }
-            fn native<'a>(
-                &'a self,
-                _directory: &'a Path,
-                _turn_id: &'a str,
-                base: Value,
-            ) -> crate::runtimes::task_harness::HarnessFuture<'a, std::io::Result<Value>>
-            {
-                Box::pin(async move { Ok(base) })
-            }
-            fn stop<'a>(
-                &'a self,
-                _directory: &'a Path,
-                _native_session_id: Option<&'a str>,
-            ) -> crate::runtimes::task_harness::HarnessFuture<'a, std::io::Result<()>> {
-                Box::pin(async { Ok(()) })
-            }
-        }
-
         let (directory, mut database, root) = fixture("standard");
         let turn = root_session_store::send_note(&mut database, &root.task_id, "Start", Utc::now())
             .unwrap();
@@ -2149,6 +2145,8 @@ mod tests {
         assert_eq!(stored.question_id, question_id);
         assert_eq!(stored.prompt.agent_role, "Coordinator");
         assert!(stored.prompt.summary.contains("Failed to authenticate"));
+        let key = profile_connection_key(&rows.control.root_profile);
+        assert!(crate::profiles::connection_cache::HOST.auth_failed(&key));
 
         let projected = crate::tasks::response::task_question(
             rows.control.human_question.clone(),
@@ -2165,6 +2163,112 @@ mod tests {
         assert_eq!(serialized["providerAuth"]["agentRole"], "Coordinator");
 
         // Answering resumes immediately even without refreshing connection_cache (no mirror gates).
+        root_session_store::answer_human(
+            &mut database,
+            &root.task_id,
+            &question_id,
+            "Signed in. Retry the turn and continue.",
+            false,
+            None,
+            Utc::now(),
+        )
+        .unwrap();
+        let resumed = root_session_store::root_observation_rows(&database, &root.task_id).unwrap();
+        assert_eq!(
+            resumed.control.status,
+            crate::tasks::control::TaskStatus::Active
+        );
+        assert!(resumed.control.workflow_state.provider_auth.is_none());
+        crate::profiles::connection_cache::HOST.invalidate(&key);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_provider_auth_error_pauses_with_worker_role() {
+        let (directory, mut database, root) = fixture("standard");
+        let worker = root_session_store::launch_standard_worker(
+            &mut database,
+            &root,
+            "Implement the fix",
+            "Implement the fix",
+            None,
+            Utc::now(),
+        )
+        .unwrap();
+        let turn = root_session_store::pending_turns(&database, &worker.id)
+            .unwrap()
+            .remove(0);
+        root_session_store::mark_prompted(&mut database, &turn, None, Utc::now()).unwrap();
+        let database_path = directory.join("suplex.sqlite");
+        let rows = root_session_store::root_observation_rows(&database, &root.task_id).unwrap();
+        let delegate = delegate_launch(&rows, &worker.id, &turn.id);
+        let environment = HashMap::new();
+        let host = RecoveryHost {
+            database_path: &database_path,
+            artifact_root: &directory,
+            task_id: &root.task_id,
+            executable: None,
+            inherited_environment: &environment,
+            usage: ObservedTaskLimitUsage {
+                estimated_cost_usd: None,
+            },
+        };
+        let session_launch = SessionLaunch {
+            rows: &rows,
+            session: &worker,
+            delegate: Some(&delegate),
+            profile: &delegate.profile,
+            harness: &AuthErrorHarness,
+            owner: "owner-test",
+        };
+        let bound = BoundSession {
+            host: &host,
+            launch: &session_launch,
+            native_id: "worker-auth-native",
+        };
+        let observation = PromptObservation {
+            state: PromptState::Error,
+            admission_observed: true,
+            retry_allowed: false,
+            reason: "native_error",
+            unsettled_tool_ids: Vec::new(),
+            native_final_observed: true,
+            process_running: false,
+            execution_uncertain: false,
+        };
+        assert!(
+            complete_worker_if_terminal(&mut database, &bound, &turn, &observation, &delegate)
+                .await
+                .unwrap()
+        );
+        let after = root_session_store::root_observation_rows(&database, &root.task_id).unwrap();
+        assert_eq!(
+            after.control.status,
+            crate::tasks::control::TaskStatus::WaitingHuman
+        );
+        let question_id = after
+            .control
+            .human_question_id
+            .clone()
+            .expect("question id");
+        let stored = after
+            .control
+            .workflow_state
+            .provider_auth
+            .as_ref()
+            .expect("provider auth stored");
+        assert_eq!(stored.question_id, question_id);
+        assert_eq!(stored.prompt.agent_role, "Worker");
+        let expected_label =
+            crate::profiles::provider_auth::provider_label(delegate.profile.provider);
+        assert_eq!(
+            after.control.human_question.as_deref(),
+            Some(crate::profiles::provider_auth::question_text(expected_label, "Worker").as_str())
+        );
+        let key = profile_connection_key(&delegate.profile);
+        assert!(crate::profiles::connection_cache::HOST.auth_failed(&key));
+        crate::profiles::connection_cache::HOST.invalidate(&key);
+
         root_session_store::answer_human(
             &mut database,
             &root.task_id,

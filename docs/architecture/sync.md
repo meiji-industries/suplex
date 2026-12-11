@@ -38,7 +38,7 @@ of every subscribed company and the stored values of every open task.
 | Task costs | Company | Change of the stored usage rows that the costs read. The recompute runs apart from the tail thread. | `costs`, whole | `taskCostsKey(user, company)` |
 | Projects | Company | Commit that changes a project of the company | `projects`, whole | `projectsKey(user, company)` |
 | Agents of watched tasks | Watch | Each observer pass (1 s) | `agents`, one entry per changed task | Each `["task-agents", user, company, ids]` batch that holds the task |
-| Task health of watched tasks: `health.providers` (provider, sign-in status, summary, and probe time of each login that the task's profiles use), `health.retries`, `health.lastProgressAt`, and `health.usualTurnSeconds` | Watch | Each observer pass (1 s), in the same entry as the agents. A provider probe runs at most once per login in 60 s. | `agents[].health` | Same batches as the agents |
+| Task health of watched tasks: `health.providers` (provider, `providerInstanceId`, `label`, sign-in status, summary, and probe time of each login that the task's profiles use), `health.retries`, `health.lastProgressAt`, and `health.usualTurnSeconds` | Watch | Each observer pass (1 s), in the same entry as the agents. A provider probe runs at most once per login in 60 s. | `agents[].health` | Same batches as the agents |
 | Open task | Watch | Commit | `openTask.task` | `taskObservationKey(...)` + `"task"` |
 | Open task activity | Watch | Commit, its task Shell opens or closes, or setup state changes | `openTask.activity` | `+ "activity"` |
 | Open task execution and timeline | Watch | Every second observer pass (2 s) | `openTask.execution`, `openTask.timeline` | `+ "execution"`, `+ "timeline"` |
@@ -77,8 +77,12 @@ waits for a probe: before the first probe ends it returns `unknown`, and after
 60 s it starts one probe in the background and returns the previous
 observation. A later observer pass sends the result.
 These values are display observations. No command, control, or task status
-depends on them. Active board cards (at most 50) and the open active task watch
-them; without the socket they poll the agents route in batches of 10.
+depends on them. A turn that fails provider authentication marks its login not
+connected in the cache. A local probe does not replace that mark. A turn that
+completes on the login, or a sign-in pane that closes, clears it. The mark is a
+display observation and never gates a command. Active board cards (at most 50)
+and the open active task watch them; without the socket they poll the agents
+route in batches of 10.
 
 **Watches.** Components declare what they show with `useSyncWatch`.
 `TaskDataProvider` sends one `watch` request with every declared agent task and

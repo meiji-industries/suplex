@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { CircleAlert } from "lucide-react";
 import type { Task } from "../../contracts/tasks.js";
-import type { ProviderAuthPrompt } from "../../contracts/generated/ProviderAuthPrompt.js";
 import { Questionnaire, QuestionnaireActions, QuestionnaireChoice, QuestionnaireChoiceDescription, QuestionnaireChoices, QuestionnaireDescription, QuestionnaireError, QuestionnaireInput, QuestionnaireItem, QuestionnaireSubmit, QuestionnaireTitle } from "../../components/ui/questionnaire.js";
 import { Alert, AlertDescription, AlertTitle } from "../../components/ui/alert.js";
 import { Badge } from "../../components/ui/badge.js";
@@ -21,7 +20,6 @@ export function TaskQuestion({
   question,
   busy,
   watchingPullRequest = false,
-  providerAuthOverride,
   onAnswer,
   onLimitDecision,
   onProviderReconnected,
@@ -29,7 +27,6 @@ export function TaskQuestion({
   question: NonNullable<Task["humanQuestion"]>;
   busy: boolean;
   watchingPullRequest?: boolean;
-  providerAuthOverride?: ProviderAuthPrompt | undefined;
   onAnswer: (answer: { answer: string; confirmCommandsStopped: boolean }) => Promise<void>;
   onLimitDecision: (decision: TaskLimitDecision) => Promise<void>;
   onProviderReconnected?: (() => Promise<void> | void) | undefined;
@@ -62,7 +59,7 @@ export function TaskQuestion({
     </section>;
   }
 
-  const providerAuth = question.providerAuth ?? providerAuthOverride;
+  const providerAuth = question.providerAuth;
   if (providerAuth) {
     const retryContinue = (): Promise<void> => onAnswer({
       answer: `${providerAuth.label} is signed in. Retry the turn and continue.`,
@@ -85,7 +82,7 @@ export function TaskQuestion({
           <div className="mt-1 space-y-3 text-foreground">
             <p className="text-muted-foreground">Suplex paused the {providerAuth.agentRole} turn because {providerAuth.label} could not authenticate. Sign in to {providerAuth.label}, then retry the task.</p>
             {providerAuth.summary ? (
-              <p className="rounded-md border border-destructive/20 bg-destructive/5 px-2.5 py-2 font-mono text-xs text-foreground" data-provider-auth-summary>{providerAuth.summary}</p>
+              <p className="break-words font-mono text-xs" data-provider-auth-summary>{providerAuth.summary}</p>
             ) : null}
             <div className="flex flex-wrap items-center gap-2">
               {isAdmin ? (

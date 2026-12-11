@@ -46,12 +46,14 @@ pub struct ProviderLoginResponse {
 pub struct ProviderConnectionResponse {
     pub status: ProviderConnectionStatus,
     pub summary: String,
+    /// A task turn failed authentication on this login and no later turn or
+    /// sign-in cleared it. The local probe in `status` cannot test model access.
+    pub runtime_auth_failed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub account: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub login_command: Option<String>,
+    /// The command that signs in to this login on the host.
+    pub login_command: String,
 }
 
 use super::{
@@ -256,19 +258,22 @@ async fn start(
     .await
 }
 
-fn connection_response(provider: &str, value: &Value) -> Response {
+fn connection_response(provider: &str, key: Option<&ConnectionKey>, value: &Value) -> Response {
     let observed = ProviderConnection::from_value(value);
     let account = value["account"]
         .as_str()
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
-    let login_command = Some(provider_readiness::login_remedy(provider))
-        .filter(|cmd| !cmd.is_empty())
-        .map(str::to_owned);
+    let home = key.and_then(|key| key.home_directory.as_deref());
+    let login_command = match home {
+        Some(home) => provider_login::login_command(provider, Some(home)),
+        None => provider_readiness::login_remedy(provider).to_owned(),
+    };
     let mut response = Json(ProviderConnectionResponse {
         status: observed.status,
         summary: observed.summary,
+        runtime_auth_failed: key.is_some_and(|key| connection_cache::HOST.auth_failed(key)),
         account,
         login_command,
     })
@@ -296,16 +301,17 @@ async fn provider_connection(
         return with_cookies(*response, cookies);
     }
     let value = provider_connection::provider_connection(&provider_id).await;
-    if let Some(kind) = HarnessKind::parse(&provider_id) {
-        connection_cache::HOST.record(
-            &ConnectionKey {
-                provider: kind,
-                home_directory: None,
-            },
-            ProviderConnection::from_value(&value),
-        );
+    let key = HarnessKind::parse(&provider_id).map(|provider| ConnectionKey {
+        provider,
+        home_directory: None,
+    });
+    if let Some(key) = &key {
+        connection_cache::HOST.record(key, ProviderConnection::from_value(&value));
     }
-    with_cookies(connection_response(&provider_id, &value), cookies)
+    with_cookies(
+        connection_response(&provider_id, key.as_ref(), &value),
+        cookies,
+    )
 }
 
 async fn instance_connection(
@@ -341,16 +347,14 @@ async fn instance_connection(
             environment.insert("CLAUDE_CONFIG_DIR".into(), home.clone());
             let check = provider_readiness::check(&provider, Some(environment), true).await;
             let value = connection_from_health(&check);
-            if let Some(kind) = HarnessKind::parse(&provider) {
-                connection_cache::HOST.record(
-                    &ConnectionKey {
-                        provider: kind,
-                        home_directory: Some(home),
-                    },
-                    ProviderConnection::from_value(&value),
-                );
+            let key = HarnessKind::parse(&provider).map(|provider| ConnectionKey {
+                provider,
+                home_directory: Some(home),
+            });
+            if let Some(key) = &key {
+                connection_cache::HOST.record(key, ProviderConnection::from_value(&value));
             }
-            connection_response(&provider, &value)
+            connection_response(&provider, key.as_ref(), &value)
         }
     };
     with_cookies(response, cookies)

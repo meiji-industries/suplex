@@ -305,7 +305,7 @@ export function HealthRow({ check, compact = false, flush = false, expandable = 
         {signedOutProvider && user?.role === "admin" ? <div className="mt-3"><Button type="button" size="sm" onClick={() => setReconnectTarget({ provider: signedOutProvider, label: check.label, summary: check.summary, authFailed: false })}>Sign in to {check.label}</Button></div> : null}
         {disk.length === 0 ? <HealthTechnicalDetails check={check} /> : null}
       </Collapsible.Panel>
-      <ProviderReconnectDialog target={reconnectTarget} onOpenChange={open => { if (!open) setReconnectTarget(null); }} onReconnected={() => refresh()} />
+      {signedOutProvider ? <ProviderReconnectDialog target={reconnectTarget} onOpenChange={open => { if (!open) setReconnectTarget(null); }} onReconnected={() => refresh()} /> : null}
     </Collapsible.Root>
   );
 }

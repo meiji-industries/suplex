@@ -9,8 +9,9 @@ use serde_json::Value;
 use super::{
     Contract, ContractResult, Fields, MAX, choice, flag, formatted, int, number, one_of, rule, text,
 };
-use crate::platform::environment_settings::{
-    self, EnvironmentSettings, MAX_MIN_FREE_DISK_GB, UpdateChannel,
+use crate::platform::{
+    environment_settings::{self, EnvironmentSettings, MAX_MIN_FREE_DISK_GB, UpdateChannel},
+    experiments::{Experiment, ExperimentState},
 };
 
 pub const CLIENT_STATES: &[&str] = &[
@@ -117,6 +118,55 @@ pub struct ExperimentsResponse {
     pub host_terminal: bool,
 }
 
+/// One opt-in experiment in Settings > Experiments.
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ExperimentItemResponse {
+    pub key: Experiment,
+    pub label: String,
+    pub description: String,
+    pub enabled: bool,
+    pub overridden_by_env: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub env_override: Option<String>,
+}
+
+impl From<ExperimentState> for ExperimentItemResponse {
+    fn from(state: ExperimentState) -> Self {
+        Self {
+            key: state.spec.key,
+            label: state.spec.label.to_owned(),
+            description: state.spec.description.to_owned(),
+            enabled: state.enabled,
+            overridden_by_env: state.overridden_by_env,
+            env_override: state.spec.env_override.map(str::to_owned),
+        }
+    }
+}
+
+/// `GET /api/admin/experiments`: all active experiments for this host.
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AdminExperimentsResponse {
+    pub experiments: Vec<ExperimentItemResponse>,
+}
+
+/// `PUT /api/admin/experiments/{key}` request body.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExperimentToggleBody {
+    pub enabled: bool,
+}
+
+impl Contract for ExperimentToggleBody {
+    fn schema(input: Option<&Value>) -> ContractResult<Value> {
+        Fields::new(input)?.req("enabled", flag).finish()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -172,9 +222,7 @@ pub struct EnvironmentSettingsResponse {
     pub default_budget_usd: f64,
     #[ts(type = "number")]
     pub default_max_turns: i64,
-    pub today_page_enabled: bool,
     pub host_terminal_enabled: bool,
-    pub git2_enabled: bool,
     pub telemetry_enabled: bool,
     /// Days after its last activity that a delivered or cancelled task is
     /// archived. 0 turns automatic archiving off.
@@ -194,9 +242,7 @@ impl From<EnvironmentSettings> for EnvironmentSettingsResponse {
             min_free_disk_gb: settings.min_free_disk_gb,
             default_budget_usd: settings.default_budget_usd,
             default_max_turns: settings.default_max_turns,
-            today_page_enabled: settings.today_page_enabled,
             host_terminal_enabled: settings.host_terminal_enabled,
-            git2_enabled: settings.git2_enabled,
             telemetry_enabled: settings.telemetry_enabled,
             auto_archive_after_days: settings.auto_archive_after_days,
             update_channel: settings.update_channel,
@@ -211,9 +257,7 @@ pub struct EnvironmentPatch {
     pub min_free_disk_gb: Option<f64>,
     pub default_budget_usd: Option<f64>,
     pub default_max_turns: Option<i64>,
-    pub today_page_enabled: Option<bool>,
     pub host_terminal_enabled: Option<bool>,
-    pub git2_enabled: Option<bool>,
     pub telemetry_enabled: Option<bool>,
     pub auto_archive_after_days: Option<i64>,
     pub update_channel: Option<UpdateChannel>,
@@ -225,9 +269,7 @@ impl Contract for EnvironmentPatch {
             .opt("minFreeDiskGb", number(0.0, MAX_MIN_FREE_DISK_GB))
             .opt("defaultBudgetUsd", number(0.0, f64::MAX))
             .opt("defaultMaxTurns", int(0.0, f64::MAX))
-            .opt("todayPageEnabled", flag)
             .opt("hostTerminalEnabled", flag)
-            .opt("git2Enabled", flag)
             .opt("telemetryEnabled", flag)
             .opt("autoArchiveAfterDays", int(0.0, f64::MAX))
             .opt("updateChannel", choice::<UpdateChannel>);
@@ -236,9 +278,7 @@ impl Contract for EnvironmentPatch {
                 "minFreeDiskGb",
                 "defaultBudgetUsd",
                 "defaultMaxTurns",
-                "todayPageEnabled",
                 "hostTerminalEnabled",
-                "git2Enabled",
                 "telemetryEnabled",
                 "autoArchiveAfterDays",
                 "updateChannel",

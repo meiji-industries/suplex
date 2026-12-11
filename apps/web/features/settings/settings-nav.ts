@@ -1,4 +1,4 @@
-import { Archive, Braces, CreditCard, Building2, FileText, FolderGit2, HardDrive, KeyRound, ListChecks, Plug, Scale, ShieldCheck, SquareTerminal, UserRound, Users, Webhook, Workflow, type LucideIcon } from "lucide-react";
+import { Archive, Braces, CreditCard, Building2, FileText, FlaskConical, FolderGit2, HardDrive, KeyRound, ListChecks, Plug, Scale, ShieldCheck, SquareTerminal, UserRound, Users, Webhook, Workflow, type LucideIcon } from "lucide-react";
 
 import { billingSettingsPath, companySettingsPath, withCompany, type ApiUser } from "../../lib/api.js";
 
@@ -34,6 +34,7 @@ export function buildSettingsGroups(companyId: string, user?: ApiUser): Settings
         { label: "Companies", href: withCompany("/admin/companies", companyId), icon: Building2 },
         { label: "Remote Access", href: withCompany("/admin/access", companyId), icon: KeyRound },
         { label: "Environment", href: withCompany("/admin/environment", companyId), icon: HardDrive },
+        { label: "Experiments", href: withCompany("/admin/experiments", companyId), icon: FlaskConical },
         { label: "Backups", href: withCompany("/admin/backups", companyId), icon: Archive },
       ] : []),
       { label: "Host health", href: withCompany("/health", companyId), icon: ShieldCheck },

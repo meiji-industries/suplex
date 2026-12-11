@@ -35,6 +35,7 @@ pub fn router() -> Router<AppState> {
         .route("/admin/api-mcp", get(admin))
         .route("/admin/onboarding", get(admin_onboarding))
         .route("/admin/environment", get(admin))
+        .route("/admin/experiments", get(admin))
         .route("/admin/backups", get(admin))
         .route("/admin/companies", get(admin))
         .route("/admin/access", get(admin))

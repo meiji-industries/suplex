@@ -133,7 +133,10 @@ async fn probe(key: ConnectionKey) -> ProviderConnection {
             .await;
             provider_connection::connection_from_health(&check)
         }
-        (provider, _) => provider_connection::provider_connection(provider.as_str()).await,
+        // Callers only probe Antigravity when its experiment is enabled.
+        (provider, _) => {
+            provider_connection::provider_connection_with(provider.as_str(), true).await
+        }
     };
     ProviderConnection::from_value(&value)
 }

@@ -31,6 +31,7 @@ pub(crate) struct ProviderLogin {
 /// The stored part of a task's health, read with the task's saved sessions.
 pub(crate) struct StoredHealth {
     logins: Vec<ProviderLogin>,
+    antigravity_enabled: bool,
     retries: u32,
     active: bool,
     last_completed_at: Option<DateTime<Utc>>,
@@ -43,6 +44,7 @@ impl StoredHealth {
     pub(crate) fn fixture() -> Self {
         Self {
             logins: Vec::new(),
+            antigravity_enabled: false,
             retries: 0,
             active: true,
             last_completed_at: None,
@@ -68,12 +70,21 @@ pub(crate) fn stored(
         .collect::<Result<HashMap<String, u32>, _>>()?;
     Ok(StoredHealth {
         logins: provider_logins(database, rows),
+        antigravity_enabled: crate::platform::experiments::is_enabled(
+            database,
+            crate::platform::experiments::Experiment::Antigravity,
+        ),
         retries: suplex_retries(rows, &requeues),
         active: status == TaskStatus::Active,
         last_completed_at: rows.turns.iter().filter_map(completed_at).max(),
         usual_turn_seconds: usual_turn_seconds(&rows.turns),
     })
 }
+
+/// When this process first reported Antigravity as off. The value does not
+/// change, so the health of a task compares equal on each sync pass.
+static ANTIGRAVITY_OFF_OBSERVED_AT: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(crate::shared::time::now_millis_rfc3339);
 
 /// The task health from its stored inputs and the native observations of its
 /// current sessions: each native retry attempt, and each native update time
@@ -86,6 +97,19 @@ pub(crate) fn observe(
 ) -> TaskHealth {
     let mut providers = Vec::new();
     for entry in &stored.logins {
+        if entry.key.provider == crate::tasks::control::HarnessKind::Antigravity
+            && !stored.antigravity_enabled
+        {
+            providers.push(TaskProviderConnection {
+                provider: entry.key.provider,
+                provider_instance_id: entry.provider_instance_id.clone(),
+                label: entry.label.clone(),
+                status: crate::profiles::connection_cache::ProviderConnectionStatus::NotConnected,
+                summary: format!("{}.", crate::runtimes::antigravity::cli::OFF_MESSAGE),
+                observed_at: ANTIGRAVITY_OFF_OBSERVED_AT.clone(),
+            });
+            continue;
+        }
         let connection = connection_cache::HOST.read(&entry.key);
         providers.push(TaskProviderConnection {
             provider: entry.key.provider,
@@ -506,6 +530,36 @@ mod tests {
                     home_directory: None
                 },
             ]
+        );
+    }
+
+    /// While Antigravity is off, a task on an Antigravity agent reads the
+    /// same sign-in on each pass, so the sync feed does not send it again.
+    #[test]
+    fn an_antigravity_login_reads_the_same_off_sign_in_on_each_pass() {
+        let stored = StoredHealth {
+            logins: vec![ProviderLogin {
+                key: ConnectionKey {
+                    provider: HarnessKind::Antigravity,
+                    home_directory: None,
+                },
+                provider_instance_id: None,
+                label: None,
+            }],
+            ..StoredHealth::fixture()
+        };
+        let first = observe(&stored, 0, std::iter::empty::<f64>());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let second = observe(&stored, 0, std::iter::empty::<f64>());
+        assert_eq!(first, second);
+        assert_eq!(first.providers.len(), 1);
+        assert_eq!(
+            first.providers[0].status,
+            crate::profiles::connection_cache::ProviderConnectionStatus::NotConnected
+        );
+        assert_eq!(
+            first.providers[0].summary,
+            format!("{}.", crate::runtimes::antigravity::cli::OFF_MESSAGE)
         );
     }
 }

@@ -1621,7 +1621,6 @@ impl<D: Db> Pass<'_, D> {
             || pull.is_cross_repository
             || pull.base_repository.id != linked.repository_id
             || pull.head_branch != policy.head_branch
-            || pull.base_branch != policy.base_branch
         {
             return Ok(None);
         }
@@ -3887,6 +3886,32 @@ mod tests {
         assert_eq!(task_x_delivery(&f), (target, status, promoted_turns));
         assert_eq!(continued(&f), 1, "an unchanged state promotes once");
         assert_eq!(woken.lock().unwrap().len(), 1);
+        server.abort();
+        let _ = std::fs::remove_file(f.filename);
+    }
+
+    #[tokio::test]
+    async fn a_retargeted_review_only_draft_that_becomes_ready_continues_delivery() {
+        let f = fixture();
+        let replies = replies(&[]);
+        eligible_pull(&replies);
+        replies.lock().unwrap().insert(
+            "/repos/owner/repo/pulls/7".into(),
+            (200, pull(7, "feature/parent", 0)),
+        );
+        let (github, _, server) = fake_github(replies).await;
+        let rule = review_only_linked_task(&f, &github).await;
+        let woken = std::sync::Mutex::new(Vec::new());
+        let wake = |id: String| woken.lock().unwrap().push(id);
+        process_enabled_rules(&f.state, &github, &wake).await;
+        let (target, status, _) = task_x_delivery(&f);
+        assert_eq!(
+            (target.as_str(), status.as_str()),
+            ("merged", "active"),
+            "{:?}",
+            activity(&f.state, &f.admin, "c", &rule.id)
+        );
+        assert_eq!(*woken.lock().unwrap(), ["task_x"]);
         server.abort();
         let _ = std::fs::remove_file(f.filename);
     }

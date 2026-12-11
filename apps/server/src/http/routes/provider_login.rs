@@ -297,10 +297,10 @@ async fn provider_connection(
         Ok(value) => value,
         Err(response) => return *response,
     };
-    if let Err(response) = provider_enabled(&provider_id) {
+    if let Err(response) = provider_enabled(&state, &provider_id) {
         return with_cookies(*response, cookies);
     }
-    let value = provider_connection::provider_connection(&provider_id).await;
+    let value = provider_connection::provider_connection_with(&provider_id, true).await;
     let key = HarnessKind::parse(&provider_id).map(|provider| ConnectionKey {
         provider,
         home_directory: None,
@@ -372,7 +372,7 @@ async fn provider_login(
         Ok(value) => value,
         Err(response) => return *response,
     };
-    if let Err(response) = provider_enabled(&provider_id) {
+    if let Err(response) = provider_enabled(&state, &provider_id) {
         return with_cookies(*response, cookies);
     }
     let response = start(
@@ -386,13 +386,16 @@ async fn provider_login(
     with_cookies(response, cookies)
 }
 
-/// Suplex does not sign in to or install Antigravity while its flag is off.
-fn provider_enabled(provider_id: &str) -> Result<(), Box<Response>> {
-    crate::runtimes::antigravity::cli::require_enabled(
-        provider_id,
-        crate::runtimes::antigravity::cli::enabled(),
-    )
-    .map_err(|message| Box::new(auth::error(StatusCode::UNPROCESSABLE_ENTITY, message)))
+/// Suplex does not sign in to or install Antigravity while its experiment is off.
+fn provider_enabled(state: &AppState, provider_id: &str) -> Result<(), Box<Response>> {
+    let antigravity_enabled = state.with_database(|database| {
+        crate::platform::experiments::is_enabled(
+            database,
+            crate::platform::experiments::Experiment::Antigravity,
+        )
+    });
+    crate::runtimes::antigravity::cli::require_enabled(provider_id, antigravity_enabled)
+        .map_err(|message| Box::new(auth::error(StatusCode::UNPROCESSABLE_ENTITY, message)))
 }
 
 async fn provider_install(
@@ -407,7 +410,7 @@ async fn provider_install(
         Ok(value) => value,
         Err(response) => return *response,
     };
-    if let Err(response) = provider_enabled(&provider_id) {
+    if let Err(response) = provider_enabled(&state, &provider_id) {
         return with_cookies(*response, cookies);
     }
     let response = open_pane(

@@ -751,11 +751,15 @@ pub async fn snapshot(
     providers: Vec<String>,
     github_override: Option<Value>,
 ) -> Value {
-    let (database, minimum_gb, host_terminal, data_root, database_path) =
+    let (database, minimum_gb, host_terminal, antigravity_enabled, data_root, database_path) =
         state.with_database(|database| {
             let settings = environment_settings::read(database).ok();
             let minimum_gb = settings.as_ref().map(|settings| settings.min_free_disk_gb);
             let host_terminal = settings.is_some_and(|settings| settings.host_terminal_enabled);
+            let antigravity_enabled = crate::platform::experiments::is_enabled(
+                database,
+                crate::platform::experiments::Experiment::Antigravity,
+            );
             let database_path = database
                 .connection()
                 .path()
@@ -768,6 +772,7 @@ pub async fn snapshot(
                 database.health(),
                 minimum_gb,
                 host_terminal,
+                antigravity_enabled,
                 data_root,
                 database_path,
             )
@@ -840,7 +845,15 @@ pub async fn snapshot(
     }
     checks.push(executable_check());
     for provider in providers {
-        checks.push(crate::profiles::provider_readiness::check(&provider, None, false).await);
+        checks.push(
+            crate::profiles::provider_readiness::check_with_antigravity(
+                &provider,
+                None,
+                false,
+                antigravity_enabled,
+            )
+            .await,
+        );
     }
     let ready = checks
         .iter()

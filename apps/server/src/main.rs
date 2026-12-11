@@ -178,9 +178,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         TcpListener::bind((installation.bind_address.as_str(), installation.port)).await?;
     crate::platform::supervisor::configure_foreground(&installation)?;
     let host_terminals = std::sync::Arc::<crate::terminals::host::HostTerminals>::default();
-    crate::projects::git::set_libgit2_transport(
-        crate::platform::environment_settings::read(&database)?.git2_enabled,
-    );
+    crate::platform::experiments::sync_runtime(&database);
     let telemetry = crate::telemetry::spawn(
         installation.database.clone(),
         crate::telemetry::exceptions::spool_directory(&installation.root),

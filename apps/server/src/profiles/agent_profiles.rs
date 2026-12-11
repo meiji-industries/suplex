@@ -256,7 +256,10 @@ pub fn create(
     assert_provider_enabled(
         &input.provider,
         None,
-        crate::runtimes::antigravity::cli::enabled(),
+        crate::platform::experiments::is_enabled(
+            database,
+            crate::platform::experiments::Experiment::Antigravity,
+        ),
     )?;
     let id = profile_id()?;
     let now_iso = rfc3339_millis(now);
@@ -297,7 +300,10 @@ pub fn update(
         assert_provider_enabled(
             &input.provider,
             Some(&current.provider),
-            crate::runtimes::antigravity::cli::enabled(),
+            crate::platform::experiments::is_enabled(
+                database,
+                crate::platform::experiments::Experiment::Antigravity,
+            ),
         )?;
         if changes.archived == Some(true) && current.archived_at.is_none() {
             super::defaults::assert_not_default(database, id, "archive")?;
@@ -738,8 +744,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(moved.provider, "codex");
-        // The test process does not set the flag, so the routes keep it off.
-        if !crate::runtimes::antigravity::cli::enabled() {
+        // The experiment is off unless the test process forces it on.
+        if !crate::platform::experiments::is_enabled(
+            &database,
+            crate::platform::experiments::Experiment::Antigravity,
+        ) {
             let back = update(
                 &mut database,
                 &admin,

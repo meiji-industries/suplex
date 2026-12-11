@@ -127,9 +127,14 @@ impl TaskHarness for AntigravityTaskRuntime {
     ) -> HarnessFuture<'a, Result<PromptObservation, Box<dyn Error + Send + Sync>>> {
         Box::pin(async move {
             // Before any record or process: a turn on an Antigravity agent
-            // fails while the flag is off. It never moves to another provider.
+            // fails while the experiment is off. It never moves to another provider.
             let environment = |name: &str| scope.inherited_environment.get(name).cloned();
-            cli::require_enabled(cli::PROVIDER, cli::enabled_in(&environment))?;
+            let enabled = crate::platform::experiments::is_enabled_at_path_in(
+                scope.database_path,
+                crate::platform::experiments::Experiment::Antigravity,
+                &environment,
+            );
+            cli::require_enabled(cli::PROVIDER, enabled)?;
             task_runtime::dispatch(scope, turn_id, prompt, None, claim)
         })
     }

@@ -48,13 +48,9 @@ pub struct EnvironmentSettings {
     pub min_free_disk_gb: f64,
     pub default_budget_usd: f64,
     pub default_max_turns: i64,
-    /// Experiment: show the Today page. Off by default.
-    pub today_page_enabled: bool,
     /// The host owns task and sign-in terminals instead of Herdr.
     /// Off by default. Set on the Terminal settings page.
     pub host_terminal_enabled: bool,
-    /// Experiment: use libgit2 for Git network operations. Off by default.
-    pub git2_enabled: bool,
     /// Send product telemetry. On by default. docs/telemetry.md lists it.
     pub telemetry_enabled: bool,
     /// Archive delivered and cancelled tasks this many days after their last
@@ -77,19 +73,17 @@ pub fn read(database: &SuplexDatabase) -> DatabaseResult<EnvironmentSettings> {
     Ok(database
         .connection()
         .query_row(
-            "SELECT min_free_disk_gb, default_budget_usd, default_max_turns, today_page_enabled, host_terminal_enabled, git2_enabled, telemetry_enabled, auto_archive_after_days, update_channel FROM suplex_environment_settings WHERE id = 'host'",
+            "SELECT min_free_disk_gb, default_budget_usd, default_max_turns, host_terminal_enabled, telemetry_enabled, auto_archive_after_days, update_channel FROM suplex_environment_settings WHERE id = 'host'",
             [],
             |row| {
                 Ok(EnvironmentSettings {
                     min_free_disk_gb: row.get(0)?,
                     default_budget_usd: row.get(1)?,
                     default_max_turns: row.get(2)?,
-                    today_page_enabled: row.get(3)?,
-                    host_terminal_enabled: row.get(4)?,
-                    git2_enabled: row.get(5)?,
-                    telemetry_enabled: row.get(6)?,
-                    auto_archive_after_days: row.get(7)?,
-                    update_channel: row.get(8)?,
+                    host_terminal_enabled: row.get(3)?,
+                    telemetry_enabled: row.get(4)?,
+                    auto_archive_after_days: row.get(5)?,
+                    update_channel: row.get(6)?,
                 })
             },
         )
@@ -98,9 +92,7 @@ pub fn read(database: &SuplexDatabase) -> DatabaseResult<EnvironmentSettings> {
             min_free_disk_gb: DEFAULT_MIN_FREE_DISK_GB,
             default_budget_usd: DEFAULT_TASK_BUDGET_USD,
             default_max_turns: DEFAULT_TASK_MAX_TURNS,
-            today_page_enabled: false,
             host_terminal_enabled: false,
-            git2_enabled: false,
             telemetry_enabled: true,
             auto_archive_after_days: DEFAULT_AUTO_ARCHIVE_AFTER_DAYS,
             update_channel: UpdateChannel::Stable,
@@ -134,14 +126,12 @@ pub fn update(
     }
     database.transaction(false, |database| {
         database.connection().execute(
-            "INSERT INTO suplex_environment_settings (id, min_free_disk_gb, default_budget_usd, default_max_turns, today_page_enabled, host_terminal_enabled, git2_enabled, telemetry_enabled, auto_archive_after_days, update_channel, updated_at) VALUES ('host', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(id) DO UPDATE SET min_free_disk_gb = excluded.min_free_disk_gb, default_budget_usd = excluded.default_budget_usd, default_max_turns = excluded.default_max_turns, today_page_enabled = excluded.today_page_enabled, host_terminal_enabled = excluded.host_terminal_enabled, git2_enabled = excluded.git2_enabled, telemetry_enabled = excluded.telemetry_enabled, auto_archive_after_days = excluded.auto_archive_after_days, update_channel = excluded.update_channel, updated_at = excluded.updated_at",
+            "INSERT INTO suplex_environment_settings (id, min_free_disk_gb, default_budget_usd, default_max_turns, host_terminal_enabled, telemetry_enabled, auto_archive_after_days, update_channel, updated_at) VALUES ('host', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(id) DO UPDATE SET min_free_disk_gb = excluded.min_free_disk_gb, default_budget_usd = excluded.default_budget_usd, default_max_turns = excluded.default_max_turns, host_terminal_enabled = excluded.host_terminal_enabled, telemetry_enabled = excluded.telemetry_enabled, auto_archive_after_days = excluded.auto_archive_after_days, update_channel = excluded.update_channel, updated_at = excluded.updated_at",
             params![
                 settings.min_free_disk_gb,
                 settings.default_budget_usd,
                 settings.default_max_turns,
-                settings.today_page_enabled,
                 settings.host_terminal_enabled,
-                settings.git2_enabled,
                 settings.telemetry_enabled,
                 settings.auto_archive_after_days,
                 settings.update_channel,

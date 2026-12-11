@@ -4,13 +4,10 @@ import { SettingsContent, SettingsLayout, SettingRow, SettingsSection } from "./
 import { Button } from "../../components/ui/button.js";
 import { Input } from "../../components/ui/input.js";
 import { Switch } from "../../components/ui/switch.js";
-import { setExperiments } from "../../shell/experiments-api.js";
 import { useCompanyContext } from "../../shell/company-context.js";
 import { withCompany } from "../../lib/api.js";
-import { getEnvironmentSettings, updateEnvironmentSettings, type EnvironmentSettings } from "./lib/environment-api.js";
+import { getEnvironmentSettings, updateEnvironmentSettings } from "./lib/environment-api.js";
 import { notifyTelemetryChanged } from "../../shell/telemetry-api.js";
-
-type ExperimentSettings = Pick<EnvironmentSettings, "todayPageEnabled" | "git2Enabled" | "telemetryEnabled">;
 
 export function EnvironmentSettingsView(): ReactElement {
   const { currentCompany } = useCompanyContext();
@@ -23,13 +20,13 @@ export function EnvironmentSettingsView(): ReactElement {
   const [savedDefaultMaxTurns, setSavedDefaultMaxTurns] = useState<number | null>(null);
   const [autoArchiveAfterDays, setAutoArchiveAfterDays] = useState("30");
   const [savedAutoArchiveAfterDays, setSavedAutoArchiveAfterDays] = useState<number | null>(null);
-  const [experimentSettings, setExperimentSettings] = useState<ExperimentSettings | null>(null);
+  const [telemetryEnabled, setTelemetryEnabled] = useState<boolean | null>(null);
   const [message, setMessage] = useState("");
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     void getEnvironmentSettings()
-      .then((settings) => { setMinFreeDiskGb(String(settings.minFreeDiskGb)); setSavedMinFreeDiskGb(settings.minFreeDiskGb); setDefaultBudgetUsd(String(settings.defaultBudgetUsd)); setSavedDefaultBudgetUsd(settings.defaultBudgetUsd); setDefaultMaxTurns(String(settings.defaultMaxTurns)); setSavedDefaultMaxTurns(settings.defaultMaxTurns); setAutoArchiveAfterDays(String(settings.autoArchiveAfterDays)); setSavedAutoArchiveAfterDays(settings.autoArchiveAfterDays); setExperimentSettings({ todayPageEnabled: settings.todayPageEnabled, git2Enabled: settings.git2Enabled, telemetryEnabled: settings.telemetryEnabled }); })
+      .then((settings) => { setMinFreeDiskGb(String(settings.minFreeDiskGb)); setSavedMinFreeDiskGb(settings.minFreeDiskGb); setDefaultBudgetUsd(String(settings.defaultBudgetUsd)); setSavedDefaultBudgetUsd(settings.defaultBudgetUsd); setDefaultMaxTurns(String(settings.defaultMaxTurns)); setSavedDefaultMaxTurns(settings.defaultMaxTurns); setAutoArchiveAfterDays(String(settings.autoArchiveAfterDays)); setSavedAutoArchiveAfterDays(settings.autoArchiveAfterDays); setTelemetryEnabled(settings.telemetryEnabled); })
       .catch((error: unknown) => setMessage(error instanceof Error ? error.message : "Environment settings could not be loaded"));
   }, []);
 
@@ -81,16 +78,15 @@ export function EnvironmentSettingsView(): ReactElement {
     }
   };
 
-  const toggleExperiment = async (key: keyof ExperimentSettings, enabled: boolean): Promise<void> => {
-    setExperimentSettings((current) => current && { ...current, [key]: enabled });
+  const toggleTelemetry = async (enabled: boolean): Promise<void> => {
+    setTelemetryEnabled(enabled);
     setMessage("");
     try {
-      const settings = await updateEnvironmentSettings({ [key]: enabled });
-      setExperimentSettings({ todayPageEnabled: settings.todayPageEnabled, git2Enabled: settings.git2Enabled, telemetryEnabled: settings.telemetryEnabled });
-      setExperiments({ todayPage: settings.todayPageEnabled, hostTerminal: settings.hostTerminalEnabled });
-      if (key === "telemetryEnabled") notifyTelemetryChanged();
+      const settings = await updateEnvironmentSettings({ telemetryEnabled: enabled });
+      setTelemetryEnabled(settings.telemetryEnabled);
+      notifyTelemetryChanged();
     } catch (error) {
-      setExperimentSettings((current) => current && { ...current, [key]: !enabled });
+      setTelemetryEnabled(!enabled);
       setMessage(error instanceof Error ? error.message : "Environment settings could not be saved");
     }
   };
@@ -134,17 +130,9 @@ export function EnvironmentSettingsView(): ReactElement {
         </SettingRow>
         <p className="text-xs text-muted-foreground">Suplex does not archive a task when its worktree has changes that are not committed or an agent is active. Suplex tries again later.</p>
       </SettingsSection>
-      <SettingsSection title="Experiments" description="Try features that are not complete. Each setting applies to all users on this host.">
-        <SettingRow label="Today page" description="Show the Today page in the navigation." htmlFor="experiment-today-page">
-          <Switch id="experiment-today-page" checked={experimentSettings?.todayPageEnabled ?? false} disabled={experimentSettings === null} onCheckedChange={(checked) => void toggleExperiment("todayPageEnabled", checked)} />
-        </SettingRow>
-        <SettingRow label="Built-in Git" description="Suplex uses libgit2 and the GitHub sign-in to clone, fetch, and push. When this is off, Suplex uses the Git on this host and its credentials." htmlFor="experiment-git2">
-          <Switch id="experiment-git2" checked={experimentSettings?.git2Enabled ?? false} disabled={experimentSettings === null} onCheckedChange={(checked) => void toggleExperiment("git2Enabled", checked)} />
-        </SettingRow>
-      </SettingsSection>
       <SettingsSection title="Usage data" description="Suplex sends usage events, app details, and sanitized errors to PostHog. Suplex does not send code, prompts, repository names, or file paths.">
         <SettingRow label="Send usage data" description="This setting applies to all users on this host. DO_NOT_TRACK=1 also stops it." htmlFor="telemetry-enabled">
-          <Switch id="telemetry-enabled" checked={experimentSettings?.telemetryEnabled ?? false} disabled={experimentSettings === null} onCheckedChange={(checked) => void toggleExperiment("telemetryEnabled", checked)} />
+          <Switch id="telemetry-enabled" checked={telemetryEnabled ?? false} disabled={telemetryEnabled === null} onCheckedChange={(checked) => void toggleTelemetry(checked)} />
         </SettingRow>
       </SettingsSection>
       {!validDisk ? <p className="text-xs text-destructive" role="alert">Enter a value from 0 to 1024 GB.</p> : null}

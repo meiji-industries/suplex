@@ -502,14 +502,25 @@ pub fn evaluate_antigravity(executable: &io::Result<PathBuf>, probe: Option<&Pro
 
 /// Readiness for one registered task runtime. `environment` replaces the
 /// process environment; a Claude Code `CLAUDE_CONFIG_DIR` in it isolates the
-/// probe to that local instance.
+/// probe to that local instance. This reports Antigravity as off: a caller
+/// that can check Antigravity uses [`check_with_antigravity`].
 pub async fn check(
     kind: &str,
     environment: Option<HashMap<String, String>>,
     include_account: bool,
 ) -> Value {
+    check_with_antigravity(kind, environment, include_account, false).await
+}
+
+/// [`check`] with an explicit Antigravity experiment toggle.
+pub async fn check_with_antigravity(
+    kind: &str,
+    environment: Option<HashMap<String, String>>,
+    include_account: bool,
+    antigravity_enabled: bool,
+) -> Value {
     if kind == antigravity_cli::PROVIDER {
-        return check_antigravity(antigravity_cli::enabled()).await;
+        return check_antigravity(antigravity_enabled).await;
     }
     let executable = resolve_executable(kind);
     let result = match &executable {
@@ -857,7 +868,7 @@ mod tests {
     async fn antigravity_is_not_probed_while_its_flag_is_off() {
         assert_eq!(
             check_antigravity(false).await,
-            json!({"id":"provider:antigravity","label":"Antigravity","provider":"antigravity","status":"unhealthy","summary":"Antigravity is off on this Suplex host. To turn it on, set SUPLEX_ANTIGRAVITY=1 and restart Suplex.","details":{"state":"off"}})
+            json!({"id":"provider:antigravity","label":"Antigravity","provider":"antigravity","status":"unhealthy","summary":format!("{}.", antigravity_cli::OFF_MESSAGE),"details":{"state":"off"}})
         );
     }
 

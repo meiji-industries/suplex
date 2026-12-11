@@ -196,12 +196,8 @@ async fn read_pi_models(cli: &PiCli, environment: &HashMap<String, String>) -> V
 /// `readProviders`. OpenCode's own vendors fold into its row as vendor-qualified
 /// model ids; neither observation sends a model request. `probe` checks each sign-in.
 /// Each local endpoint follows the tool rows as its own row; `probe` asks it for its models.
-/// Antigravity has a row only when its flag is on.
-pub async fn read_providers(directory: &str, probe: bool, endpoints: &[LocalEndpoint]) -> Value {
-    read_providers_with(directory, probe, endpoints, antigravity_cli::enabled()).await
-}
-
-async fn read_providers_with(
+/// Antigravity has a row only when `antigravity` is true.
+pub async fn read_providers_with(
     directory: &str,
     probe: bool,
     endpoints: &[LocalEndpoint],
@@ -367,10 +363,9 @@ async fn read_tools(directory: String, probe: bool, antigravity: bool) -> ToolLi
     .filter(|(_, id, _)| antigravity || *id != antigravity_cli::PROVIDER)
     .collect::<Vec<_>>();
     let connections = if probe {
-        join_all(
-            rows.iter()
-                .map(|(_, id, _)| crate::profiles::provider_connection::provider_connection(id)),
-        )
+        join_all(rows.iter().map(|(_, id, _)| {
+            crate::profiles::provider_connection::provider_connection_with(id, antigravity)
+        }))
         .await
     } else {
         vec![
@@ -531,8 +526,13 @@ mod tests {
             (status, headers["cache-control"].to_str().unwrap()),
             (StatusCode::OK, "private, no-store")
         );
-        // The routes read the flag of this process; tests do not change it.
-        let antigravity = antigravity_cli::enabled();
+        // The routes read the experiment; it is off unless the process forces it on.
+        let antigravity = state.with_database(|database| {
+            crate::platform::experiments::is_enabled(
+                database,
+                crate::platform::experiments::Experiment::Antigravity,
+            )
+        });
         assert_eq!(
             json_body(&body)["providers"].as_array().unwrap().len(),
             6 + usize::from(antigravity)

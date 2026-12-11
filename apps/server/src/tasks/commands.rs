@@ -165,7 +165,10 @@ pub(crate) fn selected_profile(
         selected,
         default_id,
         role,
-        crate::runtimes::antigravity::cli::enabled(),
+        crate::platform::experiments::is_enabled(
+            database,
+            crate::platform::experiments::Experiment::Antigravity,
+        ),
     )
 }
 

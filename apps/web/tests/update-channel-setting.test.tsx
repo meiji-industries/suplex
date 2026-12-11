@@ -13,7 +13,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-const settings = (updateChannel: string) => ({ minFreeDiskGb: 5, defaultBudgetUsd: 15, defaultMaxTurns: 40, todayPageEnabled: false, hostTerminalEnabled: false, git2Enabled: false, telemetryEnabled: true, autoArchiveAfterDays: 30, updateChannel });
+const settings = (updateChannel: string) => ({ minFreeDiskGb: 5, defaultBudgetUsd: 15, defaultMaxTurns: 40, hostTerminalEnabled: false, telemetryEnabled: true, autoArchiveAfterDays: 30, updateChannel });
 
 test("the update channel shows the stored channel and saves the selected one", async () => {
   const fetch = vi.fn(async (_url: string, init?: RequestInit) => {

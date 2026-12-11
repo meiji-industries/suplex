@@ -203,10 +203,17 @@ pub(crate) fn task_question(
     pause: Option<String>,
     options: String,
     recovery_turn_id: Option<String>,
+    workflow_state_json: Option<String>,
 ) -> DatabaseResult<Option<TaskHumanQuestion>> {
     let (Some(text), Some(id)) = (question, id) else {
         return Ok(None);
     };
+    let provider_auth = workflow_state_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<WorkflowState>(raw).ok())
+        .and_then(|state| state.provider_auth)
+        .filter(|stored| stored.question_id == id)
+        .map(|stored| stored.prompt);
     Ok(Some(match pause {
         Some(pause) => TaskHumanQuestion::TaskLimit {
             id,
@@ -220,6 +227,7 @@ pub(crate) fn task_question(
             text,
             options: serde_json::from_str(&options)?,
             requires_command_cleanup: recovery_turn_id.is_some(),
+            provider_auth,
         },
     }))
 }
@@ -444,6 +452,7 @@ fn question_from_row(row: &Row<'_>) -> DatabaseResult<Option<TaskHumanQuestion>>
         row.get("limit_pause_json")?,
         row.get("human_question_options_json")?,
         row.get("recovery_turn_id")?,
+        row.get("workflow_state_json")?,
     )
 }
 
@@ -601,6 +610,9 @@ pub(crate) enum TaskHumanQuestion {
         text: String,
         options: Vec<HumanQuestionOption>,
         requires_command_cleanup: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        provider_auth: Option<crate::profiles::provider_auth::ProviderAuthPrompt>,
     },
     TaskLimit {
         id: String,
@@ -909,6 +921,7 @@ impl TaskResponse {
                     recommended: true,
                 }],
                 requires_command_cleanup: false,
+                provider_auth: None,
             }),
             blocked_by: vec![TaskBlockedBy {
                 id: "task_00".into(),

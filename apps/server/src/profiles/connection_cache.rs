@@ -70,6 +70,11 @@ type Probe = Arc<
 #[derive(Default)]
 struct Entry {
     observed: Option<(Instant, ProviderConnection)>,
+    /// True when a runtime turn failed authentication on this login. Local CLI
+    /// readiness checks often inspect files without testing model access, so
+    /// this state stays until a turn completes on the login or a sign-in pane
+    /// for it closes.
+    auth_failed: bool,
     /// What a read returns before the first probe of the login ends. It does
     /// not change until then, so each read in that time returns the same value.
     unchecked: Option<ProviderConnection>,
@@ -160,6 +165,11 @@ impl ProviderConnections {
             .lock()
             .expect("provider connections lock poisoned");
         let entry = entries.entry(key.clone()).or_default();
+        if entry.auth_failed
+            && let Some((_, observed)) = &entry.observed
+        {
+            return observed.clone();
+        }
         if let Some((at, observed)) = &entry.observed
             && at.elapsed() < self.fresh_for
         {
@@ -181,8 +191,10 @@ impl ProviderConnections {
                     .lock()
                     .expect("provider connections lock poisoned");
                 let entry = entries.entry(probing.key.clone()).or_default();
-                entry.observed = Some((Instant::now(), observed));
-                entry.unchecked = None;
+                if !entry.auth_failed {
+                    entry.observed = Some((Instant::now(), observed));
+                    entry.unchecked = None;
+                }
                 drop(entries);
                 drop(probing);
             });
@@ -198,6 +210,85 @@ impl ProviderConnections {
                 })
                 .clone(),
         }
+    }
+
+    /// Records a runtime-observed authentication failure for this login so
+    /// tasks sharing the login show it as not connected immediately.
+    pub fn record_auth_failure(&self, key: &ConnectionKey, summary: String) {
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("provider connections lock poisoned");
+        let entry = entries.entry(key.clone()).or_default();
+        entry.auth_failed = true;
+        entry.unchecked = None;
+        entry.observed = Some((
+            Instant::now(),
+            ProviderConnection {
+                status: ProviderConnectionStatus::NotConnected,
+                summary,
+                observed_at: rfc3339_millis(Utc::now()),
+            },
+        ));
+    }
+
+    /// Clears a runtime-observed authentication failure after a turn succeeds
+    /// on this login, so the next read observes the live connection state.
+    pub fn clear_auth_failure(&self, key: &ConnectionKey) {
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("provider connections lock poisoned");
+        if let Some(entry) = entries.get_mut(key)
+            && (entry.auth_failed
+                || entry.observed.as_ref().is_some_and(|(_, observed)| {
+                    observed.status == ProviderConnectionStatus::NotConnected
+                }))
+        {
+            entry.auth_failed = false;
+            entry.observed = None;
+            entry.unchecked = None;
+        }
+    }
+
+    /// Forgets the cached observation for this login (for example after an
+    /// interactive sign-in pane closes) so the next read probes fresh.
+    pub fn invalidate(&self, key: &ConnectionKey) {
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("provider connections lock poisoned");
+        if let Some(entry) = entries.get_mut(key) {
+            entry.auth_failed = false;
+            entry.observed = None;
+            entry.unchecked = None;
+        }
+    }
+
+    /// Stores a probe observation from an explicit sign-in status check. A local
+    /// probe does not test model access, so it does not replace a
+    /// runtime-observed authentication failure.
+    pub fn record(&self, key: &ConnectionKey, observed: ProviderConnection) {
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("provider connections lock poisoned");
+        let entry = entries.entry(key.clone()).or_default();
+        if entry.auth_failed {
+            return;
+        }
+        entry.unchecked = None;
+        entry.observed = Some((Instant::now(), observed));
+    }
+
+    /// True while a runtime turn failed authentication on this login and no
+    /// later turn or closed sign-in pane cleared it.
+    pub fn auth_failed(&self, key: &ConnectionKey) -> bool {
+        self.entries
+            .lock()
+            .expect("provider connections lock poisoned")
+            .get(key)
+            .is_some_and(|entry| entry.auth_failed)
     }
 }
 
@@ -324,5 +415,76 @@ mod tests {
             ProviderConnection::from_value(&serde_json::json!({"status": "other"})).status,
             ProviderConnectionStatus::Unknown
         );
+    }
+
+    #[tokio::test]
+    async fn auth_failure_persists_until_invalidated_or_cleared() {
+        let probes = Arc::new(AtomicUsize::new(0));
+        let counter = probes.clone();
+        let cache = ProviderConnections::new(
+            Duration::from_secs(60),
+            Arc::new(move |_key| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    ProviderConnection {
+                        status: ProviderConnectionStatus::Connected,
+                        summary: "Signed in".into(),
+                        observed_at: "now".into(),
+                    }
+                })
+            }),
+        );
+        let key = claude();
+        cache.record_auth_failure(&key, "Login expired".into());
+        assert_eq!(
+            cache.read(&key).status,
+            ProviderConnectionStatus::NotConnected
+        );
+        assert_eq!(cache.read(&key).summary, "Login expired");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Local CLI probes do not overwrite a runtime-observed auth failure.
+        assert_eq!(
+            cache.read(&key).status,
+            ProviderConnectionStatus::NotConnected
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 0);
+
+        // Clearing or invalidating triggers a fresh probe.
+        cache.clear_auth_failure(&key);
+        assert_eq!(cache.read(&key).status, ProviderConnectionStatus::Unknown);
+        settle().await;
+        assert_eq!(cache.read(&key).status, ProviderConnectionStatus::Connected);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        // A status check does not replace a runtime failure.
+        cache.record_auth_failure(&key, "Expired again".into());
+        cache.record(
+            &key,
+            ProviderConnection {
+                status: ProviderConnectionStatus::Connected,
+                summary: "Signed in".into(),
+                observed_at: "later".into(),
+            },
+        );
+        assert!(cache.auth_failed(&key));
+        assert_eq!(
+            cache.read(&key).status,
+            ProviderConnectionStatus::NotConnected
+        );
+        assert_eq!(cache.read(&key).summary, "Expired again");
+
+        // A closed sign-in pane clears it, and a status check is stored again.
+        cache.invalidate(&key);
+        assert!(!cache.auth_failed(&key));
+        cache.record(
+            &key,
+            ProviderConnection {
+                status: ProviderConnectionStatus::Connected,
+                summary: "Reconnected".into(),
+                observed_at: "later".into(),
+            },
+        );
+        assert_eq!(cache.read(&key).status, ProviderConnectionStatus::Connected);
+        assert_eq!(cache.read(&key).summary, "Reconnected");
     }
 }

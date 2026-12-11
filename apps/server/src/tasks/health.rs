@@ -20,9 +20,17 @@ use crate::{
     tasks::control::{SessionRow, TaskProfile, TaskStatus, TurnRow, TurnStatus},
 };
 
+/// One provider login used by a task, with its local instance identity when scoped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProviderLogin {
+    pub(crate) key: ConnectionKey,
+    pub(crate) provider_instance_id: Option<String>,
+    pub(crate) label: Option<String>,
+}
+
 /// The stored part of a task's health, read with the task's saved sessions.
 pub(crate) struct StoredHealth {
-    logins: Vec<ConnectionKey>,
+    logins: Vec<ProviderLogin>,
     antigravity_enabled: bool,
     retries: u32,
     active: bool,
@@ -61,7 +69,7 @@ pub(crate) fn stored(
         })?
         .collect::<Result<HashMap<String, u32>, _>>()?;
     Ok(StoredHealth {
-        logins: logins(rows),
+        logins: provider_logins(database, rows),
         antigravity_enabled: crate::platform::experiments::is_enabled(
             database,
             crate::platform::experiments::Experiment::Antigravity,
@@ -88,21 +96,25 @@ pub(crate) fn observe(
     native_updates: impl IntoIterator<Item = f64>,
 ) -> TaskHealth {
     let mut providers = Vec::new();
-    for key in &stored.logins {
-        if key.provider == crate::tasks::control::HarnessKind::Antigravity
+    for entry in &stored.logins {
+        if entry.key.provider == crate::tasks::control::HarnessKind::Antigravity
             && !stored.antigravity_enabled
         {
             providers.push(TaskProviderConnection {
-                provider: key.provider,
+                provider: entry.key.provider,
+                provider_instance_id: entry.provider_instance_id.clone(),
+                label: entry.label.clone(),
                 status: crate::profiles::connection_cache::ProviderConnectionStatus::NotConnected,
                 summary: format!("{}.", crate::runtimes::antigravity::cli::OFF_MESSAGE),
                 observed_at: ANTIGRAVITY_OFF_OBSERVED_AT.clone(),
             });
             continue;
         }
-        let connection = connection_cache::HOST.read(key);
+        let connection = connection_cache::HOST.read(&entry.key);
         providers.push(TaskProviderConnection {
-            provider: key.provider,
+            provider: entry.key.provider,
+            provider_instance_id: entry.provider_instance_id.clone(),
+            label: entry.label.clone(),
             status: connection.status,
             summary: connection.summary,
             observed_at: connection.observed_at,
@@ -120,12 +132,30 @@ pub(crate) fn observe(
     }
 }
 
-/// Each provider login of the Coordinator, Worker, and Advisor profiles and
-/// of each current session, in that order, once. A Claude Code profile on a
-/// provider instance has its own login; other providers have one per host.
-pub fn logins(rows: &RootObservationRows) -> Vec<ConnectionKey> {
+fn provider_logins(database: &SuplexDatabase, rows: &RootObservationRows) -> Vec<ProviderLogin> {
+    let mut entries: Vec<ProviderLogin> = Vec::new();
+    for profile in task_profiles(rows) {
+        let key = login(profile);
+        if entries.iter().any(|existing| existing.key == key) {
+            continue;
+        }
+        let provider_instance_id = profile.provider_instance_id().map(str::to_owned);
+        let label = crate::profiles::provider_auth::provider_instance_label(
+            database,
+            provider_instance_id.as_deref(),
+        );
+        entries.push(ProviderLogin {
+            key,
+            provider_instance_id,
+            label,
+        });
+    }
+    entries
+}
+
+fn task_profiles(rows: &RootObservationRows) -> impl Iterator<Item = &TaskProfile> {
     let control = &rows.control;
-    let profiles = [&control.root_profile, &control.worker_profile]
+    [&control.root_profile, &control.worker_profile]
         .into_iter()
         .chain(control.advisor_profiles.values())
         .chain(
@@ -133,9 +163,16 @@ pub fn logins(rows: &RootObservationRows) -> Vec<ConnectionKey> {
                 .iter()
                 .filter(|session| session.current)
                 .map(|session| rows.profile_of(session)),
-        );
+        )
+}
+
+/// Each provider login of the Coordinator, Worker, and Advisor profiles and
+/// of each current session, in that order, once. A Claude Code profile on a
+/// provider instance has its own login; other providers have one per host.
+#[cfg(test)]
+pub fn logins(rows: &RootObservationRows) -> Vec<ConnectionKey> {
     let mut keys: Vec<ConnectionKey> = Vec::new();
-    for profile in profiles {
+    for profile in task_profiles(rows) {
         let key = login(profile);
         if !keys.contains(&key) {
             keys.push(key);
@@ -501,9 +538,13 @@ mod tests {
     #[test]
     fn an_antigravity_login_reads_the_same_off_sign_in_on_each_pass() {
         let stored = StoredHealth {
-            logins: vec![ConnectionKey {
-                provider: HarnessKind::Antigravity,
-                home_directory: None,
+            logins: vec![ProviderLogin {
+                key: ConnectionKey {
+                    provider: HarnessKind::Antigravity,
+                    home_directory: None,
+                },
+                provider_instance_id: None,
+                label: None,
             }],
             ..StoredHealth::fixture()
         };

@@ -3,6 +3,7 @@ pub mod connection_cache;
 pub mod defaults;
 pub mod local_endpoints;
 pub mod model_pricing;
+pub mod provider_auth;
 pub mod provider_catalog;
 pub mod provider_connection;
 pub mod provider_instances;

@@ -37,7 +37,7 @@ export const TaskAgentStatusSchema = z.enum(["queued", "working", "retrying", "i
 
 /** Display observations of a task that does not advance. They never gate a command. */
 export const TaskHealthSchema = z.object({
-  providers: z.array(z.object({ provider: HarnessKindSchema, status: z.enum(["connected", "not-connected", "unknown"]), summary: z.string(), observedAt: z.string().datetime() })),
+  providers: z.array(z.object({ provider: HarnessKindSchema, providerInstanceId: z.string().optional(), label: z.string().optional(), status: z.enum(["connected", "not-connected", "unknown"]), summary: z.string(), observedAt: z.string().datetime() })),
   retries: z.number().int().nonnegative(),
   lastProgressAt: z.string().datetime().nullable(),
   usualTurnSeconds: z.number().int().nonnegative().nullable(),

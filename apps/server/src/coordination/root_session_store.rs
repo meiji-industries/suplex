@@ -169,7 +169,30 @@ pub fn ask_human_for_root(
     now: DateTime<Utc>,
 ) -> DatabaseResult<bool> {
     ask_root_question(
-        database, task_id, session_id, generation, question, options, None, now,
+        database, task_id, session_id, generation, question, options, None, None, now,
+    )
+}
+
+/// Pause the task for a provider sign-in failure observed on the Coordinator turn.
+pub fn ask_human_for_root_provider_auth(
+    database: &mut SuplexDatabase,
+    task_id: &str,
+    session_id: &str,
+    generation: i64,
+    question: &str,
+    provider_auth: &crate::profiles::provider_auth::ProviderAuthPrompt,
+    now: DateTime<Utc>,
+) -> DatabaseResult<bool> {
+    ask_root_question(
+        database,
+        task_id,
+        session_id,
+        generation,
+        question,
+        &json!([]),
+        None,
+        Some(provider_auth),
+        now,
     )
 }
 
@@ -205,6 +228,7 @@ pub fn request_plan_approval_for_root(
         &question,
         &options,
         Some(plan),
+        None,
         now,
     )
 }
@@ -218,6 +242,7 @@ fn ask_root_question(
     question: &str,
     options: &Value,
     plan: Option<&str>,
+    provider_auth: Option<&crate::profiles::provider_auth::ProviderAuthPrompt>,
     now: DateTime<Utc>,
 ) -> DatabaseResult<bool> {
     let question = question.trim();
@@ -225,10 +250,19 @@ fn ask_root_question(
         return Err(CoordinationError::refused("question_is_empty").into());
     }
     let options = serde_json::to_string(options)?;
+    let question_id = Uuid::new_v4().to_string();
+    let stored_auth = provider_auth
+        .map(|prompt| {
+            serde_json::to_string(&crate::coordination::workflows::StoredProviderAuth {
+                question_id: question_id.clone(),
+                prompt: prompt.clone(),
+            })
+        })
+        .transpose()?;
     let changed = database.transaction(true, |database| {
         Ok(database.connection().execute(
-            "UPDATE suplex_task_controls SET status = 'waiting_human', human_question = ?1, human_question_options_json = ?2, human_question_id = ?3, limit_pause_json = NULL, wake_at = NULL, workflow_state_json = CASE WHEN ?8 IS NULL THEN json_set(workflow_state_json, '$.deliveryWait', json('null')) ELSE json_set(workflow_state_json, '$.deliveryWait', json('null'), '$.planApproval', json_object('proposed', ?8, 'questionId', ?3, 'approved', json_extract(workflow_state_json, '$.planApproval.approved'))) END, updated_at = ?4 WHERE task_id = ?5 AND status = 'active' AND root_session_id = ?6 AND EXISTS (SELECT 1 FROM suplex_task_sessions s WHERE s.id = ?6 AND s.task_id = suplex_task_controls.task_id AND s.kind = 'root' AND s.generation = ?7 AND s.is_current = 1 AND s.lifecycle <> 'cancelled')",
-            params![question, options, Uuid::new_v4().to_string(), rfc3339_millis(now), task_id, session_id, generation, plan],
+            "UPDATE suplex_task_controls SET status = 'waiting_human', human_question = ?1, human_question_options_json = ?2, human_question_id = ?3, limit_pause_json = NULL, wake_at = NULL, workflow_state_json = CASE WHEN ?8 IS NOT NULL THEN json_remove(json_set(workflow_state_json, '$.deliveryWait', json('null'), '$.planApproval', json_object('proposed', ?8, 'questionId', ?3, 'approved', json_extract(workflow_state_json, '$.planApproval.approved'))), '$.providerAuth') WHEN ?9 IS NOT NULL THEN json_set(workflow_state_json, '$.deliveryWait', json('null'), '$.providerAuth', json(?9)) ELSE json_remove(json_set(workflow_state_json, '$.deliveryWait', json('null')), '$.providerAuth') END, updated_at = ?4 WHERE task_id = ?5 AND status = 'active' AND root_session_id = ?6 AND EXISTS (SELECT 1 FROM suplex_task_sessions s WHERE s.id = ?6 AND s.task_id = suplex_task_controls.task_id AND s.kind = 'root' AND s.generation = ?7 AND s.is_current = 1 AND s.lifecycle <> 'cancelled')",
+            params![question, options, question_id, rfc3339_millis(now), task_id, session_id, generation, plan, stored_auth],
         )? == 1)
     })?;
     if changed {
@@ -508,7 +542,7 @@ pub fn answer_human(
         let time = rfc3339_millis(now);
         insert_pending_turn(database, &NewTurn { id: &id, task_id, session_id: &root.id, generation: root.generation, assignment_hash: None, prompt: &prompt, workflow_input: None }, &time)?;
         database.connection().execute(
-            "UPDATE suplex_task_controls SET status = 'active', human_question = NULL, human_question_id = NULL, recovery_turn_id = NULL, workflow_state_json = json_set(workflow_state_json, '$.deliveryWait', json('null')), wake_at = ?1, updated_at = ?1 WHERE task_id = ?2",
+            "UPDATE suplex_task_controls SET status = 'active', human_question = NULL, human_question_id = NULL, recovery_turn_id = NULL, workflow_state_json = json_remove(json_set(workflow_state_json, '$.deliveryWait', json('null')), '$.providerAuth'), wake_at = ?1, updated_at = ?1 WHERE task_id = ?2",
             params![time, task_id],
         )?;
         Ok(id)
@@ -1591,14 +1625,52 @@ pub fn ask_human(
     options: &Value,
     now: DateTime<Utc>,
 ) -> DatabaseResult<bool> {
+    ask_human_with_auth(database, task_id, question, options, None, now)
+}
+
+/// Pause the task for a provider sign-in failure observed on a Worker or Advisor turn.
+pub fn ask_human_for_provider_auth(
+    database: &mut SuplexDatabase,
+    task_id: &str,
+    question: &str,
+    provider_auth: &crate::profiles::provider_auth::ProviderAuthPrompt,
+    now: DateTime<Utc>,
+) -> DatabaseResult<bool> {
+    ask_human_with_auth(
+        database,
+        task_id,
+        question,
+        &json!([]),
+        Some(provider_auth),
+        now,
+    )
+}
+
+fn ask_human_with_auth(
+    database: &mut SuplexDatabase,
+    task_id: &str,
+    question: &str,
+    options: &Value,
+    provider_auth: Option<&crate::profiles::provider_auth::ProviderAuthPrompt>,
+    now: DateTime<Utc>,
+) -> DatabaseResult<bool> {
     let question = question.trim();
     if question.is_empty() {
         return Err(CoordinationError::refused("question_is_empty").into());
     }
+    let question_id = Uuid::new_v4().to_string();
+    let stored_auth = provider_auth
+        .map(|prompt| {
+            serde_json::to_string(&crate::coordination::workflows::StoredProviderAuth {
+                question_id: question_id.clone(),
+                prompt: prompt.clone(),
+            })
+        })
+        .transpose()?;
     let asked = database.transaction(true, |database| {
         let changed = database.connection().execute(
-            "UPDATE suplex_task_controls SET status = 'waiting_human', human_question = ?1, human_question_options_json = ?2, human_question_id = ?3, limit_pause_json = NULL, wake_at = NULL, workflow_state_json = json_set(workflow_state_json, '$.deliveryWait', json('null')), updated_at = ?4 WHERE task_id = ?5 AND status = 'active'",
-            params![question, options.to_string(), Uuid::new_v4().to_string(), rfc3339_millis(now), task_id],
+            "UPDATE suplex_task_controls SET status = 'waiting_human', human_question = ?1, human_question_options_json = ?2, human_question_id = ?3, limit_pause_json = NULL, wake_at = NULL, workflow_state_json = CASE WHEN ?6 IS NOT NULL THEN json_set(workflow_state_json, '$.deliveryWait', json('null'), '$.providerAuth', json(?6)) ELSE json_remove(json_set(workflow_state_json, '$.deliveryWait', json('null')), '$.providerAuth') END, updated_at = ?4 WHERE task_id = ?5 AND status = 'active'",
+            params![question, options.to_string(), question_id, rfc3339_millis(now), task_id, stored_auth],
         )?;
         Ok(changed == 1)
     })?;

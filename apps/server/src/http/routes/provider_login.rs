@@ -13,7 +13,9 @@ use axum::{
     routing::{delete, get, post},
 };
 use rusqlite::OptionalExtension;
-use serde_json::json;
+use serde::Serialize;
+use serde_json::{Value, json};
+use ts_rs::TS;
 
 use crate::{
     http::{
@@ -23,11 +25,36 @@ use crate::{
     },
     integrations::herdr_bridge,
     profiles::{
-        provider_connection::connection_from_health, provider_instances, provider_login,
-        provider_readiness,
+        connection_cache::{self, ConnectionKey, ProviderConnection, ProviderConnectionStatus},
+        provider_connection::{self, connection_from_health},
+        provider_instances, provider_login, provider_readiness,
     },
+    tasks::control::HarnessKind,
     terminals::{self, Bridge, Mode},
 };
+
+#[derive(Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ProviderLoginResponse {
+    pub pane_id: String,
+}
+
+#[derive(Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ProviderConnectionResponse {
+    pub status: ProviderConnectionStatus,
+    pub summary: String,
+    /// A task turn failed authentication on this login and no later turn or
+    /// sign-in cleared it. The local probe in `status` cannot test model access.
+    pub runtime_auth_failed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub account: Option<String>,
+    /// The command that signs in to this login on the host.
+    pub login_command: String,
+}
 
 use super::{
     auth,
@@ -50,8 +77,16 @@ pub fn router() -> Router<AppState> {
             post(instance_login),
         )
         .route(
+            "/api/admin/provider-instances/{instance_id}/connection",
+            get(instance_connection),
+        )
+        .route(
             "/api/admin/providers/{provider_id}/login",
             post(provider_login),
+        )
+        .route(
+            "/api/admin/providers/{provider_id}/connection",
+            get(provider_connection),
         )
         .route(
             "/api/admin/providers/{provider_id}/install",
@@ -143,6 +178,7 @@ async fn open_pane(
     target: String,
     label: String,
     purpose: &str,
+    connection_key: Option<ConnectionKey>,
     command: impl FnOnce(bool) -> String + Send + 'static,
 ) -> Response {
     let host = state.with_database(|database| terminals::host_enabled(database));
@@ -154,18 +190,35 @@ async fn open_pane(
         let logins = &state.provider_logins;
         if host {
             logins
-                .start_host(&state.herdr, &target, &label, &command, &cwd)
+                .start_host(
+                    &state.herdr,
+                    &target,
+                    &label,
+                    &command,
+                    &cwd,
+                    connection_key,
+                )
                 .map_err(|_| ())
         } else {
             logins
-                .start(&state.herdr, &target, &label, &command, &cwd)
+                .start(
+                    &state.herdr,
+                    &target,
+                    &label,
+                    &command,
+                    &cwd,
+                    connection_key,
+                )
                 .map_err(|_| ())
         }
     })
     .await;
     match opened {
         Ok(Ok(session)) => {
-            let mut response = Json(json!({"paneId": session.pane_id})).into_response();
+            let mut response = Json(ProviderLoginResponse {
+                pane_id: session.pane_id,
+            })
+            .into_response();
             response.headers_mut().insert(
                 CACHE_CONTROL,
                 "private, no-store".parse().expect("cache header"),
@@ -190,10 +243,121 @@ async fn start(
     provider: String,
     home: Option<String>,
 ) -> Response {
-    open_pane(state, target, label, "a sign-in", move |_| {
-        provider_login::login_command(&provider, home.as_deref())
-    })
+    let connection_key = HarnessKind::parse(&provider).map(|kind| ConnectionKey {
+        provider: kind,
+        home_directory: home.clone(),
+    });
+    open_pane(
+        state,
+        target,
+        label,
+        "a sign-in",
+        connection_key,
+        move |_| provider_login::login_command(&provider, home.as_deref()),
+    )
     .await
+}
+
+fn connection_response(provider: &str, key: Option<&ConnectionKey>, value: &Value) -> Response {
+    let observed = ProviderConnection::from_value(value);
+    let account = value["account"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let home = key.and_then(|key| key.home_directory.as_deref());
+    let login_command = match home {
+        Some(home) => provider_login::login_command(provider, Some(home)),
+        None => provider_readiness::login_remedy(provider).to_owned(),
+    };
+    let mut response = Json(ProviderConnectionResponse {
+        status: observed.status,
+        summary: observed.summary,
+        runtime_auth_failed: key.is_some_and(|key| connection_cache::HOST.auth_failed(key)),
+        account,
+        login_command,
+    })
+    .into_response();
+    response.headers_mut().insert(
+        CACHE_CONTROL,
+        "private, no-store".parse().expect("cache header"),
+    );
+    response
+}
+
+async fn provider_connection(
+    State(state): State<AppState>,
+    Path(provider_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = valid::<ProviderParams>(json!({"providerId": provider_id})) {
+        return *response;
+    }
+    let (_, cookies) = match authorize(&state, &headers, "GET", true) {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    if let Err(response) = provider_enabled(&state, &provider_id) {
+        return with_cookies(*response, cookies);
+    }
+    let value = provider_connection::provider_connection_with(&provider_id, true).await;
+    let key = HarnessKind::parse(&provider_id).map(|provider| ConnectionKey {
+        provider,
+        home_directory: None,
+    });
+    if let Some(key) = &key {
+        connection_cache::HOST.record(key, ProviderConnection::from_value(&value));
+    }
+    with_cookies(
+        connection_response(&provider_id, key.as_ref(), &value),
+        cookies,
+    )
+}
+
+async fn instance_connection(
+    State(state): State<AppState>,
+    Path(instance_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (user_id, cookies) = match authorize(&state, &headers, "GET", true) {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    let instance = state
+        .with_database(|database| provider_instances::list(database, &user_id))
+        .map_err(ApiError::response)
+        .map(|instances| {
+            instances
+                .into_iter()
+                .find(|instance| instance["id"] == instance_id)
+        });
+    let response = match instance {
+        Err(response) => response,
+        Ok(None) => auth::error(StatusCode::NOT_FOUND, "Not found"),
+        Ok(Some(instance)) => {
+            let provider = instance["provider"]
+                .as_str()
+                .unwrap_or("claude-code")
+                .to_owned();
+            let home = instance["homeDirectory"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let mut environment = std::env::vars().collect::<HashMap<_, _>>();
+            environment.insert("CLAUDE_CONFIG_DIR".into(), home.clone());
+            let check = provider_readiness::check(&provider, Some(environment), true).await;
+            let value = connection_from_health(&check);
+            let key = HarnessKind::parse(&provider).map(|provider| ConnectionKey {
+                provider,
+                home_directory: Some(home),
+            });
+            if let Some(key) = &key {
+                connection_cache::HOST.record(key, ProviderConnection::from_value(&value));
+            }
+            connection_response(&provider, key.as_ref(), &value)
+        }
+    };
+    with_cookies(response, cookies)
 }
 
 async fn provider_login(
@@ -254,6 +418,7 @@ async fn provider_install(
         format!("install:{provider_id}"),
         provider_id.clone(),
         "an install",
+        None,
         move |host| provider_login::install_command(&provider_id, host),
     )
     .await;
@@ -308,8 +473,12 @@ async fn close_login(
     let closed =
         tokio::task::spawn_blocking(move || logins.provider_logins.close(&logins.herdr, &pane_id))
             .await
-            .unwrap_or(false);
-    let response = if closed {
+            .ok()
+            .flatten();
+    let response = if let Some(session) = closed {
+        if let Some(key) = session.connection_key {
+            connection_cache::HOST.invalidate(&key);
+        }
         StatusCode::NO_CONTENT.into_response()
     } else {
         auth::error(StatusCode::NOT_FOUND, "Not found")

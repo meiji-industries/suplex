@@ -162,6 +162,12 @@ pub struct TaskHealth {
 #[serde(rename_all = "camelCase")]
 pub struct TaskProviderConnection {
     pub provider: HarnessKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub provider_instance_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub label: Option<String>,
     pub status: ProviderConnectionStatus,
     pub summary: String,
     pub observed_at: String,

@@ -31,7 +31,8 @@ import { TaskPullRequestCard } from "./pull-request-card.js";
 import { showWorktreeMenu, TaskWorktreeMenu } from "./task-worktree-menu.js";
 import { workflowDefinition } from "./workflow-presentation.js";
 import { copyToClipboard } from "../../lib/clipboard.js";
-import { TaskHealthBadges, type TaskHealth } from "./task-health.js";
+import { providerConnectionLabel, ProviderDisconnectedAlert, TaskHealthBadges, type TaskHealth, type TaskHealthProvider } from "./task-health.js";
+import { ProviderReconnectDialog, type ProviderReconnectTarget } from "../settings/provider-reconnect-dialog.js";
 import { inAppStoreShell } from "../../shell/app-store.js";
 
 const emptyActivity: TaskActivity = { setup: { state: "none", exitStatus: null }, sessions: [], turns: [], actions: [], shellPaneId: null };
@@ -102,24 +103,37 @@ export function TaskDetailsPage({ task, project, onChange, backHref, titleAction
   const actions = useTaskActions({ task, onChange, onError: setError });
   const busy = actions.busy;
   const [image, setImage] = useState<Task["images"][number] | null>(null);
+  const [reconnectTarget, setReconnectTarget] = useState<ProviderReconnectTarget | null>(null);
   const blockedBy = <TaskBlockedByProperty task={task} onChange={onChange} />;
   const issue = <div className="space-y-1.5"><dt className="text-muted-foreground text-sm dark:text-[#d1d1d1]">Issue</dt><dd><IssuePicker projectId={task.projectId} issue={task.issue} onChange={async issue => onChange(await setTaskIssue(task.id, issue))} /></dd></div>;
   const editable = isTaskEditable(task);
   const readError = error || activityQuery.error?.message || "";
   const act = (action: TaskAction, body?: unknown) => actions.perform(() => runTaskAction(task.id, action, body), "The action failed");
+  const questionProviderAuth = task.humanQuestion?.kind === "question" ? task.humanQuestion.providerAuth : undefined;
+  const disconnectedProviders = (health?.providers ?? []).filter(provider => provider.status === "not-connected" && !(questionProviderAuth && questionProviderAuth.provider === provider.provider && (questionProviderAuth.providerInstanceId ?? null) === (provider.providerInstanceId ?? null)));
+  const openReconnectForHealth = (provider: TaskHealthProvider): void => {
+    setReconnectTarget({
+      provider: provider.provider,
+      providerInstanceId: provider.providerInstanceId,
+      label: providerConnectionLabel(provider),
+      summary: provider.summary,
+      authFailed: false,
+    });
+  };
   return <article data-task-detail className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
     <div data-task-body className="grid min-h-0 min-w-0 flex-1 overflow-y-auto lg:grid-cols-[minmax(0,1fr)_260px]">
       <div data-task-main className="flex min-w-0 flex-col">
-        <header data-task-detail-header className="px-4 pb-3 sm:px-6 lg:px-10 pt-5.5"><div className="mx-auto flex max-w-4xl min-w-0 items-center gap-2">{backHref ? <span className="flex shrink-0 -ml-[5px]">{/* Offset the button padding so the arrow sits on the column edge. */}<Button variant="ghost" size="icon-sm" nativeButton={false} aria-label="Back to tasks" title="Back to tasks" render={<a href={backHref} />}><ArrowLeft className="size-[19px] w-[22px] h-[22px] [stroke-width:1.0909]" /></Button></span> : null}<h2 className="min-w-0 truncate font-semibold leading-8 text-2xl" aria-label={task.title} title={task.title}>{task.title}</h2><div className="ml-auto flex shrink-0 items-center gap-1 mr-[0px]">{task.worktree && showWorktreeMenu() ? <TaskWorktreeMenu taskId={task.id} path={task.worktree.path} onError={setError} /> : null}{titleActions}</div></div><TaskHealthBadges health={health} className="mx-auto mt-2 max-w-4xl" /></header>
+        <header data-task-detail-header className="px-4 pb-3 sm:px-6 lg:px-10 pt-5.5"><div className="mx-auto flex max-w-4xl min-w-0 items-center gap-2">{backHref ? <span className="flex shrink-0 -ml-[5px]">{/* Offset the button padding so the arrow sits on the column edge. */}<Button variant="ghost" size="icon-sm" nativeButton={false} aria-label="Back to tasks" title="Back to tasks" render={<a href={backHref} />}><ArrowLeft className="size-[19px] w-[22px] h-[22px] [stroke-width:1.0909]" /></Button></span> : null}<h2 className="min-w-0 truncate font-semibold leading-8 text-2xl" aria-label={task.title} title={task.title}>{task.title}</h2><div className="ml-auto flex shrink-0 items-center gap-1 mr-[0px]">{task.worktree && showWorktreeMenu() ? <TaskWorktreeMenu taskId={task.id} path={task.worktree.path} onError={setError} /> : null}{titleActions}</div></div><TaskHealthBadges health={health} onReconnect={openReconnectForHealth} className="mx-auto mt-2 max-w-4xl" /></header>
         <div data-task-content className="min-w-0 px-4 pb-6 pt-4 sm:px-6 lg:px-10"><div data-task-content-inner className="mx-auto max-w-4xl space-y-7">
           {readError ? <Alert variant="destructive"><AlertDescription>{readError}</AlertDescription></Alert> : null}
+          <ProviderDisconnectedAlert providers={disconnectedProviders} onReconnect={openReconnectForHealth} />
           <Markdown source={task.description} />
           {task.images.length ? <ul className="flex flex-wrap gap-2" aria-label="Task images">{task.images.map(item => <li key={item.artifactId}><button type="button" className="size-16 overflow-hidden rounded-field border bg-muted/30 focus-visible:outline" aria-label={`Open ${item.filename}`} onClick={() => setImage(item)}><img className="size-full object-cover" src={`/api/tasks/${task.id}/images/${item.artifactId}`} alt={item.filename} /></button></li>)}</ul> : null}
           {task.workflow !== "standard" ? <WorkflowHistory task={task} activity={activity} /> : null}
           <TaskWork task={task} activity={activity} onChange={onChange} current={task.status !== "active" || task.pullRequest || task.humanQuestion ? <div data-task-current className="-mx-4 px-4 py-3 sm:-mx-6 sm:px-6 lg:-mx-10 lg:px-10"><div className="mx-auto max-w-4xl space-y-3">
-            {showsPullRequestCard(task) ? <TaskPullRequestCard task={task} onChange={onChange} /> : task.status === "active" ? null : ["backlog", "queued"].includes(task.status) ? <TaskQueueStatus task={task} editable={editable} busy={busy} onEdit={() => actions.run("edit")} onAction={action => void act(action)} /> : <p className="text-xs text-muted-foreground">{task.status === "delivered" ? "The delivery target is complete." : task.status === "cancelled" ? "The task is cancelled." : "Coordinator needs your answer."}</p>}
+            {showsPullRequestCard(task) ? <TaskPullRequestCard task={task} onChange={onChange} /> : task.status === "active" ? null : ["backlog", "queued"].includes(task.status) ? <TaskQueueStatus task={task} editable={editable} busy={busy} onEdit={() => actions.run("edit")} onAction={action => void act(action)} /> : questionProviderAuth ? null : <p className="text-xs text-muted-foreground">{task.status === "delivered" ? "The delivery target is complete." : task.status === "cancelled" ? "The task is cancelled." : "Coordinator needs your answer."}</p>}
             {task.pullRequest && ["backlog", "queued"].includes(task.status) && task.queue.waitingOn.length ? <TaskQueueWaits task={task} /> : null}
-            {task.humanQuestion ? <TaskQuestion key={task.humanQuestion.id} question={task.humanQuestion} busy={busy} watchingPullRequest={task.workflowState.deliveryWait?.reason === "question"} onAnswer={answer => act("answer", { questionId: task.humanQuestion?.id, ...answer })} onLimitDecision={limitDecision => act("answer", { questionId: task.humanQuestion?.id, limitDecision })} /> : null}
+            {task.humanQuestion ? <TaskQuestion key={task.humanQuestion.id} question={task.humanQuestion} busy={busy} watchingPullRequest={task.workflowState.deliveryWait?.reason === "question"} onAnswer={answer => act("answer", { questionId: task.humanQuestion?.id, ...answer })} onLimitDecision={limitDecision => act("answer", { questionId: task.humanQuestion?.id, limitDecision })} onProviderReconnected={() => activityQuery.refresh().then(() => undefined)} /> : null}
           </div></div> : null} />
         </div></div>
       </div>
@@ -160,6 +174,7 @@ export function TaskDetailsPage({ task, project, onChange, backHref, titleAction
     </div>
     {actions.dialogs}
     <LivePaneDock taskId={task.id} activity={activity} />
+    <ProviderReconnectDialog target={reconnectTarget} onOpenChange={open => { if (!open) setReconnectTarget(null); }} onReconnected={() => activityQuery.refresh().then(() => undefined)} />
     <Dialog open={image !== null} onOpenChange={open => { if (!open) setImage(null); }}><DialogContent className="w-auto max-w-[calc(100vw-2rem)] sm:max-w-[calc(100vw-2rem)]"><DialogHeader><DialogTitle>{image?.filename ?? "Image preview"}</DialogTitle></DialogHeader>{image ? <img className="mx-auto h-auto max-h-[calc(100dvh-12rem)] w-auto max-w-full object-contain" src={`/api/tasks/${task.id}/images/${image.artifactId}`} alt={image.filename} /> : null}</DialogContent></Dialog>
   </article>;
 }

@@ -29,6 +29,7 @@ fn task_row(row: &Row<'_>) -> DatabaseResult<TaskRow> {
         row.get("limit_pause_json")?,
         row.get("human_question_options_json")?,
         row.get("recovery_turn_id")?,
+        row.get("workflow_state_json")?,
     )?;
     Ok(TaskRow {
         task: TodayTask {
@@ -62,6 +63,7 @@ fn task_rows(
         t.project_id,project.name AS project_name,t.issue_number,company.issue_code,
         control.status,control.delivery_target,control.human_question,control.human_question_id,
         control.limit_pause_json,control.human_question_options_json,control.recovery_turn_id,
+        control.workflow_state_json,
         CASE WHEN julianday(t.updated_at) >= julianday(control.updated_at) THEN t.updated_at ELSE control.updated_at END AS last_updated,
         CASE WHEN control.status = 'delivered' THEN control.status_changed_at END AS shipped_at,
         t.archived_at IS NOT NULL AS archived

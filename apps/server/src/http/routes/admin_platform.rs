@@ -226,7 +226,10 @@ async fn list_experiments(State(state): State<AppState>, headers: HeaderMap) -> 
     let response = match state.with_database(|database| experiments::list(database)) {
         Ok(items) => private(
             Json(AdminExperimentsResponse {
-                experiments: items.into_iter().map(ExperimentItemResponse::from).collect(),
+                experiments: items
+                    .into_iter()
+                    .map(ExperimentItemResponse::from)
+                    .collect(),
             })
             .into_response(),
         ),

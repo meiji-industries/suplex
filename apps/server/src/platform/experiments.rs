@@ -80,10 +80,7 @@ pub struct ExperimentState {
     pub overridden_by_env: bool,
 }
 
-fn env_override_active(
-    spec: ExperimentSpec,
-    environment: &dyn Fn(&str) -> Option<String>,
-) -> bool {
+fn env_override_active(spec: ExperimentSpec, environment: &dyn Fn(&str) -> Option<String>) -> bool {
     spec.env_override
         .is_some_and(|name| environment(name).as_deref() == Some("1"))
 }
@@ -92,7 +89,10 @@ fn process_env(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
-fn stored_enabled(database: &SuplexDatabase, experiment: Experiment) -> DatabaseResult<Option<bool>> {
+fn stored_enabled(
+    database: &SuplexDatabase,
+    experiment: Experiment,
+) -> DatabaseResult<Option<bool>> {
     Ok(database
         .connection()
         .query_row(
@@ -152,7 +152,9 @@ pub fn list_in(
         .connection()
         .prepare("SELECT key, enabled FROM suplex_experiments")?;
     let stored: HashMap<String, bool> = statement
-        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)))?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(ALL
         .iter()
@@ -253,7 +255,11 @@ mod tests {
             .unwrap();
         let states = list_in(&database, &empty).unwrap();
         assert_eq!(states.len(), ALL.len());
-        assert!(states.iter().all(|state| !state.enabled && !state.overridden_by_env));
+        assert!(
+            states
+                .iter()
+                .all(|state| !state.enabled && !state.overridden_by_env)
+        );
 
         let updated = set_in(&mut database, Experiment::Antigravity, true, &empty).unwrap();
         assert!(updated.enabled);

@@ -28,7 +28,8 @@ pub const PROVIDER: &str = "antigravity";
 pub const FLAG: &str = "SUPLEX_ANTIGRAVITY";
 
 /// The reason an action that needs Antigravity cannot continue when it is off.
-pub const OFF_MESSAGE: &str = "Antigravity is off on this Suplex host. Turn on Antigravity in Settings > Experiments";
+pub const OFF_MESSAGE: &str =
+    "Antigravity is off on this Suplex host. Turn on Antigravity in Settings > Experiments";
 
 /// Refuses Antigravity when it is off; every other provider passes.
 pub fn require_enabled(provider: &str, enabled: bool) -> Result<(), &'static str> {

@@ -1,6 +1,7 @@
 //! Host-wide opt-in experiments stored in `suplex_experiments`.
 //!
-//! Every active experiment is declared once in [`Experiment`] and [`ALL`].
+//! Every active experiment is declared in [`Experiment`], [`Experiment::spec`],
+//! and [`ALL`].
 //! Promoting or removing an experiment needs no database migration and no
 //! frontend changes: delete its variant from [`Experiment`], follow the
 //! compiler errors to remove its gates, and retired rows in SQLite are
@@ -35,29 +36,39 @@ pub struct ExperimentSpec {
     pub env_override: Option<&'static str>,
 }
 
+impl Experiment {
+    pub const fn spec(self) -> ExperimentSpec {
+        match self {
+            Self::TodayPage => ExperimentSpec {
+                key: self,
+                label: "Today page",
+                description: "Show the Today page in the navigation.",
+                default_enabled: false,
+                env_override: None,
+            },
+            Self::Git2 => ExperimentSpec {
+                key: self,
+                label: "Built-in Git",
+                description: "Suplex uses libgit2 and the GitHub sign-in to clone, fetch, and push. When this is off, Suplex uses the Git on this host and its credentials.",
+                default_enabled: false,
+                env_override: None,
+            },
+            Self::Antigravity => ExperimentSpec {
+                key: self,
+                label: "Antigravity",
+                description: "Suplex runs the Google Antigravity CLI as a provider. Use a personal Google sign-in only on a host that only you use. GEMINI_API_KEY also works.",
+                default_enabled: false,
+                env_override: Some(antigravity_cli::FLAG),
+            },
+        }
+    }
+}
+
 /// Every experiment shown in Settings > Experiments, in display order.
 pub const ALL: &[ExperimentSpec] = &[
-    ExperimentSpec {
-        key: Experiment::TodayPage,
-        label: "Today page",
-        description: "Show the Today page in the navigation.",
-        default_enabled: false,
-        env_override: None,
-    },
-    ExperimentSpec {
-        key: Experiment::Git2,
-        label: "Built-in Git",
-        description: "Suplex uses libgit2 and the GitHub sign-in to clone, fetch, and push. When off, Suplex uses host Git.",
-        default_enabled: false,
-        env_override: None,
-    },
-    ExperimentSpec {
-        key: Experiment::Antigravity,
-        label: "Antigravity",
-        description: "Use Google Antigravity CLI as a local provider. Use personal OAuth on single-host setups only, or set GEMINI_API_KEY.",
-        default_enabled: false,
-        env_override: Some(antigravity_cli::FLAG),
-    },
+    Experiment::TodayPage.spec(),
+    Experiment::Git2.spec(),
+    Experiment::Antigravity.spec(),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,16 +78,6 @@ pub struct ExperimentState {
     pub enabled: bool,
     /// True when the experiment is forced on by its environment variable.
     pub overridden_by_env: bool,
-}
-
-impl Experiment {
-    pub const fn spec(self) -> ExperimentSpec {
-        match self {
-            Self::TodayPage => ALL[0],
-            Self::Git2 => ALL[1],
-            Self::Antigravity => ALL[2],
-        }
-    }
 }
 
 fn env_override_active(
@@ -277,6 +278,15 @@ mod tests {
             .unwrap();
         assert!(agy.enabled);
         assert!(agy.overridden_by_env);
+
+        // Only the value `1` forces an experiment on.
+        for off in ["", "0", "true", "yes", " 1"] {
+            let other = |name: &str| (name == antigravity_cli::FLAG).then(|| off.to_owned());
+            assert!(
+                !is_enabled_in(&database, Experiment::Antigravity, &other),
+                "{off:?}"
+            );
+        }
 
         drop(database);
         std::fs::remove_dir_all(directory).unwrap();

@@ -73,6 +73,11 @@ pub(crate) fn stored(
     })
 }
 
+/// When this process first reported Antigravity as off. The value does not
+/// change, so the health of a task compares equal on each sync pass.
+static ANTIGRAVITY_OFF_OBSERVED_AT: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(crate::shared::time::now_millis_rfc3339);
+
 /// The task health from its stored inputs and the native observations of its
 /// current sessions: each native retry attempt, and each native update time
 /// (Unix ms). Provider sign-in comes from the host-wide cache, so tasks on
@@ -91,7 +96,7 @@ pub(crate) fn observe(
                 provider: key.provider,
                 status: crate::profiles::connection_cache::ProviderConnectionStatus::NotConnected,
                 summary: format!("{}.", crate::runtimes::antigravity::cli::OFF_MESSAGE),
-                observed_at: crate::shared::time::now_millis_rfc3339(),
+                observed_at: ANTIGRAVITY_OFF_OBSERVED_AT.clone(),
             });
             continue;
         }
@@ -488,6 +493,32 @@ mod tests {
                     home_directory: None
                 },
             ]
+        );
+    }
+
+    /// While Antigravity is off, a task on an Antigravity agent reads the
+    /// same sign-in on each pass, so the sync feed does not send it again.
+    #[test]
+    fn an_antigravity_login_reads_the_same_off_sign_in_on_each_pass() {
+        let stored = StoredHealth {
+            logins: vec![ConnectionKey {
+                provider: HarnessKind::Antigravity,
+                home_directory: None,
+            }],
+            ..StoredHealth::fixture()
+        };
+        let first = observe(&stored, 0, std::iter::empty::<f64>());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let second = observe(&stored, 0, std::iter::empty::<f64>());
+        assert_eq!(first, second);
+        assert_eq!(first.providers.len(), 1);
+        assert_eq!(
+            first.providers[0].status,
+            crate::profiles::connection_cache::ProviderConnectionStatus::NotConnected
+        );
+        assert_eq!(
+            first.providers[0].summary,
+            format!("{}.", crate::runtimes::antigravity::cli::OFF_MESSAGE)
         );
     }
 }

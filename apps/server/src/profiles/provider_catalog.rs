@@ -526,8 +526,13 @@ mod tests {
             (status, headers["cache-control"].to_str().unwrap()),
             (StatusCode::OK, "private, no-store")
         );
-        // The routes read the flag of this process; tests do not change it.
-        let antigravity = antigravity_cli::enabled();
+        // The routes read the experiment; it is off unless the process forces it on.
+        let antigravity = state.with_database(|database| {
+            crate::platform::experiments::is_enabled(
+                database,
+                crate::platform::experiments::Experiment::Antigravity,
+            )
+        });
         assert_eq!(
             json_body(&body)["providers"].as_array().unwrap().len(),
             6 + usize::from(antigravity)

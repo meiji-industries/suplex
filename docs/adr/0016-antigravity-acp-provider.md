@@ -18,6 +18,11 @@ on an existing Antigravity agent fails with a message that names the variable.
 Sessions still route to the Antigravity reader, so their history stays
 readable. The decision below applies when the flag is on.
 
+Note, 2026-12-10: An administrator now turns Antigravity on in Settings >
+Experiments. The host stores the setting in `suplex_experiments`.
+`SUPLEX_ANTIGRAVITY=1` still forces it on for the host process. A refused
+turn names Settings > Experiments, not the variable.
+
 ## Context
 
 Google Antigravity ships a CLI, `agy`. `agy acp` is Google's official Agent

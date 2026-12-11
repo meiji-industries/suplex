@@ -592,4 +592,58 @@ mod migration_regressions {
             assert_eq!(days(&existing), 30, "{seed}");
         }
     }
+
+    #[test]
+    fn experiments_that_were_on_stay_on_when_the_experiments_table_is_added() {
+        const TABLE: &str = "20261210220112723_add_experiments_table.sql";
+        let earlier = MIGRATIONS
+            .iter()
+            .filter(|file| file.name < TABLE)
+            .map(|file| EmbeddedFile {
+                name: file.name,
+                bytes: file.bytes,
+            })
+            .collect::<Vec<_>>();
+        assert!(earlier.len() < MIGRATIONS.len());
+        let stored = |database: &SuplexDatabase| {
+            rows(
+                database,
+                "SELECT key, enabled FROM suplex_experiments ORDER BY key",
+            )
+        };
+        // A new installation has no rows: each experiment is off.
+        let mut fresh = memory_database();
+        fresh.apply_migrations(MIGRATIONS).unwrap();
+        assert_eq!(stored(&fresh), json!([]));
+        // An installation in use keeps each experiment that was on.
+        for (update, expected) in [
+            (
+                "UPDATE suplex_environment_settings SET today_page_enabled = 1 WHERE id = 'host'",
+                json!([{"key": "today-page", "enabled": 1}]),
+            ),
+            (
+                "UPDATE suplex_environment_settings SET git2_enabled = 1 WHERE id = 'host'",
+                json!([{"key": "git2", "enabled": 1}]),
+            ),
+            (
+                "UPDATE suplex_environment_settings SET today_page_enabled = 1, git2_enabled = 1 WHERE id = 'host'",
+                json!([{"key": "git2", "enabled": 1}, {"key": "today-page", "enabled": 1}]),
+            ),
+        ] {
+            let mut existing = memory_database();
+            existing.apply_migrations(&earlier).unwrap();
+            existing.connection.execute_batch(update).unwrap();
+            existing.apply_migrations(MIGRATIONS).unwrap();
+            assert_eq!(stored(&existing), expected, "{update}");
+            // The settings row has no `updated_at` here; the migration writes one.
+            assert_eq!(
+                rows(
+                    &existing,
+                    "SELECT COUNT(*) AS missing FROM suplex_experiments WHERE updated_at IS NULL OR updated_at = ''"
+                )[0]["missing"],
+                json!(0),
+                "{update}"
+            );
+        }
+    }
 }

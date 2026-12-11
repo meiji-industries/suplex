@@ -744,8 +744,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(moved.provider, "codex");
-        // The test process does not set the flag, so the routes keep it off.
-        if !crate::runtimes::antigravity::cli::enabled() {
+        // The experiment is off unless the test process forces it on.
+        if !crate::platform::experiments::is_enabled(
+            &database,
+            crate::platform::experiments::Experiment::Antigravity,
+        ) {
             let back = update(
                 &mut database,
                 &admin,

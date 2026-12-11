@@ -251,20 +251,23 @@ async fn update_experiment(
             cookies,
         );
     };
+    // One transaction: a failed audit write leaves the experiment unchanged.
     let result = state.with_database(|database| {
-        let previous = experiments::is_enabled(database, experiment);
-        let updated = experiments::set(database, experiment, body.enabled)?;
-        record_audit(
-            database,
-            Some(&user.id),
-            "experiment_updated",
-            json!({
-                "key": experiment.as_str(),
-                "previousEnabled": previous.to_string(),
-                "enabled": updated.enabled.to_string(),
-            }),
-        )?;
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(updated)
+        database.transaction(false, |database| {
+            let previous = experiments::is_enabled(database, experiment);
+            let updated = experiments::set(database, experiment, body.enabled)?;
+            record_audit(
+                database,
+                Some(&user.id),
+                "experiment_updated",
+                json!({
+                    "key": experiment.as_str(),
+                    "previousEnabled": previous.to_string(),
+                    "enabled": updated.enabled.to_string(),
+                }),
+            )?;
+            Ok(updated)
+        })
     });
     if let Ok(updated) = &result {
         experiments::apply_runtime(experiment, updated.enabled);

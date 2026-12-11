@@ -502,13 +502,14 @@ pub fn evaluate_antigravity(executable: &io::Result<PathBuf>, probe: Option<&Pro
 
 /// Readiness for one registered task runtime. `environment` replaces the
 /// process environment; a Claude Code `CLAUDE_CONFIG_DIR` in it isolates the
-/// probe to that local instance.
+/// probe to that local instance. This reports Antigravity as off: a caller
+/// that can check Antigravity uses [`check_with_antigravity`].
 pub async fn check(
     kind: &str,
     environment: Option<HashMap<String, String>>,
     include_account: bool,
 ) -> Value {
-    check_with_antigravity(kind, environment, include_account, antigravity_cli::enabled()).await
+    check_with_antigravity(kind, environment, include_account, false).await
 }
 
 /// [`check`] with an explicit Antigravity experiment toggle.

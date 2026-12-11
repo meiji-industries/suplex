@@ -34,7 +34,7 @@ export function ExperimentsSettingsContent(): ReactElement {
     }
   };
 
-  return <SettingsContent title="Experiments" description="Test incomplete features on this host. Each switch applies to everyone on this host.">
+  return <SettingsContent title="Experiments" description="Try features that are not complete. Each setting applies to all users on this host.">
     <SettingsSection>
       {items === null ? (
         <p className="py-3 text-xs text-muted-foreground">Suplex is checking the experiments.</p>
@@ -44,7 +44,7 @@ export function ExperimentsSettingsContent(): ReactElement {
         items.map((item) => {
           const id = `experiment-${item.key}`;
           const description = item.overriddenByEnv && item.envOverride
-            ? `${item.description} Enabled by ${item.envOverride}=1 on this host.`
+            ? `${item.description} ${item.envOverride}=1 on this host keeps this experiment on.`
             : item.description;
           return <SettingRow key={item.key} label={item.label} description={description} htmlFor={id}>
             <Switch

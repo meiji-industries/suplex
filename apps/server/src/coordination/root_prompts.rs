@@ -13,6 +13,104 @@ const STANDARD_CONTEXT_PREFIX: &str =
 const COORDINATOR_SYSTEM_PROMPT: &str = include_str!("prompts/coordinator_system.txt");
 const CONFIGURED_CHECK_EVIDENCE_POLICY: &str =
     include_str!("prompts/configured_check_evidence_policy.txt");
+const ASTRA_REVIEW_CALIBRATION_KEY: &str = "astra-review-v1";
+const ASTRA_REVIEW_CALIBRATION: &str = include_str!("prompts/calibration_astra_review.txt");
+const ALL_ADVISOR_CALIBRATIONS: &[AdvisorPromptCalibration] = &[AdvisorPromptCalibration {
+    key: ASTRA_REVIEW_CALIBRATION_KEY,
+    text: ASTRA_REVIEW_CALIBRATION,
+}];
+
+/// Built-in model-family prompt calibration applied to an Advisor assignment
+/// without altering the base contract for other models.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdvisorPromptCalibration {
+    pub key: &'static str,
+    pub text: &'static str,
+}
+
+/// Match Astra model identifiers across direct runtime slugs (`gpt-6-astra`,
+/// `gpt-6.3-astra`) and provider-scoped identifiers (`openai/gpt-6.3-astra`).
+fn is_astra_model(model: &str) -> bool {
+    let candidate = model.rsplit('/').next().unwrap_or(model);
+    candidate
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|token| token.eq_ignore_ascii_case("astra"))
+}
+
+/// Return the built-in prompt calibration for an Advisor role and target model.
+/// Models without a registered calibration return `None`, leaving their prompt
+/// byte-for-byte identical to the base role prompt.
+pub fn advisor_prompt_calibration(
+    role: &str,
+    model: Option<&str>,
+) -> Option<AdvisorPromptCalibration> {
+    let model = model.map(str::trim).filter(|model| !model.is_empty())?;
+    match role {
+        "rater" | "reviewer" if is_astra_model(model) => Some(AdvisorPromptCalibration {
+            key: ASTRA_REVIEW_CALIBRATION_KEY,
+            text: ASTRA_REVIEW_CALIBRATION,
+        }),
+        _ => None,
+    }
+}
+
+/// Reconcile any built-in model calibration on a preserved Advisor assignment
+/// when the user replaces an unfinished Advisor with another profile.
+pub fn recalibrate_advisor_assignment(
+    assignment: &str,
+    role: &str,
+    target_model: Option<&str>,
+) -> String {
+    let mut base = assignment.to_owned();
+    for calibration in ALL_ADVISOR_CALIBRATIONS {
+        let block = format!("\n\n{}", calibration.text.trim());
+        base = base.replacen(&block, "", 1);
+    }
+    let Some(calibration) = advisor_prompt_calibration(role, target_model) else {
+        return base;
+    };
+    let block = format!("\n\n{}", calibration.text.trim());
+    if let Some(boundary) = base.find("\n\nObjective:\n") {
+        let mut updated = String::with_capacity(base.len() + block.len());
+        updated.push_str(&base[..boundary]);
+        updated.push_str(&block);
+        updated.push_str(&base[boundary..]);
+        updated
+    } else {
+        format!("{base}{block}")
+    }
+}
+
+/// Update `promptCalibration` on a preserved Advisor `workflow_input_json`
+/// snapshot when an unfinished Advisor is replaced with another profile.
+pub fn recalibrate_advisor_workflow_input(
+    workflow_input: Option<String>,
+    role: &str,
+    target_model: Option<&str>,
+) -> Option<String> {
+    let raw = workflow_input?;
+    let Ok(mut value) = serde_json::from_str::<Value>(&raw) else {
+        return Some(raw);
+    };
+    let Some(object) = value.as_object_mut() else {
+        return Some(raw);
+    };
+    if object.get("kind").and_then(Value::as_str) != Some("advisor") {
+        return Some(raw);
+    }
+    match advisor_prompt_calibration(role, target_model) {
+        Some(calibration) => {
+            object.insert(
+                "promptCalibration".to_owned(),
+                Value::String(calibration.key.to_owned()),
+            );
+        }
+        None => {
+            object.remove("promptCalibration");
+        }
+    }
+    serde_json::to_string(&value).ok().or(Some(raw))
+}
 const PULL_REQUEST_CI_EVIDENCE: &str = "runProjectTests is false for this Pull request repair. Local project checks are not required. The pull request's CI is the verification evidence. Missing local check output is not missing verification. Do not run the repository's test suite locally and do not instruct Worker to run local project tests.";
 const NO_PROJECT_TESTS_COORDINATOR_INSTRUCTION: &str = "Project tests are off (runProjectTests is false) for this task. Do not run the repository's test suite locally and do not instruct Worker to run local project tests. Rely on remote GitHub CI (and fast static checks like lint or typecheck when appropriate) as verification evidence. Missing local test output is not missing verification.";
 const NO_PROJECT_TESTS_WORKER_INSTRUCTION: &str = "Project tests are off (runProjectTests is false) for this task. Never run the repository's test suite locally (do not run the full test suite or broad local test commands). Rely on remote GitHub CI for test verification; run only fast non-test checks (such as lint, formatting, or typecheck) if applicable.";
@@ -233,6 +331,7 @@ pub fn worker_prompt(mode: &str, purpose: &str, assignment_text: &str) -> Result
 
 pub struct AdvisorAssignment<'a> {
     pub role: &'a str,
+    pub target_model: Option<&'a str>,
     pub objective: &'a str,
     pub configuration: &'a Value,
     pub visual_evidence: &'a str,
@@ -290,12 +389,20 @@ pub fn compose_advisor_assignment(input: &AdvisorAssignment<'_>) -> String {
             values.join(", ")
         }
     };
-    let directory = input.evidence_directory;
-    let mut sections = vec![
-        format!(
+    let role_section = match advisor_prompt_calibration(input.role, input.target_model) {
+        Some(calibration) => format!(
+            "Role: {}.\n\n{prompt}\n\n{}",
+            super::workflows::advisor_label(input.role),
+            calibration.text.trim()
+        ),
+        None => format!(
             "Role: {}.\n\n{prompt}",
             super::workflows::advisor_label(input.role)
         ),
+    };
+    let directory = input.evidence_directory;
+    let mut sections = vec![
+        role_section,
         format!("Objective:\n{}", input.objective),
         format!(
             "Captured task configuration:\n{}",
@@ -780,6 +887,7 @@ mod tests {
         let rater = |configuration: &Value| {
             compose_advisor_assignment(&AdvisorAssignment {
                 role: "rater",
+                target_model: None,
                 objective: "Repair it",
                 configuration,
                 visual_evidence: "off",
@@ -867,6 +975,7 @@ mod tests {
         let repairs = ["Turn t1: fixed".to_owned()];
         let rater = compose_advisor_assignment(&AdvisorAssignment {
             role: "rater",
+            target_model: None,
             objective: "Repair it",
             configuration: &json!({"runProjectTests":true}),
             visual_evidence: "off",
@@ -889,6 +998,7 @@ mod tests {
         };
         let reviewer = compose_advisor_assignment(&AdvisorAssignment {
             role: "reviewer",
+            target_model: None,
             objective: "Build it",
             configuration: &json!({}),
             visual_evidence: "required",
@@ -1086,6 +1196,7 @@ mod tests {
         for role in ["reviewer", "rater"] {
             let advisor = compose_advisor_assignment(&AdvisorAssignment {
                 role,
+                target_model: None,
                 objective: "Check it",
                 configuration: &skipped,
                 visual_evidence: "off",
@@ -1107,5 +1218,199 @@ mod tests {
                 "advisor {role} prompt missing no-local-tests policy: {advisor}"
             );
         }
+    }
+
+    #[test]
+    fn advisor_prompt_calibration_matches_only_astra_review_roles() {
+        for model in [
+            "gpt-6-astra",
+            "gpt-6.2-astra",
+            "gpt-6.3-astra",
+            "openai/gpt-6.3-astra",
+            "openai/gpt-6.3-astra:high",
+            "GPT-6.3-ASTRA",
+            "astra",
+        ] {
+            for role in ["rater", "reviewer"] {
+                let cal = advisor_prompt_calibration(role, Some(model))
+                    .unwrap_or_else(|| panic!("expected calibration for {role}/{model}"));
+                assert_eq!(cal.key, "astra-review-v1");
+                assert!(cal.text.contains("Model calibration"));
+            }
+            for role in ["planner_a", "planner_b"] {
+                assert_eq!(
+                    advisor_prompt_calibration(role, Some(model)),
+                    None,
+                    "planner role {role} should not receive review calibration for {model}"
+                );
+            }
+        }
+        for model in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("fable"),
+            Some("claude-fable-5-1"),
+            Some("claude-fable-5-2"),
+            Some("claude-opus-5-5"),
+            Some("gpt-6-sol"),
+            Some("mastra-1"),
+            Some("astronomy-7b"),
+            Some("astra/claude-fable-5-2"),
+        ] {
+            for role in ["rater", "reviewer", "planner_a", "planner_b"] {
+                assert_eq!(
+                    advisor_prompt_calibration(role, model),
+                    None,
+                    "unexpected calibration for {role}/{model:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_astra_models_keep_advisor_prompts_byte_for_byte_identical() {
+        let range = range();
+        let attachments = [
+            crate::coordination::workflow_evidence::ManifestAttachment {
+                artifact_id: "img_1".into(),
+                path: Some("attachments/img_1.png".into()),
+                error: None,
+            },
+            crate::coordination::workflow_evidence::ManifestAttachment {
+                artifact_id: "img_2".into(),
+                path: None,
+                error: Some("gone".into()),
+            },
+        ];
+        let findings = ["src/a.ts: bug".to_owned()];
+        let repairs = ["Turn t1: fixed".to_owned()];
+        for model in [
+            None,
+            Some("fable"),
+            Some("claude-fable-5-1"),
+            Some("claude-fable-5-2"),
+            Some("gpt-6-sol"),
+        ] {
+            let rater = compose_advisor_assignment(&AdvisorAssignment {
+                role: "rater",
+                target_model: model,
+                objective: "Repair it",
+                configuration: &json!({"runProjectTests":true}),
+                visual_evidence: "off",
+                repository: "owner/repo",
+                head_branch: "feature",
+                base_branch: "main",
+                pull_request_number: Some(7),
+                range: &range,
+                evidence_directory: "/tmp/evidence_1",
+                attachments: &attachments,
+                brief: None,
+                prior_findings: Some(&findings),
+                repair_evidence: Some(&repairs),
+            });
+            assert_eq!(
+                rater,
+                include_str!("prompts/example_advisor_rater.txt"),
+                "rater prompt drifted for model {model:?}"
+            );
+            let empty = crate::coordination::workflows::ReviewRange {
+                files: vec![],
+                commits: vec![],
+                ..range.clone()
+            };
+            let reviewer = compose_advisor_assignment(&AdvisorAssignment {
+                role: "reviewer",
+                target_model: model,
+                objective: "Build it",
+                configuration: &json!({}),
+                visual_evidence: "required",
+                repository: "owner/repo",
+                head_branch: "task",
+                base_branch: "main",
+                pull_request_number: None,
+                range: &empty,
+                evidence_directory: "/tmp/evidence_2",
+                attachments: &[],
+                brief: Some("Plan and criteria"),
+                prior_findings: None,
+                repair_evidence: None,
+            });
+            assert_eq!(
+                reviewer,
+                include_str!("prompts/example_advisor_reviewer.txt"),
+                "reviewer prompt drifted for model {model:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn astra_review_roles_include_calibration_and_support_mid_turn_recalibration() {
+        let range = range();
+        let config = json!({"runProjectTests":true});
+        let compose = |role: &str, model: Option<&str>| {
+            compose_advisor_assignment(&AdvisorAssignment {
+                role,
+                target_model: model,
+                objective: "Repair it",
+                configuration: &config,
+                visual_evidence: "off",
+                repository: "owner/repo",
+                head_branch: "feature",
+                base_branch: "main",
+                pull_request_number: Some(7),
+                range: &range,
+                evidence_directory: "/tmp/evidence",
+                attachments: &[],
+                brief: (role == "reviewer").then_some("Plan and criteria"),
+                prior_findings: None,
+                repair_evidence: None,
+            })
+        };
+        let calibration = include_str!("prompts/calibration_astra_review.txt").trim();
+        for role in ["rater", "reviewer"] {
+            let fable = compose(role, Some("claude-fable-5-2"));
+            let astra = compose(role, Some("gpt-6.3-astra"));
+            assert!(!fable.contains(calibration));
+            assert!(astra.contains(calibration));
+            assert!(
+                astra.find(calibration).unwrap() < astra.find("\n\nObjective:\n").unwrap(),
+                "calibration must sit inside the Role section before Objective"
+            );
+            // Mid-turn swap Astra -> Fable restores exact Fable bytes, and Fable -> Astra restores exact Astra bytes.
+            assert_eq!(
+                recalibrate_advisor_assignment(&astra, role, Some("claude-fable-5-2")),
+                fable
+            );
+            assert_eq!(
+                recalibrate_advisor_assignment(&fable, role, Some("openai/gpt-6.3-astra")),
+                astra
+            );
+            assert_eq!(
+                recalibrate_advisor_assignment(&astra, role, Some("gpt-6.3-astra")),
+                astra
+            );
+        }
+        // Planners stay untouched even on Astra.
+        assert_eq!(
+            compose("planner_a", Some("gpt-6.3-astra")),
+            compose("planner_a", Some("claude-fable-5-2"))
+        );
+
+        let base_input =
+            json!({"kind":"advisor","role":"rater","evidenceSha256":"abc"}).to_string();
+        let with_cal = recalibrate_advisor_workflow_input(
+            Some(base_input.clone()),
+            "rater",
+            Some("gpt-6.3-astra"),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&with_cal).unwrap();
+        assert_eq!(parsed["promptCalibration"], "astra-review-v1");
+        let without_cal =
+            recalibrate_advisor_workflow_input(Some(with_cal), "rater", Some("claude-fable-5-2"))
+                .unwrap();
+        let parsed: Value = serde_json::from_str(&without_cal).unwrap();
+        assert!(parsed.get("promptCalibration").is_none());
     }
 }

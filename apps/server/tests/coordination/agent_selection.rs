@@ -375,4 +375,118 @@ mod agent_selection_tests {
             .unwrap();
         assert_eq!((status.as_str(), question_id), ("active", None));
     }
+
+    #[test]
+    fn active_rater_selection_recalibrates_prompt_and_workflow_input_across_models() {
+        let mut f = fixture();
+        let time = rfc3339_millis(f.now);
+        f.database
+            .connection()
+            .execute(
+                "INSERT INTO suplex_profiles (id,name,role,avatar_seed,provider,model,reasoning_level,service_tier,created_at,updated_at) VALUES ('astra-rater','Astra Rater','root','astra','codex','gpt-6.3-astra','high','default',?1,?1)",
+                [&time],
+            )
+            .unwrap();
+        f.database
+            .connection()
+            .execute(
+                "INSERT INTO suplex_profiles (id,name,role,avatar_seed,provider,model,reasoning_level,service_tier,created_at,updated_at) VALUES ('fable-rater','Fable Rater','root','fable','claude-code','claude-fable-5-2','low','default',?1,?1)",
+                [&time],
+            )
+            .unwrap();
+        f.database
+            .connection()
+            .execute(
+                "UPDATE suplex_task_controls SET workflow = 'refine_pull_request', advisor_profiles_json = ?1 WHERE task_id = ?2",
+                rusqlite::params![
+                    json!({"rater":{"profileId":"astra-rater","provider":"codex","model":"gpt-6.3-astra","reasoningLevel":"high","serviceTier":"default"}}).to_string(),
+                    &f.task_id
+                ],
+            )
+            .unwrap();
+        let root = reserve_root(&mut f.database, &f.task_id, f.now).unwrap();
+        let range = crate::coordination::workflows::ReviewRange {
+            base_sha: "a".repeat(40),
+            head_sha: "b".repeat(40),
+            files: vec!["src/lib.rs".into()],
+            commits: vec!["b".repeat(40)],
+            patch_digest: None,
+        };
+        let astra_prompt = root_prompts::compose_advisor_assignment(&root_prompts::AdvisorAssignment {
+            role: "rater",
+            target_model: Some("gpt-6.3-astra"),
+            objective: "Rate the pull request",
+            configuration: &json!({"runProjectTests":true}),
+            visual_evidence: "off",
+            repository: "owner/repo",
+            head_branch: "feature",
+            base_branch: "main",
+            pull_request_number: Some(12),
+            range: &range,
+            evidence_directory: "/tmp/evidence",
+            attachments: &[],
+            brief: None,
+            prior_findings: None,
+            repair_evidence: None,
+        });
+        assert!(astra_prompt.contains("Model calibration"));
+        let astra_input = json!({"kind":"advisor","role":"rater","range":range,"evidenceDirectory":"/tmp/evidence","evidenceSha256":"a","verificationTurnIds":[],"promptCalibration":"astra-review-v1"});
+        let astra_session = launch_advisor(
+            &mut f.database,
+            &root,
+            "rater",
+            &astra_prompt,
+            &astra_input,
+            f.now,
+        )
+        .unwrap();
+
+        // Swap unfinished Rater from Astra -> Fable: calibration is stripped from prompt and workflow_input.
+        let to_fable = request(
+            "rater",
+            "astra-rater",
+            Some(&astra_session.id),
+            "fable-rater",
+            "Continue with Fable.",
+            false,
+            None,
+        );
+        select_delegate(&mut f.database, &f.task_id, &to_fable, "user_development", f.now).unwrap();
+        let (fable_id, fable_input_raw): (String, String) = f.database.connection().query_row(
+            "SELECT id,workflow_input_json FROM suplex_task_sessions WHERE task_id = ?1 AND kind = 'worker' AND advisor_role = 'rater' AND is_current = 1",
+            [&f.task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        let fable_turn_prompt = turns(&f, &fable_id).join("\n");
+        let fable_input: serde_json::Value = serde_json::from_str(&fable_input_raw).unwrap();
+        assert!(!fable_turn_prompt.contains("Model calibration"));
+        assert!(fable_turn_prompt.contains("Objective:\nRate the pull request"));
+        assert!(fable_turn_prompt.contains("Continue with Fable."));
+        assert!(fable_input.get("promptCalibration").is_none());
+
+        // Swap unfinished Rater back from Fable -> Astra: calibration is restored on prompt and workflow_input.
+        let to_astra = request(
+            "rater",
+            "fable-rater",
+            Some(&fable_id),
+            "astra-rater",
+            "Continue with Astra.",
+            false,
+            None,
+        );
+        select_delegate(&mut f.database, &f.task_id, &to_astra, "user_development", f.now).unwrap();
+        let (re_astra_id, re_astra_input_raw): (String, String) = f.database.connection().query_row(
+            "SELECT id,workflow_input_json FROM suplex_task_sessions WHERE task_id = ?1 AND kind = 'worker' AND advisor_role = 'rater' AND is_current = 1",
+            [&f.task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        let re_astra_turn_prompt = turns(&f, &re_astra_id).join("\n");
+        let re_astra_input: serde_json::Value = serde_json::from_str(&re_astra_input_raw).unwrap();
+        assert!(re_astra_turn_prompt.contains("Model calibration"));
+        assert!(
+            re_astra_turn_prompt.find("Model calibration").unwrap()
+                < re_astra_turn_prompt.find("\n\nObjective:\n").unwrap()
+        );
+        assert_eq!(re_astra_input["promptCalibration"], "astra-review-v1");
+    }
 }

@@ -73,7 +73,7 @@ test("the guide shows the loading message and no client snippet before the MCP a
   api.readJsonUnchecked.mockReturnValue(new Promise(() => undefined));
   const container = await mount();
 
-  expect(container.textContent).toContain("Suplex is reading the canonical MCP address.");
+  expect(container.textContent).toContain("Reading the canonical MCP address…");
   expect(codeBlocks(container).some((code) => code.includes("claude mcp"))).toBe(false);
   expect(container.querySelector('[aria-label="Copy the Claude Code setup"]')).toBeNull();
 });

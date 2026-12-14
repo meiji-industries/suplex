@@ -419,7 +419,7 @@ fn exec_installed() {
     use std::os::unix::process::CommandExt;
     let mut arguments = std::env::args_os();
     let arg0 = arguments.next().unwrap_or_default();
-    eprintln!("Suplex supervisor restarts from the installed program");
+    eprintln!("Restarting the Suplex supervisor from the installed program...");
     let error = match crate::shared::fs::executable() {
         Ok(executable) => Command::new(executable)
             .arg0(arg0)

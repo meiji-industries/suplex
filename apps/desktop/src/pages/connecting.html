@@ -43,7 +43,7 @@
 
   // The status line steps every 1.4s and holds on the last one. The bar is the only progress indicator:
   // it eases toward 90% over the steps, then fills when the host answers.
-  const steps = () => ["Initializing…", `Starting Suplex on this ${computer}`, "Checking your tools", "Finding your agents", "Loading workflows", "Almost there"];
+  const steps = () => ["Initializing…", `Starting Suplex on this ${computer}…`, "Checking your tools…", "Finding your agents…", "Loading workflows…", "Almost there…"];
   const STEP_MS = 1400;
   let step = 0;
   const timer = setInterval(async () => {

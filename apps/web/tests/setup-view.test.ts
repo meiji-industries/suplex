@@ -46,7 +46,7 @@ test("a project context names the project instead of offering a profile picker",
   const loading = renderToStaticMarkup(createElement(ProviderContextBar, {
     projectId: "project-1", project: undefined, profiles: [profile("p1")], activeProfileId: "p1", onSelectProfile: () => {},
   }));
-  expect(loading).toContain("Suplex reads the project.");
+  expect(loading).toContain("Loading the project…");
   const loaded = renderToStaticMarkup(createElement(ProviderContextBar, {
     projectId: "project-1", project, profiles: [profile("p1")], activeProfileId: "p1", onSelectProfile: () => {},
   }));
@@ -55,7 +55,7 @@ test("a project context names the project instead of offering a profile picker",
 });
 
 test("Continue is always enabled and links to the task list", () => {
-  for (const [status, refreshing] of [["All checks are healthy.", false], ["Suplex could not check the host. Select Check again.", false], ["2 checks need attention.", false], ["Suplex checks the host.", true]] as const) {
+  for (const [status, refreshing] of [["All checks are healthy.", false], ["Suplex could not check the host. Select Check again.", false], ["2 checks need attention.", false], ["Checking the host…", true]] as const) {
     const html = renderToStaticMarkup(createElement(SetupFooter, { status, refreshing, onCheckAgain: () => {} }));
     expect(html).toContain('href="/today"');
     expect(html).toContain("Continue");

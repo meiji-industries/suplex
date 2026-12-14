@@ -6,19 +6,19 @@
 - Keep instructions to 20 words or fewer.
 - Keep descriptions to 25 words or fewer.
 - Use the active voice.
-- Name the actor. Use Suplex, Coordinator, Worker, OpenCode, GitHub, or you.
+- Name the actor, except in live progress text. Use Suplex, Coordinator, Worker, OpenCode, GitHub, or you.
 - Start instructions and buttons with an approved imperative verb.
 - Use the article. Write "Delete the worktree", not "Delete worktree".
-- Do not use the -ing form of a verb for status.
+- Write live progress text with the -ing form and end it with "…". Omit the actor. Write "Downloading version 1.18.0…", not "Suplex downloads version 1.18.0." This applies only to text that shows work in progress, such as spinners and status lines. Instructions, descriptions, and errors keep the other rules.
 - Do not use contractions, idioms, or slang.
 - Use "necessary", not "required" or "needed".
 - Use "not available", not "unavailable".
 - Use "can", not "may" or "might".
 - Write "cannot" consistently.
 - Use one term for one concept. See the glossary.
-- Do not use em dashes, semicolons, or ellipses in UI text.
+- Do not use em dashes, semicolons, or ellipses in UI text. Live progress text is the only use of "…".
 - End a question in a title with "?". State what Suplex does and what Suplex keeps in the body.
-- Describe present status. Use the past for completed states.
+- Describe present status. Use the past or a plain outcome for completed states, such as "Version 1.18.0 downloaded" or "Up to date".
 
 `Sign in` names the host session. `Log in`, `Log out`, and `Sign up` name the Suplex account.
 

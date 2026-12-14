@@ -307,7 +307,7 @@
       case "signed-out": return ["You are not signed in to Tailscale.", "Sign in"];
       case "approval": return [`An admin must approve this ${computer()} in your tailnet.`, platform === "linux" ? "Open the admin console" : "Open Tailscale"];
       case "off": return [`Tailscale is off.${tailnet ? ` Tailnet: ${tailnet}.` : ""}`, "Start Tailscale"];
-      case "starting": return ["Tailscale connects to your tailnet.", ""];
+      case "starting": return ["Connecting to your tailnet…", ""];
       default: return [tailnet ? `Tailnet: ${tailnet}` : "Tailscale is on.", ""];
     }
   };
@@ -326,7 +326,7 @@
   const scan = async () => {
     scanButton.disabled = true;
     scanButton.querySelector(".spinner").hidden = false;
-    document.getElementById("scan-label").textContent = "Scanning Tailnet";
+    document.getElementById("scan-label").textContent = "Scanning the tailnet…";
     try {
       const status = await window.suplexDesktop.tailscaleStatus();
       const machines = status.machines;

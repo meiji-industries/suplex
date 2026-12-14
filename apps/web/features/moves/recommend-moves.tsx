@@ -16,7 +16,7 @@ import type { ApiProject } from "../../shell/view-shared.js";
 import { createMove, recommendMoves } from "./lib/move-api.js";
 import { runnerLabels } from "./move-dialog.js";
 
-const phrases = ["Reading package.json", "Looking for Makefile targets", "Checking mise tasks", "Reading CI workflows", "Looking in scripts and bin", "Reading the README", "Drafting moves"];
+const phrases = ["Reading package.json…", "Looking for Makefile targets…", "Checking mise tasks…", "Reading CI workflows…", "Looking in scripts and bin…", "Reading the README…", "Drafting moves…"];
 
 function Thinking(): ReactElement {
   const [index, setIndex] = useState(0);

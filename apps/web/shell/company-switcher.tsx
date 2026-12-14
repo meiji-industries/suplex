@@ -76,7 +76,7 @@ export function CompanySwitcher(): ReactElement {
   const [createOpen, setCreateOpen] = useState(false);
   if (!context) return <div className="flex h-8 items-center gap-2 px-2"><SuplexMark /><span className="text-sm font-semibold tracking-[-0.02em]">Suplex</span></div>;
   const { currentCompany, companies, loading, error, user } = context;
-  const label = loading ? "Loading companies" : currentCompany?.name ?? "No company";
+  const label = loading ? "Loading companies…" : currentCompany?.name ?? "No company";
   return (
     <>
       <SidebarMenu><SidebarMenuItem><DropdownMenu>

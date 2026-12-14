@@ -157,7 +157,7 @@ pub fn health_page(snapshot: &Value) -> String {
     );
     crate::http::ui::application_page("health")
         .replacen(
-            r#"<div id="suplex-app"><div class="suplex-boot" role="status" aria-label="Suplex loads the app"><span></span></div></div>"#,
+            r#"<div id="suplex-app"><div class="suplex-boot" role="status" aria-label="Loading the app…"><span></span></div></div>"#,
             r#"<div id="suplex-app"></div>"#,
             1,
         )

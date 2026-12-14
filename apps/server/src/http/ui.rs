@@ -13,7 +13,7 @@ fn page_template() -> &'static str {
     <link rel="stylesheet" href="/assets/suplex-ui.css">
   </head>
   <body>
-    <div id="suplex-app"><div class="suplex-boot" role="status" aria-label="Suplex loads the app"><span></span></div></div>
+    <div id="suplex-app"><div class="suplex-boot" role="status" aria-label="Loading the app…"><span></span></div></div>
     <noscript>Suplex requires JavaScript.</noscript>
     <script>window.__SUPLEX_VIEW__ = "auth";</script>
     <script type="module" src="/assets/suplex-ui.js"></script>
@@ -145,7 +145,7 @@ mod tests {
             ));
             assert!(html.contains("content = dark ? \"#0a0a0a\" : \"#ffffff\""));
             assert_eq!(html.matches("root.classList.toggle").count(), 1);
-            assert!(html.contains("<div id=\"suplex-app\"><div class=\"suplex-boot\" role=\"status\" aria-label=\"Suplex loads the app\"><span></span></div></div>"));
+            assert!(html.contains("<div id=\"suplex-app\"><div class=\"suplex-boot\" role=\"status\" aria-label=\"Loading the app…\"><span></span></div></div>"));
         }
     }
 

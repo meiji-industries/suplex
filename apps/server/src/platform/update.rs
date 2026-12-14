@@ -418,7 +418,7 @@ fn apply_archive(
     let rollback = installation.runtime.join("update-rollback-suplex");
     let target = crate::shared::fs::executable()?.canonicalize()?;
     let result = (|| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        applying(installation, "fetch", "Suplex checks the update.")?;
+        applying(installation, "fetch", "Checking for updates…")?;
         let service = archive_update::service_url(installation)?;
         let Some(release) = archive_update::block_on(archive_update::latest(&service, channel))?
         else {
@@ -428,7 +428,7 @@ fn apply_archive(
         applying(
             installation,
             "install",
-            &format!("Suplex downloads version {}.", release.version),
+            &format!("Downloading version {}…", release.version),
         )?;
         let archive = archive_update::block_on(archive_update::download(&release))?;
         archive_update::install(&archive, &target, &rollback)?;
@@ -459,7 +459,7 @@ fn apply_archive(
             write_state(installation, json!({"kind":"current"}))?;
             return Ok(());
         }
-        applying(installation, "restart", "Suplex restarts the host.")?;
+        applying(installation, "restart", "Restarting the host…")?;
         if let Err(error) = supervisor::restart(installation) {
             let recovery = archive_update::restore(&rollback, &target).and_then(|_| {
                 if supervisor::supervisor_running(installation) {
@@ -501,7 +501,7 @@ pub fn request_apply(
     if update_running(installation)? {
         return Ok(json!({"accepted":true,"status":read_state(installation)}));
     }
-    let status = json!({"kind":"applying","step":"fetch","message":"Suplex checks the update."});
+    let status = json!({"kind":"applying","step":"fetch","message":"Checking for updates…"});
     write_state(installation, status.clone())?;
     let log = fs::OpenOptions::new()
         .create(true)
@@ -561,13 +561,13 @@ pub fn apply(
     let mut host_stopped = false;
     let mut recovery_attempted = false;
     let result = (|| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        applying(&installation, "fetch", "Suplex checks the update.")?;
+        applying(&installation, "fetch", "Checking for updates…")?;
         let (head, available, remote_ref) = check_remote(&root)?;
         if head != available {
-            applying(&installation, "merge", "Suplex applies the update.")?;
+            applying(&installation, "merge", "Applying the update…")?;
             git(&root, &["merge", "--ff-only", &remote_ref])?;
         }
-        applying(&installation, "install", "Suplex installs dependencies.")?;
+        applying(&installation, "install", "Installing dependencies…")?;
         run(&root, "pnpm", &["install", "--frozen-lockfile"])?;
         let current_binary = std::env::current_exe()?;
         let staged_rollback = rollback.with_extension("staging");
@@ -577,7 +577,7 @@ pub fn apply(
             fs::metadata(&current_binary)?.permissions(),
         )?;
         fs::rename(staged_rollback, &rollback)?;
-        applying(&installation, "build", "Suplex builds production assets.")?;
+        applying(&installation, "build", "Building production assets…")?;
         run(&root, "mise", &["run", "build"])?;
         let target = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
@@ -594,10 +594,10 @@ pub fn apply(
         if !supervisor::inherited_supervisor_alive() {
             return Err("The Suplex host stopped during the update".into());
         }
-        applying(&installation, "stop", "Suplex stops the host.")?;
+        applying(&installation, "stop", "Stopping the host…")?;
         supervisor::stop(&installation)?;
         host_stopped = true;
-        applying(&installation, "start", "Suplex starts the host.")?;
+        applying(&installation, "start", "Starting the host…")?;
         recovery_attempted = true;
         start_with_recovery(
             &binary,

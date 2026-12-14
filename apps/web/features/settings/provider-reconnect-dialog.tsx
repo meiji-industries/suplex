@@ -220,7 +220,7 @@ export function ProviderReconnectDialog({
                     <div className="min-h-0 flex-1 p-1.5">
                       {paneId
                         ? <Suspense fallback={null}><PaneTerminal path={`/api/admin/provider-login/${encodeURIComponent(paneId)}/terminal`} interactive paneId={paneId} label={`Sign-in pane for ${label}`} /></Suspense>
-                        : <div className="flex h-full items-center justify-center gap-2 text-xs text-muted-foreground" aria-busy="true"><Spinner /><span>Suplex starts the sign-in terminal.</span></div>}
+                        : <div className="flex h-full items-center justify-center gap-2 text-xs text-muted-foreground" aria-busy="true"><Spinner /><span>Starting the sign-in terminal…</span></div>}
                     </div>
                   </div>
                 )

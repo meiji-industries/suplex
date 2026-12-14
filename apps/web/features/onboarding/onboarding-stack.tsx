@@ -81,7 +81,7 @@ const SMALL_BUTTON = { height: 30, fontSize: 12, padding: "0 12px" } as const;
 
 function EndpointRow({ provider, revealed }: { provider: EndpointProviderSummary; revealed: boolean }): ReactElement {
   const detail = `${provider.endpoint.modelId} · ${provider.endpoint.baseUrl}`;
-  if (!revealed) return <Row icon={ENDPOINT_ICON} name={provider.label} detail="Suplex checks this endpoint" status={<Checking />} />;
+  if (!revealed) return <Row icon={ENDPOINT_ICON} name={provider.label} detail="Checking this endpoint…" status={<Checking />} />;
   if (provider.connection.status === "connected") return <Row icon={ENDPOINT_ICON} name={provider.label} detail={`${detail} · model listed`} status={<Done label="Connected" />} />;
   return <Row icon={ENDPOINT_ICON} name={provider.label} detail={`${detail} · ${provider.connection.summary}`} status={<span className="pill p-ans">Not connected</span>} />;
 }
@@ -113,7 +113,7 @@ function AddEndpointRow({ onAdded }: { onAdded: () => Promise<void> }): ReactEle
 function ProviderRow({ provider, revealed, busy, onSignIn, onInstall }: { provider: CliProviderSummary; revealed: boolean; busy: boolean; onSignIn: () => void; onInstall: () => void }): ReactElement {
   const [later, setLater] = useState(false);
   const icon = <ProviderIcon provider={provider.id} />;
-  if (!revealed) return <Row icon={icon} name={provider.label} detail="Checking this subscription" status={<Checking />} />;
+  if (!revealed) return <Row icon={icon} name={provider.label} detail="Checking this subscription…" status={<Checking />} />;
   if (provider.status === "configured" && provider.connection.status === "connected") {
     const models = `${provider.modelCount} ${provider.modelCount === 1 ? "model" : "models"} available`;
     return <Row icon={icon} name={provider.label} detail={`${provider.connection.account ? `Signed in as ${provider.connection.account}` : "Signed in"} · ${models}`} status={<Done label="Connected" />} />;
@@ -165,7 +165,7 @@ export function StackStep({ onBack, onNext, data, startLogin, startInstall, logi
         {connected.length ? null : <span className="mono dimmer" style={{ fontSize: 10 }}>You need one to start</span>}
       </div>
       <div className="lst" aria-label="Agent subscriptions" aria-busy={loading && state.providers.length === 0}>
-        {state.providers.length === 0 ? <Row icon={<span />} name="Agent subscriptions" detail="Checking the subscriptions on this computer" status={<Checking />} />
+        {state.providers.length === 0 ? <Row icon={<span />} name="Agent subscriptions" detail="Checking the subscriptions on this computer…" status={<Checking />} />
           : state.providers.map((provider, index) => provider.kind === "local-endpoint"
             ? <EndpointRow key={provider.id} provider={provider} revealed={shown > ONBOARDING_TOOL_CHECKS.length + index} />
             : <ProviderRow key={provider.id} provider={provider} revealed={shown > ONBOARDING_TOOL_CHECKS.length + index} busy={loginPending !== null} onSignIn={() => signIn(provider)} onInstall={() => install(provider)} />)}

@@ -38,7 +38,7 @@ function HerdrAvailability(): ReactElement {
       <Button size="icon-sm" variant="ghost" aria-label="Check Herdr again" title="Check again" onClick={() => void refresh()} disabled={refreshing}>{refreshing ? <Spinner /> : <RefreshCw />}</Button>
     </div>
     <div className="overflow-hidden rounded-lg border bg-card px-5 py-2 [&>:last-child:not([data-setting-row])]:pb-3">
-    <SettingRow label="Availability" description={check ? `${check.summary}${check.status === "healthy" && typeof version === "string" ? ` · ${version}` : ""}` : "Suplex is checking the host."}>
+    <SettingRow label="Availability" description={check ? `${check.summary}${check.status === "healthy" && typeof version === "string" ? ` · ${version}` : ""}` : "Checking the host…"}>
       {status ?? <Spinner />}
     </SettingRow>
     {check?.remedy ? <div className="space-y-2 border-t py-3">

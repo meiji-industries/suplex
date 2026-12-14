@@ -135,13 +135,13 @@ export function GithubDeviceSignIn({ onConnected, label, primary = false }: { on
           </code>
           <div className="grid">
             {waiting
-              ? <Button size="lg" className="rounded-md bg-green-700 text-white" disabled><Spinner />Testing connection</Button>
+              ? <Button size="lg" className="rounded-md bg-green-700 text-white" disabled><Spinner />Testing connection…</Button>
               : copied
               ? <Button size="lg" className="rounded-md bg-green-700 text-white hover:bg-green-800" nativeButton={false} render={<a href={flow.verificationUri} target="_blank" rel="noreferrer" />} onClick={() => setWaiting(true)}>Continue to Github</Button>
               : <Button type="button" size="lg" className="rounded-md" onClick={() => void copy()}>Copy the code</Button>}
           </div>
           {!nextPollAt ? <Button type="button" size="xs" variant="outline" onClick={() => setNextPollAt(new Date().toISOString())}>Retry</Button> : null}
-        </> : busy ? <p role="status">Suplex starts sign-in</p> : deviceUnavailable ? <>
+        </> : busy ? <p role="status">Starting sign-in…</p> : deviceUnavailable ? <>
           <p>Sign in on the machine that runs Suplex with <code>gh auth login -s workflow</code>.</p>
           <Button type="button" size="xs" variant="outline" onClick={() => void checkCliSignIn()}>Check again</Button>
           <Button type="button" size="xs" variant="outline" onClick={() => void start()}>Retry device sign-in</Button>

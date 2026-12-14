@@ -63,7 +63,13 @@ signature.
 
 `mise run desktop:dist:signed` runs `apps/desktop/scripts/dist-signed.sh` for each
 architecture. It stops with the list of missing inputs when any of these is
-absent. It signs the bundled host with the hardened runtime, builds and
+absent, and checks that `codesign` can use `APPLE_SIGNING_IDENTITY` before
+bumping versions or building (`scripts/check-macos-signing.sh`). In a non-GUI
+session (such as Herdr or SSH), unlock the login keychain first with
+`security unlock-keychain ~/Library/Keychains/login.keychain-db`; if `codesign`
+still reports `errSecInternalComponent`, allow non-interactive signing with
+`security set-key-partition-list -S apple-tool:,apple:,codesign: -s ~/Library/Keychains/login.keychain-db`.
+It signs the bundled host with the hardened runtime, builds and
 notarizes the app with the Tauri bundler, notarizes and staples the DMG, and
 then runs `pnpm desktop:verify:release`, which confirms that the ZIP and the
 updater archive hold that same final app. The app needs no entitlements.

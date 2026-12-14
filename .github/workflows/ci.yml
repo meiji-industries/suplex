@@ -95,6 +95,7 @@ jobs:
           sh scripts/test-sccache-wrapper.sh
           bash scripts/test-clean-target.sh
           bash scripts/test-release-target.sh
+          sh scripts/test-macos-signing.sh
       - name: Enforce persistent target size limit
         if: ${{ always() && steps.rust-target.outcome == 'success' }}
         run: |

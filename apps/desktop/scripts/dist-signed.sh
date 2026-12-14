@@ -31,6 +31,7 @@ if xcrun stapler validate -q "$dmg" 2>/dev/null && [ "$(cat "$release/.commit" 2
 fi
 
 # The bundled host is a separate executable; sign it with the hardened runtime before the app bundle is sealed.
+sh ../../scripts/check-macos-signing.sh
 sh ../../scripts/bundle-runtime.sh
 codesign --force --timestamp --options runtime --sign "$APPLE_SIGNING_IDENTITY" runtime/bin/suplex
 # tauri build signs, notarizes, and staples Suplex.app (APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID) before it

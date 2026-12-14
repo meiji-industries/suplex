@@ -503,6 +503,7 @@ echo "Release targets: $targets"
 [[ -z "${SUPLEX_RELEASE_DRY_RUN:-}" ]] || exit 0
 # Separate lines: set -e ignores a failure in the left side of &&, so a chain would build without a bump.
 mise run _release:check
+[[ " $targets " != *" mac-"* ]] || sh scripts/check-macos-signing.sh
 mise run _1password:setup
 mise run _release:bump
 for target in $targets; do bash scripts/release-target.sh build "$target"; done
@@ -592,6 +593,7 @@ git fetch --quiet origin main
 git merge-base --is-ancestor HEAD origin/main || { echo "HEAD is not on origin/main. Push or merge it first." >&2; exit 1; }
 # Docker and matching version files, before the stamp below changes them.
 [[ -n "${SUPLEX_RELEASE_DRY_RUN:-}" ]] || mise run _release:check
+[[ -n "${SUPLEX_RELEASE_DRY_RUN:-}" || " $targets " != *" mac-"* ]] || sh scripts/check-macos-signing.sh
 # The stamped version never reaches a commit; every exit puts the version files back.
 trap 'git checkout --quiet -- "${version_files[@]}"' EXIT
 native="$(node scripts/release-version.mjs dev)"

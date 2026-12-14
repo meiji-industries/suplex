@@ -23,6 +23,8 @@ pack() {
   echo "Built $out/$tarball"
 }
 
+sh scripts/check-macos-signing.sh
+
 for arch in arm64 x64; do
   triple="$([ "$arch" = arm64 ] && echo aarch64-apple-darwin || echo x86_64-apple-darwin)"
   cargo build --release --locked -p suplex-bootstrap --target "$triple"

@@ -44,7 +44,7 @@ export function ExternalAgentConnectionGuide(): ReactElement {
   const stdioConfig = `[mcp_servers.suplex]\ncommand = "suplex"\nargs = ["mcp"]\nenv_vars = ["SUPLEX_BASE_URL", "SUPLEX_AGENT_CREDENTIAL"]`;
   const stdioJson = JSON.stringify({ mcpServers: { suplex: { command: "suplex", args: ["mcp"], env: { SUPLEX_BASE_URL: baseUrl, SUPLEX_AGENT_CREDENTIAL: "<returned credential>" } } } }, null, 2);
   const clientDescription = !address
-    ? "Suplex is reading the canonical MCP address."
+    ? "Reading the canonical MCP address…"
     : address.kind === "not_available"
       ? `OAuth is not available. ${httpsAddressHint}`
       : <>{client.description}<CodeBlock>{clientSnippet}</CodeBlock>{address.kind === "loopback" ? <p className="mt-2">Suplex advertises a loopback address that remote clients cannot reach. {httpsAddressHint}</p> : null}</>;

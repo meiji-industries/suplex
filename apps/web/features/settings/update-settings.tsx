@@ -19,8 +19,8 @@ export function UpdateSettings(): ReactElement {
   const canApply = update?.canRestart && (status?.kind === "available" || retry);
   const statusLabel = !status ? "Status not available"
     : status.kind === "idle" ? "Not checked"
-      : status.kind === "checking" ? "Check in progress"
-        : status.kind === "current" ? "Suplex is current"
+      : status.kind === "checking" ? "Checking for updates…"
+        : status.kind === "current" ? "Up to date"
           : status.kind === "available" ? "Update available"
             : status.kind === "applying" ? status.message
               : status.message;

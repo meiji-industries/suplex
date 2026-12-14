@@ -37,7 +37,7 @@ export function ExperimentsSettingsContent(): ReactElement {
   return <SettingsContent title="Experiments" description="Try features that are not complete. Each setting applies to all users on this host.">
     <SettingsSection>
       {items === null ? (
-        <p className="py-3 text-xs text-muted-foreground">Suplex is checking the experiments.</p>
+        <p className="py-3 text-xs text-muted-foreground">Checking the experiments…</p>
       ) : items.length === 0 ? (
         <p className="py-3 text-xs text-muted-foreground">No experiments are available on this host.</p>
       ) : (

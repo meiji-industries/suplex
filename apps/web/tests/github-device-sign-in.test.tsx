@@ -46,7 +46,7 @@ test("copies the complete code before showing the GitHub link and allows a faile
     expect(document.querySelector('a[href="https://github.com/login/device"]')?.textContent).toBe("Continue to Github");
     expect(document.querySelector('[role="status"]')).toBeNull();
     await act(async () => document.querySelector<HTMLAnchorElement>('a[href="https://github.com/login/device"]')?.click());
-    const waiting = Array.from(document.querySelectorAll("button")).find(button => button.textContent === "Testing connection");
+    const waiting = Array.from(document.querySelectorAll("button")).find(button => button.textContent === "Testing connection…");
     expect(waiting?.disabled).toBe(true);
     expect(waiting?.querySelector("svg")).not.toBeNull();
     expect(document.querySelector('a[href="https://github.com/login/device"]')).toBeNull();
@@ -86,7 +86,7 @@ test("keeps polling when the server repeats the same next poll time", async () =
     await click("Copy the code");
     await act(async () => document.querySelector<HTMLAnchorElement>('a[href="https://github.com/login/device"]')?.click());
     await act(async () => vi.advanceTimersByTimeAsync(5000));
-    expect(document.body.textContent).toContain("Testing connection");
+    expect(document.body.textContent).toContain("Testing connection…");
     await act(async () => vi.advanceTimersByTimeAsync(1000));
     await act(async () => vi.advanceTimersByTimeAsync(1000));
     expect(connected).toHaveBeenCalledTimes(1);
@@ -126,14 +126,14 @@ test("retries a failed poll automatically and refreshes after connection", async
     await click("Copy the code");
     await act(async () => document.querySelector<HTMLAnchorElement>('a[href="https://github.com/login/device"]')?.click());
     for (let tick = 0; tick < 5; tick++) {
-      expect(document.body.textContent).toContain("Testing connection");
+      expect(document.body.textContent).toContain("Testing connection…");
       await act(async () => vi.advanceTimersByTimeAsync(1000));
     }
     expect(document.body.textContent).toContain("Suplex will retry.");
-    expect(document.body.textContent).toContain("Testing connection");
+    expect(document.body.textContent).toContain("Testing connection…");
     await act(async () => vi.advanceTimersByTimeAsync(5000));
     expect(document.body.textContent).not.toContain("Suplex will retry.");
-    expect(document.body.textContent).toContain("Testing connection");
+    expect(document.body.textContent).toContain("Testing connection…");
     await act(async () => vi.advanceTimersByTimeAsync(5000));
     expect(connected).toHaveBeenCalledTimes(1);
     expect(document.body.textContent).toContain("GitHub is connected as fixture.");

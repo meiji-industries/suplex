@@ -92,7 +92,7 @@ mod update_tests {
         ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
             let mut host = self.host();
             host.applies += 1;
-            host.status = json!({"kind": "applying", "step": "fetch", "message": "Suplex checks the update."});
+            host.status = json!({"kind": "applying", "step": "fetch", "message": "Checking for updates…"});
             Ok(json!({"accepted": true, "status": host.status}))
         }
     }
@@ -184,13 +184,13 @@ mod update_tests {
     #[tokio::test]
     async fn a_check_never_disturbs_an_update_that_applies() {
         let (agent, fake) = fixture().await;
-        fake.host().status = json!({"kind": "applying", "step": "build", "message": "Suplex builds production assets."});
+        fake.host().status = json!({"kind": "applying", "step": "build", "message": "Building production assets…"});
         let state = status(&agent, "/api/agent/update?check=true").await;
         assert_eq!(fake.counts(), (0, 0, 0));
         assert_eq!(fake.host().status["kind"], "applying");
         assert_eq!(state["progress"]["phase"], "started");
         assert_eq!(state["progress"]["step"], "build");
-        fake.host().status = json!({"kind": "applying", "step": "restart", "message": "Suplex restarts the host."});
+        fake.host().status = json!({"kind": "applying", "step": "restart", "message": "Restarting the host…"});
         assert_eq!(status(&agent, "/api/agent/update?check=true").await["progress"]["phase"], "restarting");
         assert_eq!(fake.host().checks, 0);
     }
@@ -282,7 +282,7 @@ mod update_tests {
         let (status_code, conflict) = apply(&agent, json!({"idempotencyKey": "update-go"})).await;
         assert_eq!((status_code, conflict["code"].as_str()), (409, Some("idempotency_conflict")), "{conflict}");
 
-        fake.host().status = json!({"kind": "applying", "step": "restart", "message": "Suplex restarts the host."});
+        fake.host().status = json!({"kind": "applying", "step": "restart", "message": "Restarting the host…"});
         assert_eq!(status(&agent, "/api/agent/update").await["progress"]["phase"], "restarting");
 
         // The host restarted into the target: the update state file is current again.

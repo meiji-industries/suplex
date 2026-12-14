@@ -50,7 +50,7 @@ export function BlockedByPickerDialog({ open, onOpenChange, companyId, projectId
         <TabsList variant="pill"><TabsTrigger value="task">Tasks</TabsTrigger><TabsTrigger value="pull_request">Pull requests</TabsTrigger></TabsList>
       </Tabs>
       <Input aria-label={tab === "task" ? "Search tasks" : "Search pull requests"} autoFocus placeholder={tab === "task" ? "Search by title or ID" : "Search by number, title, author, or branch"} value={query} onChange={event => setQuery(event.target.value)} />
-      <div className="flex min-w-0 flex-col gap-1">{loading ? <span className="text-xs text-muted-foreground">{tab === "task" ? "Loading tasks..." : "Loading pull requests..."}</span> : rows}</div>
+      <div className="flex min-w-0 flex-col gap-1">{loading ? <span className="text-xs text-muted-foreground">{tab === "task" ? "Loading tasks…" : "Loading pull requests…"}</span> : rows}</div>
     </DialogContent>
   </Dialog>;
 }

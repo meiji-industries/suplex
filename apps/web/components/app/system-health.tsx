@@ -95,7 +95,7 @@ export function getSystemHealthLevel(snapshot: HealthSnapshot | undefined, fresh
 }
 
 export function healthFreshnessLabel(freshness: HealthFreshness, lastSuccessfulCheckAt?: string): string {
-  if (freshness === "checking") return "Suplex checks the host.";
+  if (freshness === "checking") return "Checking the host…";
   if (freshness === "stale") return lastSuccessfulCheckAt ? `Suplex could not check the host · Last successful check ${relativeTime(lastSuccessfulCheckAt)}` : "Suplex could not check the host";
   if (!lastSuccessfulCheckAt) return "No successful health check";
   return `Last successful check ${relativeTime(lastSuccessfulCheckAt)}`;
@@ -182,7 +182,7 @@ export function HerdrInstallButton(): ReactElement {
   };
   return (
     <div className="space-y-2">
-      <ToolActionButton disabled={pending} onClick={() => void install()}>{pending ? <Spinner /> : null}{pending ? "Installing Herdr" : "Install and start Herdr"}</ToolActionButton>
+      <ToolActionButton disabled={pending} onClick={() => void install()}>{pending ? <Spinner /> : null}{pending ? "Installing Herdr…" : "Install and start Herdr"}</ToolActionButton>
       {failure ? <p role="status" className="text-xs text-destructive">{failure.reason}{failure.remedy ? ` ${failure.remedy}` : ""}</p> : null}
     </div>
   );

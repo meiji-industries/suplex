@@ -51,7 +51,7 @@ function DesktopUpdate({ version }: { version: string }): ReactElement {
       {percent === null ? null : <span className="w-24"><Progress value={percent} aria-label={`Downloading desktop app ${update.version}`} /></span>}
     </span>;
   }
-  const text = update.phase === "checking" ? "Checking for updates"
+  const text = update.phase === "checking" ? "Checking for updates…"
     : update.phase === "available" ? `${update.version} available`
     : update.phase === "ready" ? `Restart to update to ${update.version}`
     : version;

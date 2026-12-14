@@ -147,7 +147,7 @@ export function StorageAlertBanner({ alert, refresh, onDismiss }: { alert: Stora
     else void run();
   };
 
-  const status = running ? "Suplex archives the tasks." : failure ?? result ?? (days === undefined ? "Write a number of days from 1 to 3650." : previewFailed ? "Suplex could not count the tasks." : preview ? previewText(preview) : undefined);
+  const status = running ? "Archiving the tasks…" : failure ?? result ?? (days === undefined ? "Write a number of days from 1 to 3650." : previewFailed ? "Suplex could not count the tasks." : preview ? previewText(preview) : undefined);
 
   return (
     <section
@@ -168,7 +168,7 @@ export function StorageAlertBanner({ alert, refresh, onDismiss }: { alert: Stora
         <Switch id={switchId} size="sm" checked={includeCancelled} disabled={running} onCheckedChange={(checked) => setIncludeCancelled(checked)} />
         <Label htmlFor={switchId}>Include cancelled tasks</Label>
       </span>
-      <span role="status" aria-live="polite" className="min-w-0" data-storage-cleanup-status>{status ?? <Spinner aria-label="Suplex counts the tasks" />}</span>
+      <span role="status" aria-live="polite" className="min-w-0" data-storage-cleanup-status>{status ?? <Spinner aria-label="Counting the tasks…" />}</span>
       {confirming ? (
         <span className="flex items-center gap-2">
           <span>Suplex archives all finished tasks older than 1 day.</span>

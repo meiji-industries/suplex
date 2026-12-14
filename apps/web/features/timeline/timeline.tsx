@@ -238,7 +238,7 @@ export function TimelineView(): ReactElement {
         {!scopeLoaded && !error ? (
           <div
             className="space-y-px p-2"
-            aria-label="Loading timeline"
+            aria-label="Loading timeline…"
             aria-busy="true"
           >
             <Skeleton className="h-9 w-full" />

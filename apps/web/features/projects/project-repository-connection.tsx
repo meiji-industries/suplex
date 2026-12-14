@@ -14,7 +14,7 @@ type State = { kind: "checking" } | { kind: "failed" } | { kind: "ready"; result
 const checkoutLabels: Record<ProjectRepositoryStatus["checkout"], string> = { ready: "Ready", missing: "Missing", not_a_repository: "Not a repository" };
 
 function LocalCheckout({ state, repository, repositoryPath }: { state: State; repository: string | undefined; repositoryPath: string }): ReactElement {
-  if (state.kind === "checking") return <span role="status" className="inline-flex items-center gap-2 text-xs"><Spinner />Check in progress</span>;
+  if (state.kind === "checking") return <span role="status" className="inline-flex items-center gap-2 text-xs"><Spinner />Checking…</span>;
   if (state.kind === "failed") return <span className="text-xs text-muted-foreground">Not available</span>;
   const { checkout, message } = state.result;
   const ready = checkout === "ready";
@@ -63,7 +63,7 @@ export function ProjectRepositoryConnection({ projectId, repository, repositoryP
     <div className="flex items-center justify-between gap-3">
       <div className="flex items-center gap-2">
         <span role="status" className="inline-flex items-center gap-2">
-          {state.kind === "checking" ? <><Spinner />Check in progress</> : <><StatusLight level={connected ? "green" : "red"} label={connected ? "Connected" : "Disconnected"} />{connected && result?.method === "github_app" ? "GitHub App" : connected && result?.login ? `@${result.login}` : connected ? "Connected" : "Disconnected"}</>}
+          {state.kind === "checking" ? <><Spinner />Checking…</> : <><StatusLight level={connected ? "green" : "red"} label={connected ? "Connected" : "Disconnected"} />{connected && result?.method === "github_app" ? "GitHub App" : connected && result?.login ? `@${result.login}` : connected ? "Connected" : "Disconnected"}</>}
         </span>
         <Button type="button" size="icon-xs" variant="ghost" aria-label="Check again" title="Check again" disabled={state.kind === "checking"} onClick={() => void check()}><RefreshCw /></Button>
         {connected && result?.method !== "github_app" ? <Button type="button" size="icon-xs" variant="ghost" aria-label="Disconnect GitHub" title="Disconnect GitHub" onClick={() => setConfirmDisconnect(true)}><Trash2 /></Button> : null}

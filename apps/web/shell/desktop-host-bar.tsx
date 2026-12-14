@@ -47,7 +47,7 @@ function DesktopUpdate({ version }: { version: string }): ReactElement {
     const percent = update.total ? Math.floor(update.received * 100 / update.total) : null;
     const amount = percent === null ? `${Math.floor(update.received / 1048576)} MB` : `${percent}%`;
     return <span className="ml-auto flex items-center gap-2" role="status" aria-live="polite">
-      <span>Downloading {update.version} {amount}…</span>
+      <span>Downloading {update.version} {amount}</span>
       {percent === null ? null : <span className="w-24"><Progress value={percent} aria-label={`Downloading desktop app ${update.version}`} /></span>}
     </span>;
   }

@@ -9,7 +9,7 @@
 - Name the actor, except in live progress text. Use Suplex, Coordinator, Worker, OpenCode, GitHub, or you.
 - Start instructions and buttons with an approved imperative verb.
 - Use the article. Write "Delete the worktree", not "Delete worktree".
-- Write live progress text with the -ing form and end it with "…". Omit the actor. Write "Downloading version 1.18.0…", not "Suplex downloads version 1.18.0." This applies only to text that shows work in progress, such as spinners and status lines. Instructions, descriptions, and errors keep the other rules.
+- Write live progress text with the -ing form and end it with "…". Omit the actor. Write "Downloading version 1.18.0…", not "Suplex downloads version 1.18.0." Omit "…" when the text ends with a percentage or amount, such as "Downloading 1.18.0 45%". This applies only to text that shows work in progress, such as spinners and status lines. Instructions, descriptions, and errors keep the other rules.
 - Do not use contractions, idioms, or slang.
 - Use "necessary", not "required" or "needed".
 - Use "not available", not "unavailable".

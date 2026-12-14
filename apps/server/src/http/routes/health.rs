@@ -120,7 +120,11 @@ fn escape_html(value: &str) -> String {
 
 /// The application shell with the
 /// snapshot inlined and a no-script summary.
-pub fn health_page(snapshot: &Value) -> String {
+pub fn health_page(
+    snapshot: &Value,
+    dev_assets_dir: Option<&std::path::Path>,
+    current_build: Option<&str>,
+) -> String {
     let text = |value: &Value| escape_html(value.as_str().unwrap_or_default());
     let cards = snapshot["checks"]
         .as_array()
@@ -155,7 +159,7 @@ pub fn health_page(snapshot: &Value) -> String {
         },
         snapshot.to_string().replace('<', "\\u003c")
     );
-    crate::http::ui::application_page("health")
+    crate::http::ui::application_page("health", dev_assets_dir, current_build)
         .replacen(
             r#"<div id="suplex-app"><div class="suplex-boot" role="status" aria-label="Suplex loads the app"><span></span></div></div>"#,
             r#"<div id="suplex-app"></div>"#,

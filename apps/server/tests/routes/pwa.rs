@@ -11,8 +11,8 @@ mod tests {
         auth::tests::require_remote_login(&state);
         let app = crate::http::router(state.clone());
         for (path, content_type, cache_control) in [
-            ("/manifest.webmanifest", "application/manifest+json", "no-cache"),
-            ("/sw.js", "text/javascript; charset=utf-8", "no-cache"),
+            ("/manifest.webmanifest", "application/manifest+json", "no-store"),
+            ("/sw.js", "text/javascript; charset=utf-8", "no-store"),
             ("/icon-192.png", "image/png", "public, max-age=86400"),
             ("/icon-512.png", "image/png", "public, max-age=86400"),
             ("/apple-touch-icon.png", "image/png", "public, max-age=86400"),

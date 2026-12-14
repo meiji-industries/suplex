@@ -20,6 +20,7 @@ const UpdateContext = createContext<UpdateContextValue | undefined>(undefined);
 
 export function UpdateProvider({ children }: { children: ReactNode }): ReactElement {
   const userId = useOptionalCompanyContext()?.user?.id;
+  const loadedBuild = typeof window !== "undefined" ? window.__SUPLEX_BUILD__ : undefined;
   const [update, setUpdate] = useState<UpdateResponse>();
   const [requesting, setRequesting] = useState(false);
   const activeUserId = useRef(userId);
@@ -84,7 +85,7 @@ export function UpdateProvider({ children }: { children: ReactNode }): ReactElem
     }
   }, [requesting, update, userId]);
 
-  const notice = update ? selectUpdateNotice(update) : undefined;
+  const notice = update ? selectUpdateNotice(update, loadedBuild) : undefined;
   const value = useMemo<UpdateContextValue>(() => ({ ...(update ? { update } : {}), ...(notice ? { notice } : {}), requesting, refresh, restart }), [notice, refresh, requesting, restart, update]);
   return <UpdateContext.Provider value={value}>{children}</UpdateContext.Provider>;
 }

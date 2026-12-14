@@ -21,14 +21,14 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route(
             "/manifest.webmanifest",
-            get(|| async { file("application/manifest+json", "no-cache", MANIFEST.as_bytes()) }),
+            get(|| async { file("application/manifest+json", "no-store", MANIFEST.as_bytes()) }),
         )
         .route(
             "/sw.js",
             get(|| async {
                 file(
                     "text/javascript; charset=utf-8",
-                    "no-cache",
+                    "no-store",
                     SERVICE_WORKER.as_bytes(),
                 )
             }),

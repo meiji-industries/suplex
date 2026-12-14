@@ -80,6 +80,16 @@ pub fn current_revision() -> Option<&'static str> {
     .then_some(revision)
 }
 
+/// The build identity that `GET /api/update` reports for this running host:
+/// `CARGO_PKG_VERSION` for archive-managed release hosts, else the 40-char git revision.
+pub fn current_build(has_installation: bool) -> Option<&'static str> {
+    if has_installation && crate::platform::archive_update::managed() {
+        Some(env!("CARGO_PKG_VERSION"))
+    } else {
+        current_revision()
+    }
+}
+
 async fn read_update(
     State(state): State<AppState>,
     headers: HeaderMap,

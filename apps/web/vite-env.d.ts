@@ -44,6 +44,7 @@ declare global {
     /** Present only inside the Suplex iOS and Android apps. */
     suplexMobile?: { openHostPicker(): Promise<void> };
   __SUPLEX_VIEW__?: "auth" | "account-login" | "oauth-consent" | "admin" | "projects" | "tasks" | "board" | "timeline" | "company-settings" | "setup";
+  __SUPLEX_BUILD__?: string;
   }
 }
 

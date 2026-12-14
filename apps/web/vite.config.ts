@@ -21,10 +21,11 @@ export default defineConfig(({ command }) => ({
     rollupOptions: {
       input: "main.tsx",
       output: {
-        entryFileNames: "suplex-ui.js",
+        entryFileNames: "suplex-ui-[hash].js",
         chunkFileNames: "[name]-[hash].js",
-        // Only the CSS entry keeps a fixed name; fonts get hashed names because the server caches them as immutable.
-        assetFileNames: (asset) => (asset.names.some((name) => name.endsWith(".css")) ? "suplex-ui.[ext]" : "[name]-[hash].[ext]"),
+        // Every Vite-emitted asset carries a content hash so CDNs and browsers can cache it as immutable
+        // while keeping a single ES module URL between the entry script and lazy chunks.
+        assetFileNames: (asset) => (asset.names.some((name) => name.endsWith(".css")) ? "suplex-ui-[hash].[ext]" : "[name]-[hash].[ext]"),
       },
     },
   },

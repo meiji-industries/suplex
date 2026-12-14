@@ -314,7 +314,17 @@ fn resolve_dev_assets_dir(
         .skip(1)
         .take(5)
         .map(|ancestor| ancestor.join("apps/web/dist"))
-        .find(|directory| directory.join("suplex-ui.js").is_file())
+        .find(|directory| {
+            std::fs::read_dir(directory).ok().is_some_and(|entries| {
+                entries.flatten().any(|entry| {
+                    entry.path().is_file()
+                        && entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|name| platform::embedded::is_frontend_entry(name, ".js"))
+                })
+            })
+        })
 }
 
 #[cfg(all(test, debug_assertions))]
@@ -331,7 +341,7 @@ mod dev_assets_tests {
         let binary = root.join("target/debug/suplex");
         std::fs::create_dir_all(&dist).unwrap();
         std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
-        std::fs::write(dist.join("suplex-ui.js"), b"export {};").unwrap();
+        std::fs::write(dist.join("suplex-ui-test1234.js"), b"export {};").unwrap();
 
         let explicit = PathBuf::from("/custom/assets");
         assert_eq!(
@@ -345,7 +355,7 @@ mod dev_assets_tests {
         );
 
         let isolated = root.join("isolated/suplex");
-        std::fs::remove_file(root.join("apps/web/dist/suplex-ui.js")).unwrap();
+        std::fs::remove_file(root.join("apps/web/dist/suplex-ui-test1234.js")).unwrap();
         assert_eq!(resolve_dev_assets_dir(None, true, Some(&isolated)), None);
 
         let _ = std::fs::remove_dir_all(root);

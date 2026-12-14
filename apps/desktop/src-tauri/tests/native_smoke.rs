@@ -694,7 +694,17 @@ fn a_cross_origin_frame_cannot_reach_the_bridge() {
 fn the_react_application_renders_from_the_rust_host() {
     let checkout = manifest().join("../../..");
     let host_binary = checkout.join("target/debug/suplex");
-    if !host_binary.exists() || !checkout.join("apps/web/dist/suplex-ui.js").exists() {
+    let dist = checkout.join("apps/web/dist");
+    let has_frontend = std::fs::read_dir(&dist).ok().is_some_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.path().is_file()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("suplex-ui-") && name.ends_with(".js"))
+        })
+    });
+    if !host_binary.exists() || !has_frontend {
         eprintln!("SKIPPED: build apps/web/dist and target/debug/suplex first");
         return;
     }

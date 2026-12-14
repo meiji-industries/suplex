@@ -15,8 +15,8 @@ COPY scripts/shared-resource-command.py scripts/
 # Hosted pages reuse the app login view's wordmark, art, and fonts.
 COPY apps/web/assets/suplex-wordmark.svg apps/web/assets/account-background.png apps/web/assets/
 COPY apps/web/fonts/InterTight-Variable.woff2 apps/web/fonts/GeistMono-Variable.woff2 apps/web/fonts/
-# The hosted service serves no app UI. A release build only checks that these entry files exist.
-RUN mkdir -p apps/web/dist && touch apps/web/dist/suplex-ui.js apps/web/dist/suplex-ui.css
+# The hosted service serves no app UI. A release build only checks that one hashed JS and CSS entry exist.
+RUN mkdir -p apps/web/dist && touch apps/web/dist/suplex-ui-stub.js apps/web/dist/suplex-ui-stub.css
 # Use the image's toolchain instead of letting rust-toolchain.toml install clippy and rustfmt on every build.
 # Depot keeps the target cache mount, so incremental builds recompile only the changed parts of the suplex crate.
 ENV RUSTUP_TOOLCHAIN=1.93.1 CARGO_INCREMENTAL=1

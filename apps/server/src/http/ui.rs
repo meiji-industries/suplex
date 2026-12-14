@@ -1,3 +1,7 @@
+use std::path::Path;
+
+use super::entry_asset_path;
+
 fn page_template() -> &'static str {
     r##"<!doctype html>
 <html lang="en">
@@ -21,10 +25,12 @@ fn page_template() -> &'static str {
 </html>"##
 }
 
-pub fn auth_page() -> String {
-    development_html(
+pub fn auth_page(dev_assets_dir: Option<&Path>, current_build: Option<&str>) -> String {
+    render_page(
         page_template(),
         std::env::var("SUPLEX_FRONTEND_DEV_URL").ok().as_deref(),
+        dev_assets_dir,
+        current_build,
     )
 }
 
@@ -66,6 +72,43 @@ pub fn development_source(
     (!hostname.is_empty()).then(|| format!("//{hostname}:{port}{path_and_query}"))
 }
 
+fn render_page(
+    html: &str,
+    dev_url: Option<&str>,
+    dev_assets_dir: Option<&Path>,
+    current_build: Option<&str>,
+) -> String {
+    let html = if development_port(dev_url).is_some() {
+        development_html(html, dev_url)
+    } else {
+        let css_path = entry_asset_path(dev_assets_dir, ".css");
+        let js_path = entry_asset_path(dev_assets_dir, ".js");
+        html.replacen(
+            "<link rel=\"stylesheet\" href=\"/assets/suplex-ui.css\">",
+            &format!("<link rel=\"stylesheet\" href=\"{css_path}\">"),
+            1,
+        )
+        .replacen(
+            "<script type=\"module\" src=\"/assets/suplex-ui.js\"></script>",
+            &format!("<script type=\"module\" src=\"{js_path}\"></script>"),
+            1,
+        )
+    };
+    let Some(build) = current_build.filter(|value| !value.is_empty()) else {
+        return html;
+    };
+    let Ok(serialized) = serde_json::to_string(build) else {
+        return html;
+    };
+    html.replacen(
+        "<script>window.__SUPLEX_VIEW__ = \"auth\";</script>",
+        &format!(
+            "<script>window.__SUPLEX_VIEW__ = \"auth\";</script>\n    <script>window.__SUPLEX_BUILD__ = {serialized};</script>"
+        ),
+        1,
+    )
+}
+
 fn development_html(html: &str, dev_url: Option<&str>) -> String {
     // Resolve Vite on the host the browser used, so remote access (such as Tailscale) reaches it.
     let Some(port) = development_port(dev_url) else {
@@ -92,7 +135,11 @@ await import(`${{origin}}/main.tsx`);
     )
 }
 
-pub fn application_page(view: &str) -> String {
+pub fn application_page(
+    view: &str,
+    dev_assets_dir: Option<&Path>,
+    current_build: Option<&str>,
+) -> String {
     let title = match view {
         "auth" => "Sign in",
         "account-login" => "Log in",
@@ -115,7 +162,7 @@ pub fn application_page(view: &str) -> String {
         "licenses" => "Licenses",
         _ => "Company settings",
     };
-    auth_page()
+    auth_page(dev_assets_dir, current_build)
         .replacen(
             "<title>Suplex · Sign in</title>",
             &format!("<title>Suplex · {title}</title>"),
@@ -135,11 +182,15 @@ mod tests {
     #[test]
     fn theme_is_applied_before_assets_and_boot_status_survives_until_react_loads() {
         for view in ["tasks", "health"] {
-            let html = application_page(view);
+            let html = application_page(view, None, Some("1.18.0"));
             let bootstrap = html.find("localStorage.getItem(\"suplex.theme\")").unwrap();
-            for asset in ["/assets/suplex-ui.css", "/assets/suplex-ui.js"] {
-                assert!(bootstrap < html.find(asset).unwrap());
+            for asset in [
+                entry_asset_path(None, ".css"),
+                entry_asset_path(None, ".js"),
+            ] {
+                assert!(bootstrap < html.find(&asset).unwrap());
             }
+            assert!(html.contains(r#"window.__SUPLEX_BUILD__ = "1.18.0";"#));
             assert!(html.contains(
                 "const root = document.documentElement; root.classList.toggle(\"dark\", dark)"
             ));
@@ -147,6 +198,40 @@ mod tests {
             assert_eq!(html.matches("root.classList.toggle").count(), 1);
             assert!(html.contains("<div id=\"suplex-app\"><div class=\"suplex-boot\" role=\"status\" aria-label=\"Suplex loads the app\"><span></span></div></div>"));
         }
+    }
+
+    #[test]
+    fn built_entry_assets_use_vite_hashed_filenames_and_embed_build_identity() {
+        let directory = std::env::temp_dir().join(format!(
+            "suplex-ui-hash-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("suplex-ui-Ab12_cD3.js"), b"first js").unwrap();
+        std::fs::write(directory.join("suplex-ui-Ef45-gH6.css"), b"first css").unwrap();
+        let first = render_page(page_template(), None, Some(&directory), Some("1.18.0"));
+        assert!(first.contains(r#"src="/assets/suplex-ui-Ab12_cD3.js""#));
+        assert!(first.contains(r#"href="/assets/suplex-ui-Ef45-gH6.css""#));
+        assert!(first.contains(r#"window.__SUPLEX_BUILD__ = "1.18.0";"#));
+
+        std::fs::remove_file(directory.join("suplex-ui-Ab12_cD3.js")).unwrap();
+        std::fs::write(directory.join("suplex-ui-Ij78_kL9.js"), b"second js").unwrap();
+        let second = render_page(page_template(), None, Some(&directory), Some("1.19.0"));
+        assert!(second.contains(r#"src="/assets/suplex-ui-Ij78_kL9.js""#));
+        assert!(second.contains(r#"href="/assets/suplex-ui-Ef45-gH6.css""#));
+        assert!(second.contains(r#"window.__SUPLEX_BUILD__ = "1.19.0";"#));
+        assert_ne!(first, second);
+
+        let dev = render_page(
+            page_template(),
+            Some("http://127.0.0.1:55013"),
+            Some(&directory),
+            Some("1.19.0"),
+        );
+        assert!(!dev.contains("/assets/suplex-ui"));
+        assert!(dev.contains("${origin}/main.tsx"));
+        assert!(dev.contains(r#"window.__SUPLEX_BUILD__ = "1.19.0";"#));
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
@@ -194,7 +279,7 @@ mod tests {
 
     #[test]
     fn pages_link_the_install_manifest_and_touch_icon() {
-        let html = application_page("tasks");
+        let html = application_page("tasks", None, None);
         assert!(html.contains("    <link rel=\"manifest\" href=\"/manifest.webmanifest\">\n"));
         assert!(
             html.contains("    <link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">\n")
@@ -203,6 +288,9 @@ mod tests {
 
     #[test]
     fn analytics_page_has_its_initial_document_title() {
-        assert!(application_page("analytics").contains("<title>Suplex · Analytics</title>"));
+        assert!(
+            application_page("analytics", None, None)
+                .contains("<title>Suplex · Analytics</title>")
+        );
     }
 }

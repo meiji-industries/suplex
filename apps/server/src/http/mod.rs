@@ -186,6 +186,7 @@ impl AppState {
         self
     }
 
+    #[cfg(any(debug_assertions, test))]
     pub fn with_dev_assets_dir(mut self, directory: PathBuf) -> Self {
         self.dev_assets_dir = Some(directory);
         self

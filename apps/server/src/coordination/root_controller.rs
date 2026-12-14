@@ -847,6 +847,14 @@ async fn advisor_source(
     Ok((observed, rows, evidence))
 }
 
+/// Effective profile for an Advisor role, matching `root_session_store::delegate_profile`:
+/// explicit per-role profile first, falling back to `root_profile`.
+fn advisor_profile<'a>(rows: &'a RootObservationRows, role: &str) -> &'a TaskProfile {
+    AdvisorRole::parse(role)
+        .and_then(|advisor| rows.control.advisor_profiles.get(&advisor))
+        .unwrap_or(&rows.control.root_profile)
+}
+
 fn advisor_prompt(
     rows: &RootObservationRows,
     role: &str,
@@ -858,8 +866,10 @@ fn advisor_prompt(
 ) -> String {
     let intent = &rows.control.delivery_intent;
     let configuration = &rows.context["configuration"];
+    let profile = advisor_profile(rows, role);
     root_prompts::compose_advisor_assignment(&root_prompts::AdvisorAssignment {
         role,
+        target_model: Some(&profile.model),
         objective: &rows.control.objective,
         configuration,
         visual_evidence: configuration["visualEvidence"]
@@ -879,6 +889,7 @@ fn advisor_prompt(
 }
 
 fn advisor_input(
+    rows: &RootObservationRows,
     role: &str,
     observed: &ObservedRange,
     evidence: &advisor_evidence::AdvisorEvidence,
@@ -889,6 +900,11 @@ fn advisor_input(
         "verificationTurnIds":evidence.worker_turn_ids});
     if let Some(pair_id) = pair_id {
         input["plannerPairId"] = json!(pair_id);
+    }
+    let profile = advisor_profile(rows, role);
+    if let Some(calibration) = root_prompts::advisor_prompt_calibration(role, Some(&profile.model))
+    {
+        input["promptCalibration"] = json!(calibration.key);
     }
     input
 }
@@ -971,7 +987,7 @@ pub async fn delegate_advisor(
         prior_findings.as_deref(),
         repair_evidence.as_deref(),
     );
-    let input = advisor_input(role, &observed, &evidence, None);
+    let input = advisor_input(&rows, role, &observed, &evidence, None);
     let current_root = root_session_store::current_root(database, &root.task_id)?
         .ok_or_else(|| invalid("root_identity_mismatch"))?;
     let advisor = root_session_store::launch_advisor(
@@ -1006,8 +1022,8 @@ pub async fn delegate_planners(
     let pair_id = uuid::Uuid::new_v4().to_string();
     let prompt = advisor_prompt(&rows, "planner_a", &observed, &evidence, None, None, None);
     let prompt_b = advisor_prompt(&rows, "planner_b", &observed, &evidence, None, None, None);
-    let input_a = advisor_input("planner_a", &observed, &evidence, Some(&pair_id));
-    let input_b = advisor_input("planner_b", &observed, &evidence, Some(&pair_id));
+    let input_a = advisor_input(&rows, "planner_a", &observed, &evidence, Some(&pair_id));
+    let input_b = advisor_input(&rows, "planner_b", &observed, &evidence, Some(&pair_id));
     let current_root = root_session_store::current_root(database, &root.task_id)?
         .ok_or_else(|| invalid("root_identity_mismatch"))?;
     let planners = root_session_store::launch_planner_pair(
@@ -1419,5 +1435,91 @@ mod tests {
         assert_eq!(input["plan"], "Add the field");
         assert_eq!(input["acceptanceCriteria"], json!(["The field shows"]));
         fs::remove_dir_all(database_path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn advisor_prompt_and_input_resolve_model_calibration_from_effective_profile() {
+        let (_database_path, database, task, _root) = standard_task("advisor-calibration");
+        let mut rows = root_session_store::root_observation_rows(&database, &task.id).unwrap();
+        let observed = ObservedRange {
+            base_branch: "main".into(),
+            clean: true,
+            range: ReviewRange {
+                base_sha: "a".repeat(40),
+                head_sha: "b".repeat(40),
+                files: vec!["src/lib.rs".into()],
+                commits: vec!["b".repeat(40)],
+                patch_digest: None,
+            },
+        };
+        let evidence = advisor_evidence::AdvisorEvidence {
+            evidence: crate::coordination::workflow_evidence::WrittenEvidence {
+                directory: std::path::PathBuf::from("/tmp/evidence"),
+                sha256: "deadbeef".into(),
+                attachments: vec![],
+            },
+            worker_turn_ids: vec![],
+        };
+        let astra_profile = TaskProfile {
+            profile_id: "profile_astra".into(),
+            provider: crate::tasks::control::HarnessKind::Codex,
+            model: "gpt-6.3-astra".into(),
+            reasoning_level: crate::tasks::control::ReasoningLevel::High,
+            service_tier: crate::tasks::control::ServiceTier::Default,
+            provider_instance_id: None,
+            instance_home_directory: None,
+        };
+        let fable_profile = TaskProfile {
+            profile_id: "profile_fable".into(),
+            provider: crate::tasks::control::HarnessKind::ClaudeCode,
+            model: "claude-fable-5-2".into(),
+            reasoning_level: crate::tasks::control::ReasoningLevel::Low,
+            service_tier: crate::tasks::control::ServiceTier::Default,
+            provider_instance_id: None,
+            instance_home_directory: None,
+        };
+
+        // Explicit Fable rater gets zero calibration and omits promptCalibration.
+        rows.control.root_profile = astra_profile.clone();
+        rows.control
+            .advisor_profiles
+            .insert(AdvisorRole::Rater, fable_profile.clone());
+        let fable_prompt = advisor_prompt(&rows, "rater", &observed, &evidence, None, None, None);
+        let fable_input = advisor_input(&rows, "rater", &observed, &evidence, None);
+        assert!(!fable_prompt.contains("Model calibration"));
+        assert!(fable_input.get("promptCalibration").is_none());
+
+        // Explicit Astra rater gets calibration and records promptCalibration.
+        rows.control
+            .advisor_profiles
+            .insert(AdvisorRole::Rater, astra_profile.clone());
+        let astra_prompt = advisor_prompt(&rows, "rater", &observed, &evidence, None, None, None);
+        let astra_input = advisor_input(&rows, "rater", &observed, &evidence, None);
+        assert!(astra_prompt.contains("Model calibration"));
+        assert_eq!(astra_input["promptCalibration"], "astra-review-v1");
+
+        // When advisor_profiles omits Reviewer, fallback to root_profile (Astra) applies calibration.
+        rows.control.advisor_profiles.clear();
+        let fallback_prompt = advisor_prompt(
+            &rows,
+            "reviewer",
+            &observed,
+            &evidence,
+            Some("Plan"),
+            None,
+            None,
+        );
+        let fallback_input = advisor_input(&rows, "reviewer", &observed, &evidence, None);
+        assert!(fallback_prompt.contains("Model calibration"));
+        assert_eq!(fallback_input["promptCalibration"], "astra-review-v1");
+
+        // Planner roles never receive review calibration even when resolved to Astra.
+        let planner_prompt =
+            advisor_prompt(&rows, "planner_a", &observed, &evidence, None, None, None);
+        let planner_input = advisor_input(&rows, "planner_a", &observed, &evidence, Some("pair-1"));
+        assert!(!planner_prompt.contains("Model calibration"));
+        assert!(planner_input.get("promptCalibration").is_none());
+
+        fs::remove_dir_all(_database_path.parent().unwrap()).unwrap();
     }
 }

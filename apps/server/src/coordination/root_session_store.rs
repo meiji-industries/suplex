@@ -2165,6 +2165,7 @@ struct CurrentDelegate {
 struct DelegateSelection<'a> {
     task_id: &'a str,
     advisor_role: Option<&'a str>,
+    model: &'a str,
     profile_json: String,
     direction: Option<String>,
     now: DateTime<Utc>,
@@ -2280,12 +2281,27 @@ fn replace_unfinished_delegate(
         return Ok(None);
     }
     let inherited = current.inherited_handoff.clone().unwrap_or_default();
-    let (handoff, prompt) =
-        fresh_delegate_prompt(&assignment, &inherited, selection.direction.as_ref());
+    let calibrated_assignment = match selection.advisor_role {
+        Some(role) => {
+            root_prompts::recalibrate_advisor_assignment(&assignment, role, Some(selection.model))
+        }
+        None => assignment,
+    };
+    let (handoff, prompt) = fresh_delegate_prompt(
+        &calibrated_assignment,
+        &inherited,
+        selection.direction.as_ref(),
+    );
     let hash = sha256_hex(prompt.as_bytes());
     let id = Uuid::new_v4().to_string();
     let generation = next_generation(database, task_id, "worker")?;
-    let input = turn_input.or_else(|| current.workflow_input.clone());
+    let raw_input = turn_input.or_else(|| current.workflow_input.clone());
+    let input = match selection.advisor_role {
+        Some(role) => {
+            root_prompts::recalibrate_advisor_workflow_input(raw_input, role, Some(selection.model))
+        }
+        None => raw_input,
+    };
     database.connection().execute(
         "UPDATE suplex_task_sessions SET is_current = 0, lifecycle = 'cancelled', stop_requested_at = ?1, stopped_at = NULL, updated_at = ?1 WHERE id = ?2",
         params![time, current.id],
@@ -2404,6 +2420,7 @@ pub fn select_delegate(
         let selection = DelegateSelection {
             task_id,
             advisor_role,
+            model: &profile.model,
             profile_json: serde_json::to_string(&profile)?,
             direction: (!request.direction.is_empty()).then(|| format!("Additional direction from the user:\n{}", request.direction)),
             now,

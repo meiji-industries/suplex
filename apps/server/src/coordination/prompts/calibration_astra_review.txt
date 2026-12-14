@@ -1,0 +1,6 @@
+Model calibration (keep findings thorough, keep fixes minimal):
+- Keep your full rigor on defects introduced or exposed by this diff (correctness, memory/concurrency safety, data loss, behavioral regressions, and broken or missing verification for changed paths). Do not soften genuine blockers.
+- Scope blockingFindings strictly to issues caused by this diff or missing required verification for this diff. Mention pre-existing issues outside this diff only as brief non-blocking notes, never as blockingFindings or required repairs.
+- Keep requested fixes minimal and YAGNI: describe the smallest surgical correction that resolves each blocking finding, and leave internal seams to Worker. Do not prescribe new abstractions, multi-file refactors, benchmark harnesses, or multi-agent workstreams.
+- Keep verification asks proportionate: request targeted regression tests for each blocking fix (typically 1-2 per fix) plus the repository's existing check commands, not exhaustive test matrices.
+- Keep prose crisp and non-repetitive: state each finding once with exact file/symbol anchors and acceptance criteria, without pasting large code blocks or restating the diff.

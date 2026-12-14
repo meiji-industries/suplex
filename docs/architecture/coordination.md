@@ -32,7 +32,10 @@ Coordinator owns investigation, delegation, review, and delivery requests.
 Worker implements changes. Advisors provide the selected workflow's planning
 or independent review. The [product guide](../product.md#workflows-and-delivery)
 describes the six built-in workflows; task instructions customize their work without
-creating an arbitrary workflow graph.
+creating an arbitrary workflow graph. Suplex composes Advisor review prompts from
+a shared role contract plus optional built-in model-family calibration resolved
+from the Advisor's captured profile, so model-specific guardrails ship with
+Suplex without altering prompts for other model families.
 
 The ordinary delegation slot is shared by Worker and individual Advisors.
 Combined planning reserves separate Plan A and Plan B slots on the same pinned

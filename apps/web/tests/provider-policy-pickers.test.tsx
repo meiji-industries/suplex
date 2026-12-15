@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 const api = vi.hoisted(() => ({ readJsonUnchecked: vi.fn() }));
-vi.mock("../lib/api.js", async importOriginal => ({ ...(await importOriginal<typeof import("../lib/api.js")>()), readJsonUnchecked: api.readJsonUnchecked }));
+vi.mock("../lib/api.js", async importOriginal => ({ ...(await importOriginal<object>()), readJsonUnchecked: api.readJsonUnchecked }));
 vi.mock("../shell/company-context.js", () => {
   const context = () => ({ user: { id: "user-a", role: "admin" }, currentCompany: { id: "company-a" }, avatars: {} });
   return { useCompanyContext: context, useOptionalCompanyContext: context };

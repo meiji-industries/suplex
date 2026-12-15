@@ -2,7 +2,7 @@ import { ProviderAccountModeSchema, TaskProfileFieldsSchema, TaskSessionKindSche
 
 import { z } from "zod";
 
-export const AgentProfileInputSchema = TaskProfileFieldsSchema.omit({ profileId: true, instanceHomeDirectory: true }).extend({
+export const AgentProfileInputSchema = TaskProfileFieldsSchema.omit({ profileId: true, instanceHomeDirectory: true, accountBound: true }).extend({
   name: z.string().trim().min(1),
   role: TaskSessionKindSchema,
   avatarSeed: z.string().regex(/^[a-f0-9]{32}$/),

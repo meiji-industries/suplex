@@ -3,6 +3,7 @@ import {
   AvatarEditor,
   EntityAvatar,
 } from "../../components/app/entity-avatar.js";
+import { TaskStickyAccountNotice } from "../../components/app/provider-usage.js";
 import { Button } from "../../components/ui/button.js";
 import {
   Combobox,
@@ -267,6 +268,11 @@ export function InternalAgentDialog({
                     </SelectContent>
                   </Select>
                 </Field>
+              ) : null}
+              {supportsMultiAccount && agentAccountMode === "cascade" ? (
+                <div className="sm:col-span-2">
+                  <TaskStickyAccountNotice id="agent-task-sticky" />
+                </div>
               ) : null}
               <Field>
                 <FieldLabel htmlFor="agent-model">Model</FieldLabel>

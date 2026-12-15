@@ -20,7 +20,7 @@ import { readJsonUnchecked, withCompany } from "../../lib/api.js";
 import { ProviderLoginTerminal, useProviderLogin } from "./provider-login.js";
 import { ProviderInstallCommand } from "../../components/app/provider-installation.js";
 import { ProviderIcon } from "../../components/app/provider-icons.js";
-import { InlineQuotaBars, ProviderQuotaOverview, useProviderUsage } from "../../components/app/provider-usage.js";
+import { InlineQuotaBars, ProviderQuotaOverview, TaskStickyAccountNotice, useProviderUsage } from "../../components/app/provider-usage.js";
 import { CHECK_STATUS_LABELS, LOCAL_ENDPOINT_TITLE, useLocalEndpointForm } from "./local-endpoint-form.js";
 import { deleteLocalEndpoint } from "./lib/local-endpoint-api.js";
 import { reorderProviderInstances } from "./lib/provider-usage-api.js";
@@ -151,13 +151,16 @@ export function ProviderSettingsView(): ReactElement {
     return <Button size="sm" aria-label={`Install ${provider.label}`} disabled={loginPending !== null} onClick={() => void startInstall(key, provider.label, `/api/admin/providers/${encodeURIComponent(provider.id)}/install`).catch(reason => setError(reason instanceof Error ? reason.message : "Suplex could not open an install pane."))}>{loginPending === key ? "Opening" : "Install"}</Button>;
   };
   return <SettingsLayout title="Providers" companyId={companyId} backHref={withCompany("/", companyId)} activeHref={withCompany("/admin/providers", companyId)}>
-    <SettingsContent width="wide" title="Providers" description="Suplex runs agents with these provider logins. Add multiple Claude Code or Codex accounts to cascade across quotas automatically." actions={<>
+    <SettingsContent width="wide" title="Providers" description="Suplex runs agents with these provider logins. Add multiple Claude Code or Codex accounts to spread tasks across quotas." actions={<>
       <Button size="sm" variant="outline" disabled={view.status === "loading" || Boolean(usage?.refreshing)} onClick={() => { void load(); void usage?.refresh(); }}>Refresh</Button>
       <NewButton onClick={() => { setError(""); setAddOpen(true); }}>Add Provider</NewButton>
      </>}>
      {error ? <p role="alert" className="mb-3 text-xs text-destructive">{error}</p> : null}
      {providers.some(provider => provider.status !== "configured") ? <p className="mb-3 text-xs text-muted-foreground">Suplex can install a missing provider on the machine that runs Suplex. After that, sign in to the provider.</p> : null}
-     <ProviderQuotaOverview compact className="mb-6" />
+     <ProviderQuotaOverview compact className="mb-4" />
+     <div className="mb-4">
+       <TaskStickyAccountNotice id="providers-task-sticky" />
+     </div>
     <SettingsDataTable label="Providers" columns={columns}>
       {view.status === "loading" ? <SettingsTableLoading columnCount={columns.length} /> : <SettingsTableGroup label="System" count={providers.length} columnCount={columns.length}>
         {providers.map((provider) => <SettingsTableRow key={`provider:${provider.id}`} className={rowHeight}>

@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
-import { Gauge, RefreshCw } from "lucide-react";
+import { Gauge, Info, RefreshCw } from "lucide-react";
 
 import type { AccountUsageSnapshot } from "../../contracts/generated/AccountUsageSnapshot.js";
 import type { ProviderPoolSummary } from "../../contracts/generated/ProviderPoolSummary.js";
@@ -12,9 +12,11 @@ import { relativeTime } from "../../shell/view-shared.js";
 import { ProviderIcon } from "./provider-icons.js";
 import { Badge } from "../ui/badge.js";
 import { Button } from "../ui/button.js";
+import { Checkbox } from "../ui/checkbox.js";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "../ui/dialog.js";
 import { Progress } from "../ui/progress.js";
 import { SidebarMenuButton, useSidebar } from "../ui/sidebar.js";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "../ui/tooltip.js";
 
 const POLL_INTERVAL_MS = 5 * 60_000;
 const FOCUS_REFRESH_FLOOR_MS = 60_000;
@@ -112,7 +114,7 @@ export function ProviderUsageProvider({ children }: { children: ReactNode }): Re
             <DialogHeader>
               <DialogTitle>Provider usage</DialogTitle>
               <DialogDescription>
-                Live subscription quota across connected accounts. Agents in cascade mode rotate through accounts in stack order.
+                Live subscription quota across connected accounts. Agents on All accounts select an available account in stack order when a task starts.
               </DialogDescription>
             </DialogHeader>
             <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
@@ -337,6 +339,35 @@ function ProviderPoolCard({ pool, showAccounts = true }: { pool: ProviderPoolSum
         </div>
       ) : null}
     </section>
+  );
+}
+
+/** Locked checked indicator explaining task-sticky account selection. */
+export function TaskStickyAccountNotice({ id }: { id: string }): ReactElement {
+  return (
+    <TooltipProvider delay={150}>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <div
+              tabIndex={0}
+              aria-disabled="true"
+              className="inline-flex w-fit cursor-not-allowed items-center gap-2 text-xs text-muted-foreground opacity-60 select-none"
+              data-task-sticky-notice
+            >
+              <Checkbox id={id} checked disabled />
+              <label htmlFor={id} className="cursor-not-allowed font-medium">
+                Keep each task on one account
+              </label>
+              <Info className="size-3.5 shrink-0" aria-hidden="true" />
+            </div>
+          }
+        />
+        <TooltipContent side="top" align="start">
+          Suplex selects one available account when a task starts and keeps that task on it. This preserves session context and avoids mid-task account switching.
+        </TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
   );
 }
 

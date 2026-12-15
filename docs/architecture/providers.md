@@ -62,15 +62,14 @@ Agent profiles on multi-account providers (`claude-code`, `codex`) default to
 `ProviderAccountMode::Cascade` (`All accounts`) and can also be pinned to a
 single account (`Single`). [Cascade](../../apps/server/src/coordination/cascade.rs)
 filters eligible accounts by the project's provider policy in stack order
-(System login, then named instances by `sort_order`). Before launching a fresh
-session, Suplex selects the first account that is not auth-failed, cooled down,
-or freshly observed at quota exhaustion. When a turn stops with a
-[rate limit](../../apps/server/src/profiles/provider_quota.rs) or auth failure,
-Suplex records a cooldown on that account and automatically cascades to the
-next eligible account—reusing the exact prompt on first-turn failures and
-creating a fresh successor session with a structured handoff on later turns so
-earlier transcripts stay readable under their originating login. If every
-eligible account is rate-limited with a near-term reset, Suplex schedules an
-automatic retry via `wake_at`.
+(System login, then named instances by `sort_order`). Account selection is
+task-sticky: when a task launches its first session for a provider, Suplex
+selects the first account that is not auth-failed, cooled down, or freshly
+observed at quota exhaustion, and binds subsequent sessions on that task and
+provider to the same account so one task never spans multiple accounts. When a
+turn stops with a [rate limit](../../apps/server/src/profiles/provider_quota.rs),
+Suplex records a cooldown on that account (so new tasks pick another ready
+account in stack order) and schedules an automatic retry on this task's sticky
+account via `wake_at` when the reset falls within six hours.
 
 [Architecture index](README.md)

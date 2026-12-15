@@ -4,6 +4,7 @@ import { describe, expect, test } from "vitest";
 import {
   InlineQuotaBars,
   QuotaWindowRow,
+  TaskStickyAccountNotice,
   elapsedWindowPercent,
   formatResetCountdown,
   severityBarClass,
@@ -116,5 +117,12 @@ describe("provider usage presentation and cascade helpers", () => {
         providerInstanceId: null,
       }),
     ).toBe("Codex (System) · GPT-5.6 Sol Medium");
+  });
+
+  test("renders locked task-sticky account notice", () => {
+    const html = renderToStaticMarkup(<TaskStickyAccountNotice id="sticky-test" />);
+    expect(html).toContain("Keep each task on one account");
+    expect(html).toContain("data-disabled");
+    expect(html).toContain("data-checked");
   });
 });

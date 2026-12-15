@@ -1616,6 +1616,7 @@ fn project_profile(
     }
     let preferred = profile(database, default_id, role)?;
     if crate::profiles::agent_profiles::allowed_profile(
+        database,
         project.provider_policy.as_ref(),
         &preferred,
     ) {
@@ -1630,6 +1631,7 @@ fn project_profile(
     for id in ids {
         let candidate = profile(database, &id, role)?;
         if crate::profiles::agent_profiles::allowed_profile(
+            database,
             project.provider_policy.as_ref(),
             &candidate,
         ) {
@@ -1859,8 +1861,11 @@ fn named_profile(
 ) -> DatabaseResult<TaskProfile> {
     let profile = crate::profiles::agent_profiles::read_profile(database, profile_id, role)?
         .ok_or_else(|| profile_not_available(profile_id, role, field))?;
-    if !crate::profiles::agent_profiles::allowed_profile(project.provider_policy.as_ref(), &profile)
-    {
+    if !crate::profiles::agent_profiles::allowed_profile(
+        database,
+        project.provider_policy.as_ref(),
+        &profile,
+    ) {
         return Err(profile_not_allowed(field, profile_id));
     }
     Ok(profile)
@@ -1878,7 +1883,11 @@ fn first_allowed<'a>(
     any_of_role: bool,
 ) -> DatabaseResult<TaskProfile> {
     let allowed = |profile: &TaskProfile| {
-        crate::profiles::agent_profiles::allowed_profile(project.provider_policy.as_ref(), profile)
+        crate::profiles::agent_profiles::allowed_profile(
+            database,
+            project.provider_policy.as_ref(),
+            profile,
+        )
     };
     let mut tried = Vec::new();
     let mut rejected = None;
@@ -2519,6 +2528,7 @@ fn recheck_policy(
         .chain(prepared.advisor_profiles.values())
         .any(|profile| {
             !crate::profiles::agent_profiles::allowed_profile(
+                database,
                 project.provider_policy.as_ref(),
                 profile,
             )

@@ -26,6 +26,7 @@ pub struct RootCodexLaunch<'a> {
     pub reasoning_effort: &'a str,
     pub codex_executable: Option<&'a Path>,
     pub inherited_environment: &'a HashMap<String, String>,
+    pub instance_home_directory: Option<&'a Path>,
     /// False selects the workflow Coordinator role prompt.
     pub standard: bool,
 }
@@ -46,6 +47,7 @@ pub struct WorkerCodexLaunch<'a> {
     pub reasoning_effort: &'a str,
     pub codex_executable: Option<&'a Path>,
     pub inherited_environment: &'a HashMap<String, String>,
+    pub instance_home_directory: Option<&'a Path>,
     /// A Direct build implementation uses the Direct build Worker role.
     pub direct: bool,
     /// An Advisor runs read-only with only its report bridge.
@@ -109,8 +111,15 @@ where
         ),
         (bridge_auth::ROOT_TOKEN_ENV.to_owned(), binding.token),
     ]);
+    let base_env = crate::profiles::provider_readiness::codex_environment(
+        input
+            .instance_home_directory
+            .map(|path| path.to_string_lossy())
+            .as_deref(),
+        guard.environment.clone(),
+    );
     let environment = task_harness::task_bridge_environment(
-        &guard.environment,
+        &base_env,
         Some(&bridge_environment),
         &HashMap::new(),
     );
@@ -222,11 +231,15 @@ where
         args: &server_args,
         environment_names: &server_names,
     };
-    let environment = task_harness::task_bridge_environment(
-        &guard.environment,
-        bridge_environment.as_ref(),
-        &additions,
+    let base_env = crate::profiles::provider_readiness::codex_environment(
+        input
+            .instance_home_directory
+            .map(|path| path.to_string_lossy())
+            .as_deref(),
+        guard.environment.clone(),
     );
+    let environment =
+        task_harness::task_bridge_environment(&base_env, bridge_environment.as_ref(), &additions);
     let environment = task_harness::task_scope_environment(
         environment,
         input.worktree,
@@ -334,6 +347,7 @@ mod tests {
             reasoning_effort: "medium",
             codex_executable: Some(&codex),
             inherited_environment: &inherited,
+            instance_home_directory: None,
             standard: true,
         };
         let claimed = AtomicBool::new(false);
@@ -419,6 +433,7 @@ mod tests {
                 reasoning_effort: "medium",
                 codex_executable: Some(&codex),
                 inherited_environment: &inherited,
+                instance_home_directory: None,
                 standard: true,
             },
             |_| Ok(false),
@@ -467,6 +482,7 @@ mod tests {
                 reasoning_effort: "medium",
                 codex_executable: Some(&codex),
                 inherited_environment: &inherited,
+                instance_home_directory: None,
                 direct: false,
                 advisor: Some(AdvisorRole::Reviewer),
             },
@@ -537,6 +553,7 @@ mod tests {
                 reasoning_effort: "medium",
                 codex_executable: Some(&codex),
                 inherited_environment: &inherited,
+                instance_home_directory: None,
                 direct: false,
                 advisor: None,
             },

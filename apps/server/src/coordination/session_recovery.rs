@@ -659,6 +659,27 @@ fn profile_connection_key(
     }
 }
 
+/// Passively updates the host quota cache from any `rate_limit_event` lines streamed
+/// during a Claude Code headless turn (zero extra upstream HTTP requests).
+fn ingest_claude_turn_rate_limits(directory: &Path, turn_id: &str, profile: &TaskProfile) {
+    if profile.provider != crate::tasks::control::HarnessKind::ClaudeCode {
+        return;
+    }
+    let path = crate::runtimes::headless::turn_file(directory, turn_id, "jsonl");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let key = profile_connection_key(profile);
+    for line in text.lines() {
+        if !line.contains("\"rate_limit_event\"") {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+            crate::profiles::provider_usage::HOST.record_claude_rate_limit_event(&key, &value);
+        }
+    }
+}
+
 async fn complete_root_if_terminal(
     database: &mut SuplexDatabase,
     database_path: &Path,
@@ -673,24 +694,83 @@ async fn complete_root_if_terminal(
     let rows = root_session_store::root_observation_rows(database, &session.task_id)?;
     let profile = selected_profile(&rows, "root").clone();
     let directory = session_reader::session_directory(database_path, &session.id)?;
+    ingest_claude_turn_rate_limits(&directory, &turn.id, &profile);
     let text = harness.result_text(&directory, &turn.id).await?;
     let native = native_observation(harness, &directory, &rows, "root", turn).await?;
     let terminal_observation =
         terminal_observation(observation, native.clone(), &text, &directory, turn)?;
+    let observation_json = serde_json::to_string(&terminal_observation)?;
+    let now = Utc::now();
+    // A quota failure completes the turn and enqueues its deferred retry in one transaction,
+    // so an interruption either leaves the open turn to observe again or both rows.
+    let rate_limit = (observation.state == PromptState::Error)
+        .then(|| {
+            crate::profiles::provider_quota::detect_rate_limit(
+                profile.provider,
+                &text,
+                &native,
+                now,
+            )
+        })
+        .flatten();
+    let rate_limit_outcome = match &rate_limit {
+        Some(rate_limit) => Some(super::cascade::handle_rate_limit(
+            database,
+            super::cascade::RateLimitContext {
+                session,
+                turn,
+                profile: &profile,
+                terminal_observation_json: Some(&observation_json),
+                now,
+            },
+            rate_limit.summary.clone(),
+            rate_limit.resets_at,
+        )?),
+        None => None,
+    };
+    if let Some(super::cascade::RateLimitOutcome::ScheduledRetry { .. }) = rate_limit_outcome {
+        return Ok(true);
+    }
     let continuation = (observation.state == PromptState::Interrupted)
         .then_some(root_prompts::INTERRUPTED_CONTINUATION);
     let completed = root_session_store::complete_root_turn(
         database,
         &turn.id,
-        &serde_json::to_string(&terminal_observation)?,
+        &observation_json,
         continuation,
-        Utc::now(),
+        now,
     )?;
     if completed && observation.state == PromptState::Completed {
-        crate::profiles::connection_cache::HOST
-            .clear_auth_failure(&profile_connection_key(&profile));
+        let key = profile_connection_key(&profile);
+        crate::profiles::connection_cache::HOST.clear_auth_failure(&key);
+        crate::profiles::provider_usage::HOST.clear_rate_limit(&key);
     }
     if completed && observation.state == PromptState::Error {
+        if let Some(rate_limit) = rate_limit {
+            // The task, session, or turn no longer owns this work: nothing to ask.
+            if rate_limit_outcome == Some(super::cascade::RateLimitOutcome::Superseded) {
+                return Ok(completed);
+            }
+            let label = crate::profiles::provider_auth::login_label(
+                database,
+                profile.provider,
+                profile.provider_instance_id(),
+            );
+            let question = format!(
+                "{label} reached its usage limit ({}). Wait for quota to reset or switch the Coordinator agent, then continue.",
+                rate_limit.summary
+            );
+            root_session_store::ask_human_for_root(
+                database,
+                &session.task_id,
+                &session.id,
+                session.generation,
+                &question,
+                &serde_json::json!([]),
+                now,
+            )?;
+            return Ok(completed);
+        }
         if let Some(summary) =
             crate::profiles::provider_auth::detect_auth_failure(profile.provider, &text, &native)
         {
@@ -717,7 +797,7 @@ async fn complete_root_if_terminal(
                 session.generation,
                 &question,
                 &prompt,
-                Utc::now(),
+                now,
             )?;
         } else {
             let reason = if observation.reason.is_empty()
@@ -770,6 +850,7 @@ async fn complete_worker_if_terminal(
     }
     let rows = root_session_store::root_observation_rows(database, &session.task_id)?;
     let directory = session_reader::session_directory(database_path, &session.id)?;
+    ingest_claude_turn_rate_limits(&directory, &turn.id, &launch.profile);
     let text = harness.result_text(&directory, &turn.id).await?;
     let agent = if launch.workflow.advisor.is_some() {
         "suplex-advisor"
@@ -792,6 +873,41 @@ async fn complete_worker_if_terminal(
         .await?;
     let terminal_observation =
         terminal_observation(observation, native.clone(), &text, &directory, turn)?;
+    if observation.state == PromptState::Error {
+        let now = Utc::now();
+        let obs_json = serde_json::to_string(&terminal_observation)?;
+        if let Some(rate_limit) = crate::profiles::provider_quota::detect_rate_limit(
+            launch.profile.provider,
+            &text,
+            &native,
+            now,
+        ) {
+            if matches!(
+                super::cascade::handle_rate_limit(
+                    database,
+                    super::cascade::RateLimitContext {
+                        session,
+                        turn,
+                        profile: &launch.profile,
+                        terminal_observation_json: Some(&obs_json),
+                        now,
+                    },
+                    rate_limit.summary,
+                    rate_limit.resets_at,
+                )?,
+                super::cascade::RateLimitOutcome::ScheduledRetry { .. }
+            ) {
+                return Ok(true);
+            }
+        } else if let Some(summary) = crate::profiles::provider_auth::detect_auth_failure(
+            launch.profile.provider,
+            &text,
+            &native,
+        ) {
+            let key = profile_connection_key(&launch.profile);
+            crate::profiles::connection_cache::HOST.record_auth_failure(&key, summary);
+        }
+    }
     let completed = finish_delegate_turn(
         database,
         database_path,
@@ -807,8 +923,9 @@ async fn complete_worker_if_terminal(
     )
     .await?;
     if completed && observation.state == PromptState::Completed {
-        crate::profiles::connection_cache::HOST
-            .clear_auth_failure(&profile_connection_key(&launch.profile));
+        let key = profile_connection_key(&launch.profile);
+        crate::profiles::connection_cache::HOST.clear_auth_failure(&key);
+        crate::profiles::provider_usage::HOST.clear_rate_limit(&key);
     }
     if completed && observation.state == PromptState::Error {
         if let Some(summary) = crate::profiles::provider_auth::detect_auth_failure(
@@ -944,6 +1061,20 @@ fn recoverable_session(
     };
     if !root && !root_session_store::worker_replacement_ready(database, &session.id)? {
         return Ok(None);
+    }
+    // A quota retry waits for its durable reset deadline, whatever `wake_at` says.
+    if turn.status == TurnStatus::PendingPrompt
+        && let Some(not_before) = super::cascade::turn_not_before(database, &turn.id)?
+    {
+        let now = Utc::now();
+        if not_before > now {
+            if let Some(profile) = session.profile.as_ref() {
+                let notice =
+                    super::cascade::quota_wait_notice(database, &session, profile, not_before, now);
+                dispatch_notice::record(database, task_id, &notice)?;
+            }
+            return Ok(None);
+        }
     }
     Ok(Some((session, turn)))
 }
@@ -1209,12 +1340,23 @@ async fn recover_session(
         return Ok(None);
     };
     let rows = root_session_store::root_observation_rows(database, task_id)?;
-    let delegate = matches!(plan, LaunchPlan::Delegate(_))
+    let mut delegate = matches!(plan, LaunchPlan::Delegate(_))
         .then(|| delegate_launch(&rows, &session.id, &turn.id));
-    let profile = delegate.as_ref().map_or_else(
-        || selected_profile(&rows, "root"),
-        |delegate| &delegate.profile,
+    let initial_profile = delegate.as_ref().map_or_else(
+        || selected_profile(&rows, "root").clone(),
+        |d| d.profile.clone(),
     );
+    let resolved_profile = super::cascade::resolve_initial_session_account(
+        database,
+        &rows,
+        &session,
+        &initial_profile,
+        Utc::now(),
+    )?;
+    if let Some(delegate) = &mut delegate {
+        delegate.profile = resolved_profile.clone();
+    }
+    let profile = &resolved_profile;
     let provider = profile.provider.as_str();
     // TypeScript `HarnessRouter.forScope`.
     let harness = task_harness_registry::for_profile(provider)
@@ -1995,7 +2137,21 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    struct AuthErrorHarness;
+    /// A harness whose finished turn returns `text` and merges `native` into the
+    /// native observation. `AUTH_ERROR` is a provider sign-in failure.
+    struct AuthErrorHarness {
+        text: &'static str,
+        native: Value,
+    }
+    const AUTH_ERROR: &str = "Failed to authenticate: this login reached its time limit and cannot be renewed. Run claude auth login to sign in again";
+    impl AuthErrorHarness {
+        fn auth() -> Self {
+            Self {
+                text: AUTH_ERROR,
+                native: json!({}),
+            }
+        }
+    }
     impl crate::runtimes::task_harness::NativeSessionReader for AuthErrorHarness {
         fn history<'a>(
             &'a self,
@@ -2079,9 +2235,7 @@ mod tests {
             _directory: &'a Path,
             _turn_id: &'a str,
         ) -> crate::runtimes::task_harness::HarnessFuture<'a, std::io::Result<String>> {
-            Box::pin(async {
-                Ok("Failed to authenticate: this login reached its time limit and cannot be renewed. Run claude auth login to sign in again".into())
-            })
+            Box::pin(async move { Ok(self.text.to_owned()) })
         }
         fn native<'a>(
             &'a self,
@@ -2089,7 +2243,15 @@ mod tests {
             _turn_id: &'a str,
             base: Value,
         ) -> crate::runtimes::task_harness::HarnessFuture<'a, std::io::Result<Value>> {
-            Box::pin(async move { Ok(base) })
+            Box::pin(async move {
+                let mut merged = base;
+                if let (Some(merged), Some(extra)) =
+                    (merged.as_object_mut(), self.native.as_object())
+                {
+                    merged.extend(extra.clone());
+                }
+                Ok(merged)
+            })
         }
         fn stop<'a>(
             &'a self,
@@ -2122,7 +2284,7 @@ mod tests {
             complete_root_if_terminal(
                 &mut database,
                 &database_path,
-                &AuthErrorHarness,
+                &AuthErrorHarness::auth(),
                 &root,
                 &turn,
                 &observation,
@@ -2183,6 +2345,144 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    /// A Coordinator quota failure completes its turn and enqueues the deferred retry in one
+    /// transaction. An interrupted write leaves the open turn; observing it again after a
+    /// restart enqueues exactly one retry with the reported reset time, and a later
+    /// observation adds none.
+    #[tokio::test]
+    async fn an_interrupted_coordinator_quota_failure_keeps_exactly_one_retry() {
+        let (directory, mut database, root) = fixture("standard");
+        database
+            .connection()
+            .execute(
+                "UPDATE suplex_task_controls SET status = 'active' WHERE task_id = ?1",
+                [&root.task_id],
+            )
+            .unwrap();
+        let turn = root_session_store::send_note(&mut database, &root.task_id, "Start", Utc::now())
+            .unwrap();
+        root_session_store::mark_prompted(&mut database, &turn, None, Utc::now()).unwrap();
+        let database_path = directory.join("suplex.sqlite");
+        let reset = DateTime::parse_from_rfc3339(&crate::shared::time::rfc3339_millis(
+            Utc::now() + chrono::Duration::minutes(30),
+        ))
+        .unwrap()
+        .with_timezone(&Utc);
+        let harness = AuthErrorHarness {
+            text: "You've hit your usage limit.",
+            native: json!({"error": {"type": "rate_limit_error", "message": "You've hit your usage limit.", "resets_at": crate::shared::time::rfc3339_millis(reset)}}),
+        };
+        let observation = PromptObservation {
+            state: PromptState::Error,
+            admission_observed: true,
+            retry_allowed: false,
+            reason: "native_error",
+            unsettled_tool_ids: Vec::new(),
+            native_final_observed: true,
+            process_running: false,
+            execution_uncertain: false,
+        };
+        let state = |database: &SuplexDatabase| -> (String, Vec<(String, Option<String>)>, String) {
+            let status: String = database
+                .connection()
+                .query_row(
+                    "SELECT status FROM suplex_task_turns WHERE id = ?1",
+                    [&turn.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let mut statement = database
+                .connection()
+                .prepare("SELECT status, not_before FROM suplex_task_turns WHERE session_id = ?1 AND id <> ?2 ORDER BY created_at")
+                .unwrap();
+            let others = statement
+                .query_map(rusqlite::params![root.id, turn.id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let task: String = database
+                .connection()
+                .query_row(
+                    "SELECT status FROM suplex_task_controls WHERE task_id = ?1",
+                    [&root.task_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            (status, others, task)
+        };
+
+        // The write fails while it enqueues the retry.
+        database
+            .connection()
+            .execute_batch("CREATE TEMP TRIGGER interrupt_retry BEFORE INSERT ON suplex_task_turns BEGIN SELECT RAISE(ABORT, 'interrupted'); END;")
+            .unwrap();
+        assert!(
+            complete_root_if_terminal(
+                &mut database,
+                &database_path,
+                &harness,
+                &root,
+                &turn,
+                &observation
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            state(&database),
+            ("prompted".into(), vec![], "active".into())
+        );
+
+        // After a restart the same terminal turn is observed again.
+        drop(database);
+        let mut database = SuplexDatabase::open(&database_path, OpenMode::ReadWrite).unwrap();
+        assert!(
+            complete_root_if_terminal(
+                &mut database,
+                &database_path,
+                &harness,
+                &root,
+                &turn,
+                &observation
+            )
+            .await
+            .unwrap()
+        );
+        let expected = (
+            "completed".to_owned(),
+            vec![(
+                "pending_prompt".to_owned(),
+                Some(crate::shared::time::rfc3339_millis(reset)),
+            )],
+            "active".to_owned(),
+        );
+        assert_eq!(state(&database), expected);
+
+        // A later observation of the finished turn adds no second retry and asks nothing.
+        drop(database);
+        let mut database = SuplexDatabase::open(&database_path, OpenMode::ReadWrite).unwrap();
+        assert!(
+            !complete_root_if_terminal(
+                &mut database,
+                &database_path,
+                &harness,
+                &root,
+                &turn,
+                &observation
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(state(&database), expected);
+        crate::profiles::provider_usage::HOST.clear_rate_limit(&profile_connection_key(
+            &serde_json::from_str(PROFILE).unwrap(),
+        ));
+        drop(database);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[tokio::test]
     async fn worker_provider_auth_error_pauses_with_worker_role() {
         let (directory, mut database, root) = fixture("standard");
@@ -2218,7 +2518,7 @@ mod tests {
             session: &worker,
             delegate: Some(&delegate),
             profile: &delegate.profile,
-            harness: &AuthErrorHarness,
+            harness: &AuthErrorHarness::auth(),
             owner: "owner-test",
         };
         let bound = BoundSession {

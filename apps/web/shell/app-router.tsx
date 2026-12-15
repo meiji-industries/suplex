@@ -2,6 +2,7 @@ import { startTransition, useEffect, useState, type ReactElement } from "react";
 
 import { CompanyProvider } from "./company-context.js";
 import { SystemHealthProvider } from "../components/app/system-health.js";
+import { ProviderUsageProvider } from "../components/app/provider-usage.js";
 import { UpdateProvider } from "../components/app/update-provider.js";
 import { isApplicationPath, navigate, shouldNavigate } from "./navigation-state.js";
 import { AccountLoginView } from "../features/account/account-login.js";
@@ -125,7 +126,7 @@ export function AppRouter(): ReactElement {
   if (window.__SUPLEX_VIEW__ === "oauth-consent") return <SystemHealthProvider initialSnapshot={window.__SUPLEX_HEALTH__}><OAuthConsentView /><DesktopHostBar /></SystemHealthProvider>;
   const shellKey = activityShellKey(window.location.pathname);
   const view = <AppView key={route} />;
-  return <CompanyProvider><BrowserAnalytics /><ServerStateProvider><TaskDataProvider><UpdateProvider><SystemHealthProvider initialSnapshot={window.__SUPLEX_HEALTH__}>{shellKey ? <ApplicationShell key={shellKey}>{view}</ApplicationShell> : view}<DesktopHostBar /></SystemHealthProvider></UpdateProvider></TaskDataProvider></ServerStateProvider></CompanyProvider>;
+  return <CompanyProvider><BrowserAnalytics /><ServerStateProvider><TaskDataProvider><UpdateProvider><SystemHealthProvider initialSnapshot={window.__SUPLEX_HEALTH__}><ProviderUsageProvider>{shellKey ? <ApplicationShell key={shellKey}>{view}</ApplicationShell> : view}<DesktopHostBar /></ProviderUsageProvider></SystemHealthProvider></UpdateProvider></TaskDataProvider></ServerStateProvider></CompanyProvider>;
 }
 
 export { isApplicationPath };

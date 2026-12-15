@@ -20,7 +20,9 @@ use ts_rs::TS;
 use crate::{
     http::{
         AppState,
-        contracts::typed::projects::{ProviderInstanceCreateBody, ProviderParams},
+        contracts::typed::projects::{
+            ProviderInstanceCreateBody, ProviderInstanceReorderBody, ProviderParams,
+        },
         validation::{Valid, valid},
     },
     integrations::herdr_bridge,
@@ -69,6 +71,10 @@ pub fn router() -> Router<AppState> {
             get(list_instances).post(create_instance),
         )
         .route(
+            "/api/admin/provider-instances/reorder",
+            post(reorder_instances),
+        )
+        .route(
             "/api/admin/provider-instances/{instance_id}",
             delete(delete_instance),
         )
@@ -114,21 +120,44 @@ async fn list_instances(State(state): State<AppState>, headers: HeaderMap) -> Re
     let inherited = std::env::vars().collect::<HashMap<_, _>>();
     let mut listed = Vec::new();
     for mut instance in instances {
-        let mut environment = inherited.clone();
-        environment.insert(
-            "CLAUDE_CONFIG_DIR".into(),
-            instance["homeDirectory"]
-                .as_str()
-                .unwrap_or_default()
-                .into(),
-        );
-        let check = provider_readiness::check("claude-code", Some(environment), false).await;
-        let readiness = json!({"status": check["status"], "summary": check["summary"]});
+        let provider = instance["provider"]
+            .as_str()
+            .unwrap_or("claude-code")
+            .to_owned();
+        let home = instance["homeDirectory"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let environment =
+            provider_readiness::instance_environment(&provider, Some(&home), inherited.clone());
+        let check = provider_readiness::check(&provider, Some(environment), true).await;
+        let readiness = json!({"status": check["status"], "summary": check["summary"], "details": check["details"]});
         instance["connection"] = connection_from_health(&readiness);
-        instance["readiness"] = readiness;
+        instance["readiness"] = json!({"status": check["status"], "summary": check["summary"]});
         listed.push(instance);
     }
     with_cookies(Json(json!({"instances": listed})).into_response(), cookies)
+}
+
+async fn reorder_instances(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Valid(input): Valid<ProviderInstanceReorderBody>,
+) -> Response {
+    let (user_id, cookies) = match authorize(&state, &headers, "POST", true) {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    let response = match state
+        .with_database(|database| {
+            provider_instances::reorder(database, &user_id, &input.provider, &input.instance_ids)
+        })
+        .map_err(ApiError::response)
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(response) => response,
+    };
+    with_cookies(response, cookies)
 }
 
 async fn create_instance(
@@ -343,8 +372,9 @@ async fn instance_connection(
                 .as_str()
                 .unwrap_or_default()
                 .to_owned();
-            let mut environment = std::env::vars().collect::<HashMap<_, _>>();
-            environment.insert("CLAUDE_CONFIG_DIR".into(), home.clone());
+            let inherited = std::env::vars().collect::<HashMap<_, _>>();
+            let environment =
+                provider_readiness::instance_environment(&provider, Some(&home), inherited);
             let check = provider_readiness::check(&provider, Some(environment), true).await;
             let value = connection_from_health(&check);
             let key = HarnessKind::parse(&provider).map(|provider| ConnectionKey {

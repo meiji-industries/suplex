@@ -662,6 +662,10 @@ fn free_delegate_slot(
 
 /// The latest non-cancelled delegate of this role with a compatible profile,
 /// which a new assignment reuses. A stopping one refuses the assignment.
+/// A delegate session that can take the next assignment of this role: its
+/// snapshot is the task's profile. A cascading snapshot whose account Suplex
+/// selected (`accountBound`) still matches, so the role keeps its session and
+/// its account.
 fn compatible_delegate(
     database: &SuplexDatabase,
     task_id: &str,
@@ -669,7 +673,7 @@ fn compatible_delegate(
     advisor_role: Option<&str>,
 ) -> DatabaseResult<Option<String>> {
     let compatible: Option<(String, bool)> = database.connection().query_row(
-        "SELECT id,stop_requested_at IS NOT NULL AND stopped_at IS NULL FROM suplex_task_sessions WHERE task_id = ?1 AND kind = 'worker' AND advisor_role IS ?3 AND lifecycle <> 'cancelled' AND (profile_json IS NULL OR json(profile_json) = json(?2)) ORDER BY generation DESC,created_at DESC,id DESC LIMIT 1",
+        "SELECT id,stop_requested_at IS NOT NULL AND stopped_at IS NULL FROM suplex_task_sessions WHERE task_id = ?1 AND kind = 'worker' AND advisor_role IS ?3 AND lifecycle <> 'cancelled' AND (profile_json IS NULL OR json(profile_json) = json(?2) OR (json_extract(profile_json,'$.accountBound') = 1 AND json(json_remove(profile_json,'$.providerInstanceId','$.instanceHomeDirectory','$.accountBound')) = json(json_remove(?2,'$.providerInstanceId','$.instanceHomeDirectory')))) ORDER BY generation DESC,created_at DESC,id DESC LIMIT 1",
         params![task_id, profile, advisor_role],
         |row| Ok((row.get(0)?,row.get(1)?)),
     ).optional()?;
@@ -2034,7 +2038,7 @@ fn selection_profile(
     .ok_or_else(|| TaskError::new(missing, 409))?;
     let policy: Option<ProjectProviderPolicy> =
         serde_json::from_value(rows.context["configuration"]["providerPolicy"].clone())?;
-    if !allowed_profile(policy.as_ref(), &profile) {
+    if !allowed_profile(database, policy.as_ref(), &profile) {
         return Err(TaskError::new(
             "Select an agent with a provider and login allowed by this project",
             409,

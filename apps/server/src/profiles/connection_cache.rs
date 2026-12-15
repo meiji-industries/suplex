@@ -121,16 +121,13 @@ pub static HOST: LazyLock<Arc<ProviderConnections>> =
 async fn probe(key: ConnectionKey) -> ProviderConnection {
     use super::{provider_connection, provider_readiness};
     let value = match (key.provider, key.home_directory) {
-        // The same instance probe as `GET /api/provider-instances`.
-        (HarnessKind::ClaudeCode, Some(home)) => {
-            let mut environment = std::env::vars().collect::<HashMap<_, _>>();
-            environment.insert("CLAUDE_CONFIG_DIR".into(), home);
-            let check = provider_readiness::check(
-                HarnessKind::ClaudeCode.as_str(),
-                Some(environment),
-                false,
-            )
-            .await;
+        // The same instance probe as `GET /api/admin/provider-instances`.
+        (provider @ (HarnessKind::ClaudeCode | HarnessKind::Codex), Some(home)) => {
+            let inherited = std::env::vars().collect::<HashMap<_, _>>();
+            let environment =
+                provider_readiness::instance_environment(provider.as_str(), Some(&home), inherited);
+            let check =
+                provider_readiness::check(provider.as_str(), Some(environment), false).await;
             provider_connection::connection_from_health(&check)
         }
         // Callers only probe Antigravity when its experiment is enabled.

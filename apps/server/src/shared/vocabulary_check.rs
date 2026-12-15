@@ -57,6 +57,11 @@ const ALLOWED: &[(&str, &[&str])] = &[
     // Host health check status; StorageHealthStatus shares "healthy".
     ("cli.rs", &["healthy"]),
     ("platform/health.rs", &["healthy"]),
+    // Pi and ACP transcript event kind; UsageWindowKind shares "session".
+    ("runtimes/pi/", &["session"]),
+    ("runtimes/antigravity/", &["session"]),
+    // Suplex adds the "Other" question option; UsageWindowKind shares "other".
+    ("coordination/root_stdio.rs", &["other"]),
 ];
 
 fn sources(directory: &Path, files: &mut Vec<PathBuf>) {

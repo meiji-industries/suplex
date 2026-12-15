@@ -150,18 +150,6 @@ fn json_text<T: Serialize>(value: &T) -> DatabaseResult<String> {
     )?))
 }
 
-fn profile_provider(
-    database: &SuplexDatabase,
-    profile_id: &str,
-    role: &str,
-) -> DatabaseResult<Option<(String, Option<String>)>> {
-    database.connection().query_row(
-        "SELECT provider, provider_instance_id FROM suplex_profiles WHERE id = ?1 AND role = ?2 AND archived_at IS NULL",
-        params![profile_id, role],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional().map_err(Into::into)
-}
-
 fn validate_provider_policy(
     database: &SuplexDatabase,
     policy: &ProjectProviderPolicy,
@@ -192,8 +180,8 @@ fn validate_provider_policy(
         ("workerProfileId", "worker", worker_profile_id),
         ("altProfileId", "root", alt_profile_id),
     ] {
-        let (provider, instance) =
-            profile_provider(database, profile_id, role)?.ok_or_else(|| {
+        let profile = crate::profiles::agent_profiles::read_profile(database, profile_id, role)?
+            .ok_or_else(|| {
                 failure(
                     "Project configuration is invalid",
                     422,
@@ -204,15 +192,8 @@ fn validate_provider_policy(
                     )],
                 )
             })?;
-        let allowed = instance.as_ref().map_or_else(
-            || {
-                policy
-                    .allowed_providers
-                    .iter()
-                    .any(|allowed| allowed.as_str() == provider)
-            },
-            |instance| policy.allowed_instance_ids.contains(instance),
-        );
+        let allowed =
+            crate::profiles::agent_profiles::allowed_profile(database, Some(policy), &profile);
         if !allowed {
             return Err(failure(
                 "Project configuration is invalid",
@@ -466,7 +447,11 @@ pub fn create_local(
         )?;
         crate::profiles::agent_profiles::read_profile(database, &alt_default, "root")?
             .filter(|profile| {
-                crate::profiles::agent_profiles::allowed_profile(provider_policy.as_ref(), profile)
+                crate::profiles::agent_profiles::allowed_profile(
+                    database,
+                    provider_policy.as_ref(),
+                    profile,
+                )
             })
             .map_or_else(|| root_profile_id.to_owned(), |profile| profile.profile_id)
     };
@@ -621,7 +606,7 @@ fn require_profile(
     profile_id: &str,
     field: &str,
 ) -> DatabaseResult<()> {
-    if profile_provider(database, profile_id, role)?.is_none() {
+    if crate::profiles::agent_profiles::read_profile(database, profile_id, role)?.is_none() {
         return Err(failure(
             "Project configuration is invalid",
             422,
@@ -2275,6 +2260,7 @@ mod tests {
                 reasoning_level: "medium".to_owned(),
                 service_tier: "default".to_owned(),
                 provider_instance_id: None,
+                account_mode: None,
             };
             agent_profiles::create(&mut database, &admin.id, &input, now)
                 .unwrap()

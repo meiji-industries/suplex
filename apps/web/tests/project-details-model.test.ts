@@ -34,52 +34,52 @@ test("Delivery saves send all three project delivery defaults only after an edit
 test("Agents allow a system login when its provider row is checked", () => {
   const providerPolicy: ProjectProviderPolicy = { allowedProviders: ["claude-code", "codex"], allowedInstanceIds: [] };
 
-  expect(agentsDraftFindings({ ...unrestricted, providerPolicy }, profiles)).toEqual([]);
+  expect(agentsDraftFindings({ ...unrestricted, providerPolicy }, profiles, [])).toEqual([]);
 });
 
 test("Agents block a system login when its provider row is unchecked", () => {
   const providerPolicy: ProjectProviderPolicy = { allowedProviders: ["codex"], allowedInstanceIds: [] };
 
-  expect(agentsDraftFindings({ ...unrestricted, providerPolicy }, profiles)).toEqual([{ field: "rootProfileId", message: "Select an agent with a provider and login allowed by this project" }]);
+  expect(agentsDraftFindings({ ...unrestricted, providerPolicy }, profiles, [])).toEqual([{ field: "rootProfileId", message: "Select an agent with a provider and login allowed by this project" }]);
 });
 
 test("Agents block an empty default profile ID", () => {
   const draft = { ...unrestricted, rootProfileId: "" };
 
-  expect(agentsDraftFindings(draft, profiles)).toEqual([{ field: "rootProfileId", message: "Select an agent with a provider and login allowed by this project" }]);
+  expect(agentsDraftFindings(draft, profiles, [])).toEqual([{ field: "rootProfileId", message: "Select an agent with a provider and login allowed by this project" }]);
 });
 
 test("Agents defer to the server when profiles have not loaded", () => {
   const providerPolicy: ProjectProviderPolicy = { allowedProviders: ["codex"], allowedInstanceIds: [] };
   const draft = { ...unrestricted, providerPolicy };
 
-  expect(agentsDraftFindings(draft, [])).toEqual([]);
+  expect(agentsDraftFindings(draft, [], [])).toEqual([]);
 });
 
 test("Agents defer to the server when a default profile is missing locally", () => {
   const providerPolicy: ProjectProviderPolicy = { allowedProviders: ["codex"], allowedInstanceIds: [] };
   const draft = { ...unrestricted, rootProfileId: "unknown-root", providerPolicy };
 
-  expect(agentsDraftFindings(draft, profiles)).toEqual([]);
+  expect(agentsDraftFindings(draft, profiles, [])).toEqual([]);
 });
 
 test("Agents send an allowed new Coordinator with the new policy", () => {
   const providerPolicy: ProjectProviderPolicy = { allowedProviders: ["codex"], allowedInstanceIds: [] };
   const draft = { ...unrestricted, rootProfileId: "root-codex", providerPolicy };
 
-  expect(agentsDraftFindings(draft, profiles)).toEqual([]);
+  expect(agentsDraftFindings(draft, profiles, [])).toEqual([]);
   expect(agentsProjectPatch(unrestricted, draft)).toEqual({ rootProfileId: "root-codex", providerPolicy });
 });
 
 test("Agents have no findings when the provider policy does not change", () => {
-  expect(agentsDraftFindings(unrestricted, profiles)).toEqual([]);
+  expect(agentsDraftFindings(unrestricted, profiles, [])).toEqual([]);
 });
 
 
 test("Alt Coordinator saves its own default and respects provider access", () => {
   const draft = { ...unrestricted, altProfileId: "root-claude-default" };
   expect(agentsProjectPatch(unrestricted, draft)).toEqual({ altProfileId: "root-claude-default" });
-  expect(agentsDraftFindings({ ...draft, rootProfileId: "root-codex", providerPolicy: { allowedProviders: ["codex"], allowedInstanceIds: [] } }, profiles)).toEqual([{ field: "altProfileId", message: "Select an agent with a provider and login allowed by this project" }]);
+  expect(agentsDraftFindings({ ...draft, rootProfileId: "root-codex", providerPolicy: { allowedProviders: ["codex"], allowedInstanceIds: [] } }, profiles, [])).toEqual([{ field: "altProfileId", message: "Select an agent with a provider and login allowed by this project" }]);
 });
 
 test("Execution saves task concurrency as a number, or null when empty", () => {
@@ -104,4 +104,14 @@ test("repository fields disable editing and stay out of execution patches", () =
   const changed = { setupCommand: "other", verificationCommand: "other", instructions: "other", skillDirectories: "skills", taskConcurrency: "2" };
   expect(executionProjectPatch(saved, changed, repositorySettings)).toEqual({ execution: { skillDirectories: ["skills"] } });
   expect(executionProjectPatch(saved, changed, { ...repositorySettings, fields: ["setup_command"] })).toEqual({ verificationCommand: "other", taskConcurrency: 2, execution: { instructions: "other", skillDirectories: ["skills"] } });
+});
+
+test("Agents keep a cascading default while the named logins are unknown", () => {
+  const providerPolicy: ProjectProviderPolicy = { allowedProviders: [], allowedInstanceIds: ["inst_named"] };
+  const cascade = [{ id: "root-cascade", role: "root", provider: "codex", providerInstanceId: null, accountMode: "cascade" }] as const;
+  const draft = { ...unrestricted, rootProfileId: "root-cascade", workerProfileId: "", altProfileId: "", providerPolicy };
+
+  expect(agentsDraftFindings(draft, cascade, null).map(finding => finding.field)).toEqual(["workerProfileId", "altProfileId"]);
+  expect(agentsDraftFindings(draft, cascade, []).map(finding => finding.field)).toEqual(["rootProfileId", "workerProfileId", "altProfileId"]);
+  expect(agentsDraftFindings(draft, cascade, [{ id: "inst_named", provider: "codex" }]).map(finding => finding.field)).toEqual(["workerProfileId", "altProfileId"]);
 });

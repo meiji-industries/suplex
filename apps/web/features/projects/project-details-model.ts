@@ -2,7 +2,7 @@ import type { RepositorySettings } from "../../contracts/generated/RepositorySet
 import type { RepositorySettingsField } from "../../contracts/generated/RepositorySettingsField.js";
 import type { ProjectExecution } from "../../contracts/project-execution.js";
 import type { ProjectIntegration } from "../../contracts/project-integration.js";
-import { isProfileAllowed } from "./lib/provider-policy.js";
+import { isProfileAllowed, type KnownProviderInstances } from "./lib/provider-policy.js";
 import type { ProjectProviderPolicy } from "../../contracts/provider-policy.js";
 import type { AgentProfile } from "../../contracts/profiles.js";
 import type { ProjectDeliveryDefaults } from "../../contracts/generated/ProjectDeliveryDefaults.js";
@@ -75,14 +75,18 @@ export function agentsProjectPatch(saved: AgentsDraft, draft: AgentsDraft): Proj
   };
 }
 
-export function agentsDraftFindings(draft: AgentsDraft, profiles: readonly Pick<AgentProfile, "id" | "role" | "provider" | "providerInstanceId">[]): AgentsDraftFinding[] {
+export function agentsDraftFindings(
+  draft: AgentsDraft,
+  profiles: readonly Pick<AgentProfile, "id" | "role" | "provider" | "providerInstanceId" | "accountMode">[],
+  instances: KnownProviderInstances,
+): AgentsDraftFinding[] {
   return ([
     ["rootProfileId", "root"],
     ["workerProfileId", "worker"],
     ["altProfileId", "root"],
   ] as const).flatMap(([field, role]) => {
     const profile = profiles.find((candidate) => candidate.id === draft[field] && candidate.role === role);
-    return !draft[field] || (profile !== undefined && !isProfileAllowed(draft.providerPolicy, profile))
+    return !draft[field] || (profile !== undefined && !isProfileAllowed(draft.providerPolicy, profile, instances))
       ? [{ field, message: "Select an agent with a provider and login allowed by this project" }]
       : [];
   });

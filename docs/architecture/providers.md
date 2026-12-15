@@ -41,8 +41,52 @@ Headless processes need the host's executable path and tool configuration.
 the inherited environment, applies the Worker Git guard where needed, then
 adds task and project settings. A dedicated Claude login keeps general host
 settings such as `PATH` and `HOME` but removes inherited Claude credentials
-and routing settings before selecting its own configuration directory. The
-Herdr display Shell is a different process: a command succeeding there does
-not establish that the headless agent has the same authentication.
+and routing settings before selecting its own configuration directory. A
+dedicated Codex login similarly removes inherited OpenAI and Codex routing
+variables before setting `CODEX_HOME`. The Herdr display Shell is a different
+process: a command succeeding there does not establish that the headless agent
+has the same authentication.
+
+## Quota observation and multi-account cascading
+
+[Provider usage](../../apps/server/src/profiles/provider_usage.rs) reads live
+subscription quota windows (such as 5-hour and weekly limits) for Claude Code
+and Codex CLI using existing CLI credentials strictly read-only. Suplex never
+refreshes OAuth tokens and caches per-account reads for at least 5 minutes to
+avoid upstream throttling. Claude Code turns also feed streamed
+`rate_limit_event` updates into the host cache with no extra HTTP requests.
+Quota observations are display data and scheduling hints; unknown or stale
+observations never block commands or execution.
+
+Agent profiles on multi-account providers (`claude-code`, `codex`) default to
+`ProviderAccountMode::Cascade` (`All accounts`) and can also be pinned to a
+single account (`Single`). [Cascade](../../apps/server/src/coordination/cascade.rs)
+filters eligible accounts by the project's provider policy in stack order
+(System login, then named instances by `sort_order`). A cascading profile is
+allowed wherever the policy allows at least one of these accounts, so task
+creation, editing, agent selection, and the web pickers accept it in a project
+that allows only named logins. Account selection is task-sticky: when a session
+first launches, Suplex selects the first account that is not auth-failed,
+cooled down, or freshly observed at quota exhaustion, writes it to the session
+snapshot with `accountBound`, and binds later sessions on that task and
+provider to the same account so one task never spans multiple accounts. A
+reserved Worker or Advisor snapshot without `accountBound` has no account yet.
+Selection never leaves the eligible pool: when the policy allows no account of
+the provider, the launch is refused instead of using the System login. When a
+turn stops with a [rate limit](../../apps/server/src/profiles/provider_quota.rs),
+Suplex records a cooldown on that account (so new tasks pick another ready
+account in stack order) and, when the reset falls within six hours, enqueues a
+retry turn on this task's sticky account with its reset time in the turn's
+`not_before`. The failed turn's completion and its retry are written in one
+transaction, so an interruption leaves the open turn to observe again. Host
+sweeps and restarts do not dispatch that turn before then. When the runtime
+reports no reset time, only a fresh quota observation can set it; an expired
+one is ignored. Choosing and binding a login happen in one write transaction,
+so a concurrent login deletion is either seen before the choice or refused
+afterwards. Web pickers treat named logins that failed to load as unknown,
+not as none: they keep cascading agents selectable and the server decides.
+The retry is enqueued only while the task is active and the session and turn
+still own the work, so cancelled or replaced work is never reactivated. A named
+login's home cannot be removed while a session of an open task uses it.
 
 [Architecture index](README.md)

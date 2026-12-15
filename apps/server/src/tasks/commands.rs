@@ -188,7 +188,11 @@ fn selected_profile_with(
         .ok_or_else(|| TaskError::new("The selected agent profile does not exist", 422))?;
     let usable = |profile: &TaskProfile| {
         require_enabled(profile.provider.as_str(), antigravity_enabled).is_ok()
-            && allowed_profile(project.provider_policy.as_ref(), profile)
+            && crate::profiles::agent_profiles::allowed_profile(
+                database,
+                project.provider_policy.as_ref(),
+                profile,
+            )
     };
     // A selected or default Antigravity agent is an error, not a reason to
     // use another agent.
@@ -1315,6 +1319,7 @@ fn edited_advisor_profiles(
 /// The project's provider policy allows every edited agent, and a Bitbucket
 /// repository supports the edited delivery target.
 fn check_edit_policy(
+    database: &SuplexDatabase,
     current: &repository::TaskEditSnapshot,
     profiles: &[(String, &TaskProfile)],
     delivery_target: &str,
@@ -1328,7 +1333,7 @@ fn check_edit_policy(
         .transpose()?;
     if let Some((field, profile)) = profiles
         .iter()
-        .find(|(_, profile)| !allowed_profile(policy.as_ref(), profile))
+        .find(|(_, profile)| !allowed_profile(database, policy.as_ref(), profile))
     {
         return Err(TaskError::field(
             "profile_not_allowed",
@@ -1456,7 +1461,7 @@ pub fn update_task_details(
                 .map(|(role, profile)| (format!("advisorProfileIds.{}", role.as_str()), profile)),
         )
         .collect::<Vec<_>>();
-        check_edit_policy(&current, &profiles, delivery_target)?;
+        check_edit_policy(database, &current, &profiles, delivery_target)?;
         let (stored_tests, stored_visual) = stored_choices(&current)?;
         let details = TaskDetailsWrite {
             title: input
@@ -2035,6 +2040,99 @@ mod tests {
 
     /// The board create and PATCH of a Pull request repair task keep the
     /// chosen project tests; repair still merges and needs its pull request.
+    /// A project that allows only a named Codex login accepts cascading agents
+    /// at creation and at edit, and refuses them when no login of their
+    /// provider is allowed.
+    #[test]
+    fn a_named_login_only_project_accepts_cascading_agents_at_creation_and_edit() {
+        let (filename, mut database, user_id, _) = command_fixture();
+        let time = rfc3339_millis(Utc::now());
+        database.connection().execute(
+            "INSERT INTO suplex_provider_instances (id, provider, label, home_directory, sort_order, created_at, updated_at) VALUES ('inst_named', 'codex', 'Named', '/tmp/suplex-named-codex', 10, ?1, ?1)",
+            [&time],
+        ).unwrap();
+        database.connection().execute(
+            "UPDATE suplex_profiles SET provider = 'codex', provider_instance_id = NULL, account_mode = 'cascade' WHERE id IN ('profile_native_root', 'profile_native_worker', 'profile_native_independent')",
+            [],
+        ).unwrap();
+        database
+            .connection()
+            .execute(
+                "UPDATE suplex_projects SET provider_policy_json = ?1 WHERE id = 'command_project'",
+                [
+                    json!({"allowedProviders": [], "allowedInstanceIds": ["inst_named"]})
+                        .to_string(),
+                ],
+            )
+            .unwrap();
+        let project = service::get(&database, &user_id, "command_project").unwrap();
+        let input = serde_json::from_value::<TaskCreateBody>(json!({
+            "projectId": "command_project", "title": "Named", "description": "", "idempotencyKey": "named-only"
+        }))
+        .unwrap();
+        let profiles = select_local_profiles(&database, &project, &input).unwrap();
+        assert!(profiles.root.is_cascading());
+        let prepared = prepare_local_user_task(
+            "command_company",
+            &user_id,
+            &project,
+            &input,
+            profiles,
+            "head",
+            Utc::now(),
+        )
+        .unwrap();
+        let task = repository::create(&mut database, &prepared, Utc::now())
+            .unwrap()
+            .task;
+        let edit = |body: Value| serde_json::from_value::<TaskDetailsBody>(body).unwrap();
+        update_user_task_details(
+            &mut database,
+            &user_id,
+            &task.id,
+            &edit(json!({"title": "Named edited", "rootProfileId": "profile_native_independent", "workerProfileId": "profile_native_worker"})),
+            Utc::now(),
+        )
+        .unwrap();
+
+        // With no allowed login of the provider, creation and edit refuse the agent.
+        database.connection().execute(
+            "INSERT INTO suplex_provider_instances (id, provider, label, home_directory, sort_order, created_at, updated_at) VALUES ('inst_claude', 'claude-code', 'Claude', '/tmp/suplex-named-claude', 10, ?1, ?1)",
+            [&time],
+        ).unwrap();
+        let policy = json!({"allowedProviders": [], "allowedInstanceIds": ["inst_claude"]});
+        database
+            .connection()
+            .execute(
+                "UPDATE suplex_projects SET provider_policy_json = ?1 WHERE id = 'command_project'",
+                [policy.to_string()],
+            )
+            .unwrap();
+        database.connection().execute(
+            "UPDATE suplex_tasks SET configuration_json = json_set(configuration_json, '$.providerPolicy', json(?1)) WHERE id = ?2",
+            params![policy.to_string(), task.id],
+        ).unwrap();
+        let excluded = service::get(&database, &user_id, "command_project").unwrap();
+        assert!(select_local_profiles(&database, &excluded, &input).is_err());
+        let refused = update_user_task_details(
+            &mut database,
+            &user_id,
+            &task.id,
+            &edit(json!({"title": "Named refused", "rootProfileId": "profile_native_root"})),
+            Utc::now(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            failure(refused),
+            (
+                422,
+                "Select agents with providers and logins allowed by this project".into()
+            )
+        );
+        drop(database);
+        let _ = std::fs::remove_file(filename);
+    }
+
     #[test]
     fn pull_request_repair_keeps_the_chosen_project_tests() {
         let (filename, mut database, user_id, _) = command_fixture();

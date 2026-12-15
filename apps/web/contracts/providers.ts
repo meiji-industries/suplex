@@ -54,7 +54,7 @@ export const ProviderListResponseSchema = z.object({
 
 export type ProviderListResponse = z.infer<typeof ProviderListResponseSchema>;
 
-export const ProviderInstanceSchema = z.object({ id: z.string(), provider: HarnessKindSchema, label: z.string(), homeDirectory: z.string(), createdAt: z.string(), updatedAt: z.string() });
+export const ProviderInstanceSchema = z.object({ id: z.string(), provider: HarnessKindSchema, label: z.string(), homeDirectory: z.string(), sortOrder: z.number().int().optional(), createdAt: z.string(), updatedAt: z.string() });
 
 export const ProviderInstanceReadinessSchema = z.object({ status: z.enum(["healthy", "warning", "unhealthy"]), summary: z.string() });
 

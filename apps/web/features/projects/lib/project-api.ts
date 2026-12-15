@@ -1,5 +1,5 @@
 import { readJsonUnchecked } from "../../../lib/api.js";
-import type { ProjectPatchBody, ProjectResponse } from "../../../contracts/projects.js";
+import type { ProjectPatchBody, ProjectProviderInstance, ProjectResponse } from "../../../contracts/projects.js";
 import type { ProjectIntegration } from "../../../contracts/project-integration.js";
 import type { GithubLabelsResponse } from "../../../contracts/generated/GithubLabelsResponse.js";
 import type { RecentRepositories } from "../../../contracts/generated/RecentRepositories.js";
@@ -10,6 +10,12 @@ const companyPath = (companyId: string, suffix: string): string =>
 export async function listProjects(companyId: string): Promise<ProjectResponse[]> {
   const result = await readJsonUnchecked<{ projects: ProjectResponse[] }>(companyPath(companyId, "/projects"));
   return result.projects;
+}
+
+/** The named provider logins a project member can see, for the project's provider policy. */
+export async function listProjectProviderInstances(projectId: string, signal?: AbortSignal): Promise<ProjectProviderInstance[]> {
+  const result = await readJsonUnchecked<{ instances: ProjectProviderInstance[] }>(`/api/projects/${encodeURIComponent(projectId)}/provider-instances`, signal ? { signal } : undefined);
+  return result.instances;
 }
 
 export type ProjectCreate = ({ repositoryUrl: string } | { repositoryName: string }) & { baseBranch: string; integration: ProjectIntegration };

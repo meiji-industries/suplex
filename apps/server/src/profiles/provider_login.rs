@@ -84,29 +84,52 @@ pub fn shell_quoted(value: &str) -> String {
     quoted(value)
 }
 
-/// A dedicated Claude Code login scopes the command to its home directory and
-/// removes inherited account and routing variables.
+const CODEX_AUTH_ENVIRONMENT_KEYS: [&str; 7] = [
+    "CODEX_HOME",
+    "CODEX_ACCESS_TOKEN",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "OPENAI_ORG_ID",
+    "OPENAI_ORGANIZATION",
+    "OPENAI_PROJECT",
+];
+
+/// A dedicated Claude Code or Codex login scopes the command to its home
+/// directory and removes inherited account and routing variables.
 pub fn scoped_command(provider: &str, home_directory: Option<&str>, command: String) -> String {
-    let (Some(home), "claude-code") = (home_directory, provider) else {
+    let Some(home) = home_directory else {
         return command;
     };
-    let mut removed = CLAUDE_AUTH_ENVIRONMENT_KEYS.map(str::to_owned).to_vec();
-    for (key, _) in std::env::vars() {
-        if claude_routing_variable(&key) && !removed.contains(&key) {
-            removed.push(key);
+    match provider {
+        "claude-code" => {
+            let mut removed = CLAUDE_AUTH_ENVIRONMENT_KEYS.map(str::to_owned).to_vec();
+            for (key, _) in std::env::vars() {
+                if claude_routing_variable(&key) && !removed.contains(&key) {
+                    removed.push(key);
+                }
+            }
+            let removed = removed
+                .iter()
+                .map(|key| format!("-u {}", quoted(key)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let anthropic = std::path::Path::new(home).join("anthropic");
+            format!(
+                "env {removed} CLAUDE_CONFIG_DIR={} ANTHROPIC_CONFIG_DIR={} {command}",
+                quoted(home),
+                quoted(&anthropic.to_string_lossy())
+            )
         }
+        "codex" => {
+            let removed = CODEX_AUTH_ENVIRONMENT_KEYS
+                .iter()
+                .map(|key| format!("-u {}", quoted(key)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("env {removed} CODEX_HOME={} {command}", quoted(home))
+        }
+        _ => command,
     }
-    let removed = removed
-        .iter()
-        .map(|key| format!("-u {}", quoted(key)))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let anthropic = std::path::Path::new(home).join("anthropic");
-    format!(
-        "env {removed} CLAUDE_CONFIG_DIR={} ANTHROPIC_CONFIG_DIR={} {command}",
-        quoted(home),
-        quoted(&anthropic.to_string_lossy())
-    )
 }
 
 pub fn login_command(provider: &str, home_directory: Option<&str>) -> String {

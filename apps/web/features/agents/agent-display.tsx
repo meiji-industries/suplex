@@ -5,7 +5,14 @@ import type { ReasoningLevel } from "../../contracts/generated/ReasoningLevel.js
 import type { ServiceTier } from "../../contracts/generated/ServiceTier.js";
 
 /** The runtime fields of an agent profile or of a task's profile snapshot. */
-export type AgentRuntime = { provider: HarnessKind; model: string; reasoningLevel: ReasoningLevel; serviceTier?: ServiceTier };
+export type AgentRuntime = {
+  provider: HarnessKind;
+  model: string;
+  reasoningLevel: ReasoningLevel;
+  serviceTier?: ServiceTier;
+  accountMode?: "cascade" | "single" | undefined;
+  providerInstanceId?: string | null | undefined;
+};
 
 const REASONING_LABELS: Record<ReasoningLevel, string> = { low: "Low", medium: "Medium", high: "High", xhigh: "XHigh", max: "Max" };
 /** Model words that read as letters. */
@@ -41,9 +48,16 @@ export function modelLabel(model: string): string {
   return words.join(" ") || model;
 }
 
+function accountScopeSuffix(agent: AgentRuntime): string {
+  if (agent.provider !== "claude-code" && agent.provider !== "codex") return "";
+  if (agent.accountMode === "cascade" && !agent.providerInstanceId) return " (All accounts)";
+  if (agent.accountMode === "single" && !agent.providerInstanceId) return " (System)";
+  return "";
+}
+
 /** "Claude Code · Opus High". `priority` adds " · Priority" for the priority service tier, for text-only places. */
 export function agentSummary(agent: AgentRuntime, { priority = false }: { priority?: boolean } = {}): string {
-  const summary = `${providerLabel(agent.provider)} · ${modelLabel(agent.model)} ${reasoningLabel(agent.reasoningLevel)}`;
+  const summary = `${providerLabel(agent.provider)}${accountScopeSuffix(agent)} · ${modelLabel(agent.model)} ${reasoningLabel(agent.reasoningLevel)}`;
   return priority && agent.serviceTier === "priority" ? `${summary} · Priority` : summary;
 }
 

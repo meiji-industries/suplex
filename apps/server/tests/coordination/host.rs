@@ -2919,4 +2919,544 @@ mod host_tests {
         assert!(crate::runtimes::headless::turn_file(&next_directory, &new_turn, "exit").exists());
         fs::remove_dir_all(base).unwrap();
     }
+
+    /// A fake Codex executable that records its `CODEX_HOME` and completes one turn.
+    fn recording_codex(base: &Path) -> PathBuf {
+        let codex = base.join("codex");
+        let homes = base.join("codex-homes");
+        fs::write(
+            &codex,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' \"$CODEX_HOME\" >> '{}'\nprintf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"cascade-thread\"}}' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":0,\"cached_input_tokens\":0,\"cache_write_input_tokens\":0,\"output_tokens\":0,\"reasoning_output_tokens\":0}}}}'\n",
+                homes.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+        codex
+    }
+
+    fn codex_homes(base: &Path) -> Vec<String> {
+        fs::read_to_string(base.join("codex-homes"))
+            .map(|text| text.lines().map(str::to_owned).collect())
+            .unwrap_or_default()
+    }
+
+    async fn wait_for_exit(database_path: &Path, session_id: &str, turn_id: &str) {
+        let directory = session_reader::session_directory(database_path, session_id).unwrap();
+        let exit = crate::runtimes::headless::turn_file(&directory, turn_id, "exit");
+        for _ in 0..400 {
+            if exit.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(exit.exists());
+    }
+
+    /// An active Codex task whose project allows only the named login
+    /// `inst_named` (plus `allowed_providers` for the System login), with a
+    /// cascading Worker profile and a freshly reserved Worker turn.
+    fn reserved_cascade_worker(
+        allowed_instances: &[&str],
+        allowed_providers: &[&str],
+    ) -> (PathBuf, PathBuf, String, PathBuf, SessionRow) {
+        let (base, database_path, task_id) = fixture_task();
+        let worktree = base.join("worktree");
+        fs::create_dir(&worktree).unwrap();
+        let repo = git2::Repository::init(&worktree).unwrap();
+        let tree = repo
+            .find_tree(repo.index().unwrap().write_tree().unwrap())
+            .unwrap();
+        let signature = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+        let head = repo
+            .commit(Some("HEAD"), &signature, &signature, "fixture", &tree, &[])
+            .unwrap()
+            .to_string();
+        let home = base.join("named-home");
+        fs::create_dir_all(&home).unwrap();
+        let mut database = SuplexDatabase::open(&database_path, OpenMode::ReadWrite).unwrap();
+        let time = rfc3339_millis(Utc::now());
+        database.connection().execute(
+            "INSERT INTO suplex_provider_instances (id, provider, label, home_directory, sort_order, created_at, updated_at) VALUES ('inst_named', 'codex', 'Named', ?1, 10, ?2, ?2)",
+            rusqlite::params![home.to_string_lossy(), time],
+        ).unwrap();
+        let policy = serde_json::json!({"allowedProviders": allowed_providers, "allowedInstanceIds": allowed_instances});
+        database.connection().execute(
+            "UPDATE suplex_tasks SET configuration_json = json_set(configuration_json, '$.providerPolicy', json(?1)) WHERE id = ?2",
+            rusqlite::params![policy.to_string(), task_id],
+        ).unwrap();
+        let worker_profile = serde_json::json!({"profileId":"worker_profile","provider":"codex","model":"gpt-6-sol","reasoningLevel":"medium","serviceTier":"default","providerInstanceId":null,"instanceHomeDirectory":null,"accountMode":"cascade"});
+        database.connection().execute(
+            "UPDATE suplex_task_controls SET status = 'active', worktree_json = ?1, worker_profile_json = ?2 WHERE task_id = ?3",
+            rusqlite::params![serde_json::json!({"path":worktree,"branch":"task-usage","baseSha":head,"headSha":head,"dirty":false}).to_string(), worker_profile.to_string(), task_id],
+        ).unwrap();
+        let root = root_controller::prepare_root(&mut database, &task_id).unwrap();
+        database
+            .connection()
+            .execute(
+                "UPDATE suplex_task_turns SET status = 'completed' WHERE session_id = ?1",
+                [&root.id],
+            )
+            .unwrap();
+        root_session_store::launch_standard_worker(
+            &mut database,
+            &root,
+            "Implement the fixture",
+            "Worker prompt",
+            Some(&serde_json::json!({"kind":"worker","purpose":"implementation"})),
+            Utc::now(),
+        )
+        .unwrap();
+        let worker = root_session_store::current_delegate(&database, &task_id, "delegate")
+            .unwrap()
+            .unwrap();
+        (base, database_path, task_id, home, worker)
+    }
+
+    fn stored_session_profile(database_path: &Path, session_id: &str) -> TaskProfile {
+        let database = SuplexDatabase::open(database_path, OpenMode::ReadOnly).unwrap();
+        let json: String = database
+            .connection()
+            .query_row(
+                "SELECT profile_json FROM suplex_task_sessions WHERE id = ?1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&json).unwrap()
+    }
+
+    /// A freshly reserved Worker already has a profile snapshot. That snapshot
+    /// is not an account: the launch selects the project's named login, never
+    /// the System login the project excludes.
+    #[tokio::test]
+    async fn a_reserved_cascading_worker_launches_on_the_projects_named_login() {
+        let (base, database_path, task_id, home, worker) =
+            reserved_cascade_worker(&["inst_named"], &[]);
+        let reserved = worker.profile.clone().unwrap();
+        assert!(reserved.is_cascading());
+        assert!(!reserved.has_bound_account());
+        let turn = {
+            let database = SuplexDatabase::open(&database_path, OpenMode::ReadOnly).unwrap();
+            root_session_store::pending_turns(&database, &worker.id)
+                .unwrap()
+                .remove(0)
+        };
+        let codex = recording_codex(&base);
+        let environment = HashMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
+        let launched =
+            recover_prepared_worker(&database_path, &base, &task_id, Some(&codex), &environment)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(launched.admission_observed);
+        wait_for_exit(&database_path, &worker.id, &turn.id).await;
+        let bound = stored_session_profile(&database_path, &worker.id);
+        assert!(bound.has_bound_account());
+        assert_eq!(bound.provider_instance_id(), Some("inst_named"));
+        assert_eq!(
+            bound.instance_home_directory(),
+            Some(home.to_string_lossy().as_ref())
+        );
+        assert_eq!(codex_homes(&base), vec![home.to_string_lossy().into_owned()]);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// After its account is selected, the delegate session stays compatible
+    /// with the task's profile, so the next assignment of the role reuses the
+    /// session and its account instead of starting another session.
+    #[tokio::test]
+    async fn a_bound_cascading_delegate_takes_the_next_assignment_of_its_role() {
+        let (base, database_path, task_id, _home, worker) =
+            reserved_cascade_worker(&["inst_named"], &[]);
+        let turn = {
+            let database = SuplexDatabase::open(&database_path, OpenMode::ReadOnly).unwrap();
+            root_session_store::pending_turns(&database, &worker.id)
+                .unwrap()
+                .remove(0)
+        };
+        let codex = recording_codex(&base);
+        let environment = HashMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
+        recover_prepared_worker(&database_path, &base, &task_id, Some(&codex), &environment)
+            .await
+            .unwrap()
+            .unwrap();
+        wait_for_exit(&database_path, &worker.id, &turn.id).await;
+        let bound = stored_session_profile(&database_path, &worker.id);
+        assert!(bound.has_bound_account());
+        let mut database = SuplexDatabase::open(&database_path, OpenMode::ReadWrite).unwrap();
+        database
+            .connection()
+            .execute(
+                "UPDATE suplex_task_turns SET status = 'completed' WHERE task_id = ?1",
+                [&task_id],
+            )
+            .unwrap();
+        let root = root_session_store::current_root(&database, &task_id)
+            .unwrap()
+            .unwrap();
+        let next = root_session_store::launch_standard_worker(
+            &mut database,
+            &root,
+            "Repair the fixture",
+            "Worker prompt",
+            Some(&serde_json::json!({"kind":"worker","purpose":"implementation"})),
+            Utc::now(),
+        )
+        .unwrap();
+        assert_eq!(next.id, worker.id);
+        let workers: i64 = database
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM suplex_task_sessions WHERE task_id = ?1 AND kind = 'worker'",
+                [&task_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(workers, 1);
+        drop(database);
+        assert_eq!(stored_session_profile(&database_path, &worker.id), bound);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Adds a second allowed named Codex login after `inst_named` in stack order.
+    fn add_second_login(database_path: &Path, task_id: &str) -> PathBuf {
+        let database = SuplexDatabase::open(database_path, OpenMode::ReadWrite).unwrap();
+        let home = database_path.parent().unwrap().join("second-home");
+        fs::create_dir_all(&home).unwrap();
+        let time = rfc3339_millis(Utc::now());
+        database.connection().execute(
+            "INSERT INTO suplex_provider_instances (id, provider, label, home_directory, sort_order, created_at, updated_at) VALUES ('inst_second', 'codex', 'Second', ?1, 20, ?2, ?2)",
+            rusqlite::params![home.to_string_lossy(), time],
+        ).unwrap();
+        database.connection().execute(
+            "UPDATE suplex_tasks SET configuration_json = json_set(configuration_json, '$.providerPolicy.allowedInstanceIds', json('[\"inst_named\",\"inst_second\"]')) WHERE id = ?1",
+            [task_id],
+        ).unwrap();
+        home
+    }
+
+    fn bind(database_path: &Path, task_id: &str, worker: &SessionRow) -> DatabaseResult<TaskProfile> {
+        let mut database = SuplexDatabase::open(database_path, OpenMode::ReadWrite).unwrap();
+        let rows = root_session_store::root_observation_rows(&database, task_id).unwrap();
+        let profile = worker.profile.clone().unwrap();
+        super::super::cascade::resolve_initial_session_account(
+            &mut database,
+            &rows,
+            worker,
+            &profile,
+            Utc::now(),
+        )
+    }
+
+    /// A login deletion that commits while a first launch selects an account wins: the launch
+    /// waits for it, then chooses among the remaining logins and never binds the deleted one.
+    #[test]
+    fn a_login_deleted_during_a_first_launch_is_never_bound() {
+        let (base, database_path, task_id, _home, worker) =
+            reserved_cascade_worker(&["inst_named"], &[]);
+        add_second_login(&database_path, &task_id);
+        // The deletion is in progress: its write transaction holds the database.
+        let deleting = SuplexDatabase::open(&database_path, OpenMode::ReadWrite).unwrap();
+        deleting
+            .connection()
+            .execute_batch("BEGIN IMMEDIATE; DELETE FROM suplex_provider_instances WHERE id = 'inst_named';")
+            .unwrap();
+        let launch = {
+            let database_path = database_path.clone();
+            let task_id = task_id.clone();
+            let worker = worker.clone();
+            std::thread::spawn(move || {
+                bind(&database_path, &task_id, &worker).map_err(|error| error.to_string())
+            })
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        deleting.connection().execute_batch("COMMIT;").unwrap();
+        let bound = launch.join().unwrap().unwrap();
+        assert_eq!(bound.provider_instance_id(), Some("inst_second"));
+        let stored = stored_session_profile(&database_path, &worker.id);
+        assert_eq!(stored.provider_instance_id(), Some("inst_second"));
+        drop(deleting);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A first launch that binds a login before its deletion keeps it: deletion refuses while
+    /// the open task uses the login and keeps its home. A competing launch of the same session
+    /// reuses the binding.
+    #[test]
+    fn a_bound_login_survives_a_later_deletion_and_a_competing_launch() {
+        let (base, database_path, task_id, home, worker) =
+            reserved_cascade_worker(&["inst_named"], &[]);
+        add_second_login(&database_path, &task_id);
+        let bound = bind(&database_path, &task_id, &worker).unwrap();
+        assert_eq!(bound.provider_instance_id(), Some("inst_named"));
+        // A competing first launch read the unbound snapshot; it reuses the binding.
+        let again = bind(&database_path, &task_id, &worker).unwrap();
+        assert_eq!(again, bound);
+        let mut database = SuplexDatabase::open(&database_path, OpenMode::ReadWrite).unwrap();
+        let refused = crate::profiles::provider_instances::delete(
+            &mut database,
+            "user_development",
+            "inst_named",
+        )
+        .unwrap_err();
+        assert!(refused.to_string().contains("An open task uses this login"), "{refused}");
+        assert!(home.is_dir());
+        assert_eq!(
+            stored_session_profile(&database_path, &worker.id).provider_instance_id(),
+            Some("inst_named")
+        );
+        drop(database);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// No allowed login for the provider refuses the launch. It never falls
+    /// back to the System login.
+    #[tokio::test]
+    async fn an_empty_eligible_pool_refuses_the_launch_instead_of_using_the_system_login() {
+        let (base, database_path, task_id, _home, worker) =
+            reserved_cascade_worker(&[], &["claude-code"]);
+        let codex = recording_codex(&base);
+        let environment = HashMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
+        let refused =
+            recover_prepared_worker(&database_path, &base, &task_id, Some(&codex), &environment)
+                .await
+                .unwrap_err();
+        assert!(
+            refused.to_string().contains("This project allows no Codex"),
+            "{refused}"
+        );
+        assert!(codex_homes(&base).is_empty());
+        assert!(!stored_session_profile(&database_path, &worker.id).has_bound_account());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// The Worker turn was prompted and stopped at a rate limit.
+    fn rate_limited_worker_turn(database_path: &Path, worker: &SessionRow) -> TurnRow {
+        let database = SuplexDatabase::open(database_path, OpenMode::ReadWrite).unwrap();
+        let turn = root_session_store::pending_turns(&database, &worker.id)
+            .unwrap()
+            .remove(0);
+        database
+            .connection()
+            .execute(
+                "UPDATE suplex_task_turns SET status = 'prompted', prompted_at = ?1 WHERE id = ?2",
+                rusqlite::params![rfc3339_millis(Utc::now()), turn.id],
+            )
+            .unwrap();
+        root_session_store::pending_turns(&database, &worker.id)
+            .unwrap()
+            .remove(0)
+    }
+
+    const LIMITED: &str = r#"{"state":"error","native":{},"reason":"native_error","text":"5-hour limit reached"}"#;
+
+    fn retry_after_rate_limit(
+        database_path: &Path,
+        worker: &SessionRow,
+        turn: &TurnRow,
+        resets_at: DateTime<Utc>,
+    ) -> super::super::cascade::RateLimitOutcome {
+        let mut database = SuplexDatabase::open(database_path, OpenMode::ReadWrite).unwrap();
+        let profile = worker.profile.clone().unwrap();
+        let outcome = super::super::cascade::handle_rate_limit(
+            &mut database,
+            super::super::cascade::RateLimitContext {
+                session: worker,
+                turn,
+                profile: &profile,
+                terminal_observation_json: Some(LIMITED),
+                now: Utc::now(),
+            },
+            "5-hour limit reached".into(),
+            Some(resets_at),
+        )
+        .unwrap();
+        crate::profiles::provider_usage::HOST.clear_rate_limit(
+            &crate::profiles::connection_cache::ConnectionKey {
+                provider: profile.provider,
+                home_directory: profile.instance_home_directory().map(str::to_owned),
+            },
+        );
+        outcome
+    }
+
+    fn dispatched_turns(database_path: &Path, session_id: &str) -> i64 {
+        let database = SuplexDatabase::open(database_path, OpenMode::ReadOnly).unwrap();
+        database
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM suplex_task_turns WHERE session_id = ?1 AND dispatch_attempt_json IS NOT NULL",
+                [session_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// The retry deadline is durable: host sweeps reschedule `wake_at` and a
+    /// host restart reopens the database, but no retry dispatches before the
+    /// reset. After the reset, one sweep dispatches exactly one retry.
+    #[tokio::test]
+    async fn a_quota_retry_waits_for_its_reset_across_sweeps_and_restart() {
+        let (base, database_path, task_id, home, worker) =
+            reserved_cascade_worker(&["inst_named"], &[]);
+        let limited = rate_limited_worker_turn(&database_path, &worker);
+        let reset = Utc::now() + chrono::Duration::minutes(30);
+        let outcome = retry_after_rate_limit(&database_path, &worker, &limited, reset);
+        let super::super::cascade::RateLimitOutcome::ScheduledRetry { wake_at } = outcome else {
+            panic!("expected a scheduled retry, got {outcome:?}");
+        };
+        let retry = {
+            let database = SuplexDatabase::open(&database_path, OpenMode::ReadOnly).unwrap();
+            let pending = root_session_store::pending_turns(&database, &worker.id).unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_ne!(pending[0].id, limited.id);
+            assert_eq!(
+                super::super::cascade::turn_not_before(&database, &pending[0].id).unwrap(),
+                Some(DateTime::parse_from_rfc3339(&rfc3339_millis(wake_at)).unwrap().with_timezone(&Utc))
+            );
+            pending.into_iter().next().unwrap()
+        };
+        let codex = recording_codex(&base);
+        let environment = HashMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
+        for _restart in 0..2 {
+            // Each sweep opens the database again, as the host does after a restart.
+            sweep_task(&database_path, &base, &task_id, Some(&codex), &environment)
+                .await
+                .unwrap();
+            let database = SuplexDatabase::open(&database_path, OpenMode::ReadOnly).unwrap();
+            let control = root_session_store::task_control(&database, &task_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(control.status, TaskStatus::Active);
+            // The sweep moved `wake_at` well before the reset.
+            let wake = DateTime::parse_from_rfc3339(control.wake_at.as_deref().unwrap()).unwrap();
+            assert!(wake < reset);
+            let notice: String = database
+                .connection()
+                .query_row(
+                    "SELECT json_extract(dispatch_notice_json, '$.kind') FROM suplex_task_controls WHERE task_id = ?1",
+                    [&task_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(notice, "quota_wait");
+            drop(database);
+            assert_eq!(dispatched_turns(&database_path, &worker.id), 0);
+            assert!(codex_homes(&base).is_empty());
+        }
+        // The reset time passes.
+        SuplexDatabase::open(&database_path, OpenMode::ReadWrite)
+            .unwrap()
+            .connection()
+            .execute(
+                "UPDATE suplex_task_turns SET not_before = ?1 WHERE id = ?2",
+                rusqlite::params![rfc3339_millis(Utc::now() - chrono::Duration::seconds(1)), retry.id],
+            )
+            .unwrap();
+        sweep_task(&database_path, &base, &task_id, Some(&codex), &environment)
+            .await
+            .unwrap();
+        assert_eq!(dispatched_turns(&database_path, &worker.id), 1);
+        wait_for_exit(&database_path, &worker.id, &retry.id).await;
+        // The retry ran once on the Worker's named login. The Coordinator may
+        // run next on its own System login to read the Worker result.
+        let named = home.to_string_lossy().into_owned();
+        assert_eq!(
+            codex_homes(&base).iter().filter(|seen| **seen == named).count(),
+            1
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// The retry transaction rechecks ownership: a cancelled task, a retired
+    /// or replaced session, a stale generation, and another open turn each
+    /// leave the task as it is and enqueue nothing.
+    #[test]
+    fn a_quota_retry_never_reactivates_cancelled_or_replaced_work() {
+        type Change = fn(&SuplexDatabase, &str, &SessionRow);
+        let cases: [(&str, Change, bool); 5] = [
+            ("cancelled task", |database, task_id, _| {
+                database.connection().execute("UPDATE suplex_task_controls SET status = 'cancelled' WHERE task_id = ?1", [task_id]).unwrap();
+            }, false),
+            ("archived task", |database, task_id, _| {
+                database.connection().execute("UPDATE suplex_tasks SET archived_at = '2026-12-01T00:00:00.000Z' WHERE id = ?1", [task_id]).unwrap();
+            }, true),
+            ("retired session", |database, _, worker| {
+                database.connection().execute("UPDATE suplex_task_sessions SET is_current = 0 WHERE id = ?1", [&worker.id]).unwrap();
+            }, true),
+            ("replaced session", |database, _, worker| {
+                database.connection().execute("UPDATE suplex_task_sessions SET lifecycle = 'cancelled', is_current = 0 WHERE id = ?1", [&worker.id]).unwrap();
+            }, true),
+            ("stale generation", |database, _, worker| {
+                database.connection().execute("UPDATE suplex_task_sessions SET generation = generation + 1 WHERE id = ?1", [&worker.id]).unwrap();
+            }, true),
+        ];
+        for (name, change, active_after) in cases {
+            let (base, database_path, task_id, _home, worker) =
+                reserved_cascade_worker(&["inst_named"], &[]);
+            let limited = rate_limited_worker_turn(&database_path, &worker);
+            change(
+                &SuplexDatabase::open(&database_path, OpenMode::ReadWrite).unwrap(),
+                &task_id,
+                &worker,
+            );
+            let outcome = retry_after_rate_limit(
+                &database_path,
+                &worker,
+                &limited,
+                Utc::now() + chrono::Duration::minutes(30),
+            );
+            assert_eq!(outcome, super::super::cascade::RateLimitOutcome::Superseded, "{name}");
+            let database = SuplexDatabase::open(&database_path, OpenMode::ReadOnly).unwrap();
+            let (turns, not_before, status): (i64, i64, String) = database
+                .connection()
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM suplex_task_turns WHERE session_id = ?1), (SELECT COUNT(*) FROM suplex_task_turns WHERE not_before IS NOT NULL), (SELECT status FROM suplex_task_controls WHERE task_id = ?2)",
+                    rusqlite::params![worker.id, task_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!((turns, not_before), (1, 0), "{name}");
+            assert_eq!(status == "active", active_after, "{name}");
+            drop(database);
+            fs::remove_dir_all(base).unwrap();
+        }
+
+        // Another open turn on the session owns the work.
+        let (base, database_path, _task_id, _home, worker) =
+            reserved_cascade_worker(&["inst_named"], &[]);
+        let limited = rate_limited_worker_turn(&database_path, &worker);
+        {
+            let mut database = SuplexDatabase::open(&database_path, OpenMode::ReadWrite).unwrap();
+            let time = rfc3339_millis(Utc::now());
+            let id = super::super::persistence::new_turn_id(Utc::now()).unwrap();
+            database
+                .transaction(true, |database| {
+                    root_session_store::insert_pending_turn(
+                        database,
+                        &root_session_store::NewTurn {
+                            id: &id,
+                            task_id: &worker.task_id,
+                            session_id: &worker.id,
+                            generation: worker.generation,
+                            assignment_hash: worker.assignment_hash.as_deref(),
+                            prompt: "Another assignment",
+                            workflow_input: None,
+                        },
+                        &time,
+                    )
+                })
+                .unwrap();
+        }
+        let outcome = retry_after_rate_limit(
+            &database_path,
+            &worker,
+            &limited,
+            Utc::now() + chrono::Duration::minutes(30),
+        );
+        assert_eq!(outcome, super::super::cascade::RateLimitOutcome::Superseded);
+        fs::remove_dir_all(base).unwrap();
+    }
 }

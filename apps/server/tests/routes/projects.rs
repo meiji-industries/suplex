@@ -602,6 +602,7 @@ mod tests {
                     reasoning_level: "medium".to_owned(),
                     service_tier: "default".to_owned(),
                     provider_instance_id: None,
+                    account_mode: None,
                 };
                 let id = crate::profiles::agent_profiles::create(database, &admin.user.id, &input, now).unwrap().id;
                 let slot = if role == "root" {

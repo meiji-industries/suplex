@@ -5,6 +5,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import type { ApiModel } from "../shell/view-shared.js";
 import {
   InternalAgentDialog,
+  type AgentAccountOption,
   type AgentProviderOption,
 } from "../features/admin/internal-agent-editor-dialog.js";
 
@@ -37,17 +38,30 @@ const providerOptions = [
     id: "provider:claude-code",
     label: "Claude Code",
     provider: "claude-code",
-    providerInstanceId: null,
-    status: "configured",
-  },
-  {
-    id: "instance:claude-acme",
-    label: "claude-acme",
-    provider: "claude-code",
-    providerInstanceId: "claude-acme",
     status: "configured",
   },
 ] satisfies AgentProviderOption[];
+
+const accountOptions = [
+  {
+    id: "cascade",
+    label: "All accounts",
+    accountMode: "cascade",
+    providerInstanceId: null,
+  },
+  {
+    id: "single:system",
+    label: "System login",
+    accountMode: "single",
+    providerInstanceId: null,
+  },
+  {
+    id: "single:claude-acme",
+    label: "claude-acme",
+    accountMode: "single",
+    providerInstanceId: "claude-acme",
+  },
+] satisfies AgentAccountOption[];
 
 afterEach(async () => {
   await act(async () => {
@@ -69,9 +83,11 @@ test("Model picker searches model fields and accepts an unlisted model", async (
       agentProvider="claude-code"
       agentReasoning="medium"
       agentPriority="default"
+      agentAccountMode="cascade"
       agentInstanceId={null}
       models={models}
       providerOptions={providerOptions}
+      accountOptions={accountOptions}
       onOpenChange={vi.fn()}
       onAgentNameChange={vi.fn()}
       onAgentRoleChange={vi.fn()}
@@ -83,6 +99,7 @@ test("Model picker searches model fields and accepts an unlisted model", async (
       onAgentProviderChange={vi.fn()}
       onAgentReasoningChange={vi.fn()}
       onAgentPriorityChange={vi.fn()}
+      onAgentAccountModeChange={vi.fn()}
       onAgentInstanceIdChange={vi.fn()}
       onSave={async () => undefined}
     />;
@@ -158,9 +175,11 @@ test("Model picker preserves a custom model when the catalog changes", async () 
         agentProvider="claude-code"
         agentReasoning="high"
         agentPriority="priority"
+        agentAccountMode="cascade"
         agentInstanceId={null}
         models={availableModels}
         providerOptions={providerOptions}
+        accountOptions={accountOptions}
         onOpenChange={vi.fn()}
         onAgentNameChange={vi.fn()}
         onAgentRoleChange={vi.fn()}
@@ -169,6 +188,7 @@ test("Model picker preserves a custom model when the catalog changes", async () 
         onAgentProviderChange={vi.fn()}
         onAgentReasoningChange={vi.fn()}
         onAgentPriorityChange={vi.fn()}
+        onAgentAccountModeChange={vi.fn()}
         onAgentInstanceIdChange={vi.fn()}
         onSave={async () => undefined}
       />,
@@ -184,8 +204,8 @@ test("Model picker preserves a custom model when the catalog changes", async () 
   expect(document.body.querySelector<HTMLButtonElement>("#agent-reasoning")?.textContent).toContain("High");
 });
 
-test("Provider lists and selects a company-scoped instance", async () => {
-  const onAgentProviderChange = vi.fn();
+test("Account selector defaults to cascade and selects a single company account", async () => {
+  const onAgentAccountModeChange = vi.fn();
   const onAgentInstanceIdChange = vi.fn();
   const container = document.createElement("div");
   document.body.append(container);
@@ -202,27 +222,31 @@ test("Provider lists and selects a company-scoped instance", async () => {
         agentProvider="claude-code"
         agentReasoning="medium"
         agentPriority="default"
+        agentAccountMode="cascade"
         agentInstanceId={null}
         models={models}
         providerOptions={providerOptions}
+        accountOptions={accountOptions}
         onOpenChange={vi.fn()}
         onAgentNameChange={vi.fn()}
         onAgentRoleChange={vi.fn()}
         onAgentAvatarSeedChange={vi.fn()}
         onAgentModelChange={vi.fn()}
-        onAgentProviderChange={onAgentProviderChange}
+        onAgentProviderChange={vi.fn()}
         onAgentReasoningChange={vi.fn()}
         onAgentPriorityChange={vi.fn()}
+        onAgentAccountModeChange={onAgentAccountModeChange}
         onAgentInstanceIdChange={onAgentInstanceIdChange}
         onSave={async () => undefined}
       />,
     );
   });
 
-  const provider = document.body.querySelector<HTMLButtonElement>("#agent-provider");
-  expect(provider).not.toBeNull();
+  const account = document.body.querySelector<HTMLButtonElement>("#agent-account");
+  expect(account).not.toBeNull();
+  expect(account?.textContent).toContain("All accounts");
   await act(async () => {
-    provider!.click();
+    account!.click();
   });
 
   const instance = Array.from(document.body.querySelectorAll<HTMLElement>('[data-slot="select-item"]')).find(
@@ -233,6 +257,6 @@ test("Provider lists and selects a company-scoped instance", async () => {
     instance!.click();
   });
 
-  expect(onAgentProviderChange).toHaveBeenCalledWith("claude-code");
+  expect(onAgentAccountModeChange).toHaveBeenCalledWith("single");
   expect(onAgentInstanceIdChange).toHaveBeenCalledWith("claude-acme");
 });

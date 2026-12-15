@@ -8,7 +8,9 @@ export const TaskSessionKindSchema = z.enum(["root", "worker"]);
 
 export const TaskTurnStatusSchema = z.enum(["pending_prompt", "prompted", "unknown", "completed", "cancelled"]);
 
-export const TaskProfileFieldsSchema = z.object({ profileId: z.string().min(1), provider: HarnessKindSchema, model: z.string().min(1), reasoningLevel: z.enum(["low", "medium", "high", "xhigh", "max"]), serviceTier: z.enum(["default", "priority"]), providerInstanceId: z.string().nullable().optional(), instanceHomeDirectory: z.string().nullable().optional() }).strict();
+export const ProviderAccountModeSchema = z.enum(["cascade", "single"]);
+
+export const TaskProfileFieldsSchema = z.object({ profileId: z.string().min(1), provider: HarnessKindSchema, model: z.string().min(1), reasoningLevel: z.enum(["low", "medium", "high", "xhigh", "max"]), serviceTier: z.enum(["default", "priority"]), providerInstanceId: z.string().nullable().optional(), instanceHomeDirectory: z.string().nullable().optional(), accountMode: ProviderAccountModeSchema.optional(), accountBound: z.boolean().optional() }).strict();
 
 export const WorktreeReferenceSchema = z.object({
   path: z.string().min(1), branch: z.string().min(1), baseSha: z.string().min(1), headSha: z.string().min(1), dirty: z.boolean(),

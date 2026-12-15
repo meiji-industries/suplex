@@ -85,7 +85,8 @@ export function ProjectDetails({ projectId }: { projectId: string }): ReactEleme
   const [agents, setAgents] = useState<ApiProfile[]>([]);
   const [profileError, setProfileError] = useState("");
   const [profilesLoading, setProfilesLoading] = useState(false);
-  const [providerInstances, setProviderInstances] = useState<ProjectProviderInstance[]>([]);
+  // Null until a read succeeds: unknown named logins are not the same as none.
+  const [providerInstances, setProviderInstances] = useState<ProjectProviderInstance[] | null>(null);
   const [providerInstanceError, setProviderInstanceError] = useState("");
   const [providerInstancesLoading, setProviderInstancesLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
@@ -120,7 +121,7 @@ export function ProjectDetails({ projectId }: { projectId: string }): ReactEleme
       const result = await readJsonUnchecked<{ instances: ProjectProviderInstance[] }>(`/api/projects/${encodeURIComponent(projectId)}/provider-instances`);
       if (generation === loadToken.current) setProviderInstances(result.instances);
     } catch {
-      if (generation === loadToken.current) setProviderInstanceError("Unable to load named provider logins");
+      if (generation === loadToken.current) { setProviderInstances(null); setProviderInstanceError("Unable to load named provider logins"); }
     } finally {
       if (generation === loadToken.current) setProviderInstancesLoading(false);
     }
@@ -135,7 +136,7 @@ export function ProjectDetails({ projectId }: { projectId: string }): ReactEleme
     setProject(undefined);
     setAgents([]);
     setProfileError("");
-    setProviderInstances([]);
+    setProviderInstances(null);
     setProviderInstanceError("");
     setLoadError("");
     setLoading(true);
@@ -198,7 +199,7 @@ export function ProjectDetails({ projectId }: { projectId: string }): ReactEleme
   const saveAgents = async (): Promise<void> => {
     if (!agentSettings) return;
     const submitted = agentSettings.draft;
-    const findings = agentsDraftFindings(submitted, agents);
+    const findings = agentsDraftFindings(submitted, agents, providerInstances);
     if (findings.length > 0) {
       setAgentSettings((current) => current ? { ...current, status: { kind: "failed", message: "Select allowed default agents", findings } } : current);
       return;
@@ -305,10 +306,11 @@ export function ProjectDetails({ projectId }: { projectId: string }): ReactEleme
   if (loading || companyLoading) return <ProjectDetailsLayout projectId={projectId} companyId={companyId} title="Project details" active={section} onSectionChange={selectSection}><LoadingState /></ProjectDetailsLayout>;
   if (loadError || !project || !general || !agentSettings || !execution || !delivery || !connections) return <ProjectDetailsLayout projectId={projectId} companyId={companyId} title="Project details" active={section} onSectionChange={selectSection}><SettingsContent><Alert variant="destructive"><AlertDescription>{loadError || "Project not found"}</AlertDescription></Alert></SettingsContent></ProjectDetailsLayout>;
 
-  const credentialLabel = (agent: ApiProfile): string => agent.providerInstanceId ? providerInstances.find((instance) => instance.id === agent.providerInstanceId)?.label ?? "Dedicated login" : `${providerLabel(agent.provider)} system login`;
+  const credentialLabel = (agent: ApiProfile): string => agent.providerInstanceId ? (providerInstances ?? []).find((instance) => instance.id === agent.providerInstanceId)?.label ?? "Dedicated login" : `${providerLabel(agent.provider)} system login`;
   const generalDirty = Object.keys(generalProjectPatch(general.saved, general.draft)).length > 0;
   const agentsDirty = Object.keys(agentsProjectPatch(agentSettings.saved, agentSettings.draft)).length > 0;
-  const agentFindings = agentsDraftFindings(agentSettings.draft, agents);
+  // While the named logins are unknown, cascading agents stay allowed and the server enforces the policy.
+  const agentFindings = agentsDraftFindings(agentSettings.draft, agents, providerInstances);
   const executionDirty = Object.keys(executionProjectPatch(execution.saved, execution.draft, project.repositorySettings)).length > 0;
   const deliveryDirty = Object.keys(deliveryProjectPatch(delivery.saved, delivery.draft)).length > 0;
   const connectionsDirty = !same(connections.saved, connections.draft);
@@ -344,10 +346,10 @@ export function ProjectDetails({ projectId }: { projectId: string }): ReactEleme
           {(["rootProfileId", "altProfileId", "workerProfileId"] as const).map((key) => {
             const role = key === "workerProfileId" ? "worker" : "root";
             const selected = agents.find((agent) => agent.role === role && agent.id === agentSettings.draft[key]);
-            const options = agents.filter((agent) => agent.role === role && (agent.id === agentSettings.draft[key] || isProfileAllowed(agentSettings.draft.providerPolicy, agent)));
+            const options = agents.filter((agent) => agent.role === role && (agent.id === agentSettings.draft[key] || isProfileAllowed(agentSettings.draft.providerPolicy, agent, providerInstances)));
             const findings = [...fieldFindings(agentSettings.status, key), ...agentFindings.filter((finding) => finding.field === key)];
             const id = `project-${key}`;
-            return <SettingRow key={key} label={`${key === "altProfileId" ? "Alt Coordinator" : role === "root" ? "Coordinator" : "Worker"} default`} htmlFor={id}><div className="w-full sm:w-80"><Select disabled={agentSettings.status.kind === "saving"} value={agentSettings.draft[key] || null} onValueChange={(value) => { if (value) updateAgents(key, value); }}><SelectTrigger id={id} aria-invalid={findings.length > 0}><SelectValue placeholder="None">{selected ? <span className="flex items-center gap-2"><EntityAvatar kind="agent" id={selected.id} name={selected.name} seed={selected.avatarSeed} />{selected.name}</span> : "None"}</SelectValue></SelectTrigger><SelectContent>{options.map((agent) => <SelectItem key={agent.id} value={agent.id} disabled={!isProfileAllowed(agentSettings.draft.providerPolicy, agent)}><span className="flex items-center gap-2"><EntityAvatar kind="agent" id={agent.id} name={agent.name} seed={agent.avatarSeed} />{agent.name}<span className="text-xs text-muted-foreground">{credentialLabel(agent)}</span></span></SelectItem>)}</SelectContent></Select><FieldError errors={findings} /></div></SettingRow>;
+            return <SettingRow key={key} label={`${key === "altProfileId" ? "Alt Coordinator" : role === "root" ? "Coordinator" : "Worker"} default`} htmlFor={id}><div className="w-full sm:w-80"><Select disabled={agentSettings.status.kind === "saving"} value={agentSettings.draft[key] || null} onValueChange={(value) => { if (value) updateAgents(key, value); }}><SelectTrigger id={id} aria-invalid={findings.length > 0}><SelectValue placeholder="None">{selected ? <span className="flex items-center gap-2"><EntityAvatar kind="agent" id={selected.id} name={selected.name} seed={selected.avatarSeed} />{selected.name}</span> : "None"}</SelectValue></SelectTrigger><SelectContent>{options.map((agent) => <SelectItem key={agent.id} value={agent.id} disabled={!isProfileAllowed(agentSettings.draft.providerPolicy, agent, providerInstances)}><span className="flex items-center gap-2"><EntityAvatar kind="agent" id={agent.id} name={agent.name} seed={agent.avatarSeed} />{agent.name}<span className="text-xs text-muted-foreground">{credentialLabel(agent)}</span></span></SelectItem>)}</SelectContent></Select><FieldError errors={findings} /></div></SettingRow>;
           })}
           {agents.length === 0 ? <SettingRow label="Agent profiles" description="No agents are configured."><Button type="button" variant="outline" size="sm" nativeButton={false} render={<a href={withCompany("/admin/agents", project.companyId)} />}>Add an agent</Button></SettingRow> : null}
         </SettingsSection>
@@ -359,8 +361,8 @@ export function ProjectDetails({ projectId }: { projectId: string }): ReactEleme
           </> : null}
           {providerInstancesLoading ? <SettingRow label="Named provider logins" description="Checking configured logins…"><Spinner /></SettingRow> : null}
           {providerInstanceError ? <SettingRow label="Named provider logins" description={providerInstanceError}><Button type="button" variant="outline" size="sm" onClick={() => void loadProviderInstances(loadToken.current)}>Retry</Button></SettingRow> : null}
-          {!providerInstancesLoading && !providerInstanceError && providerInstances.length === 0 ? <SettingRow label="Named provider logins" description="No named provider logins are configured."><span className="text-xs text-muted-foreground">None</span></SettingRow> : null}
-          {!providerInstancesLoading && !providerInstanceError ? providerInstances.map((instance) => agentSettings.draft.providerPolicy
+          {!providerInstancesLoading && !providerInstanceError && providerInstances?.length === 0 ? <SettingRow label="Named provider logins" description="No named provider logins are configured."><span className="text-xs text-muted-foreground">None</span></SettingRow> : null}
+          {!providerInstancesLoading && !providerInstanceError ? (providerInstances ?? []).map((instance) => agentSettings.draft.providerPolicy
             ? <SettingRow key={instance.id} label={instance.label} description={`${providerLabel(instance.provider)} dedicated login`} htmlFor={`project-login-${instance.id}`}><Checkbox id={`project-login-${instance.id}`} disabled={agentSettings.status.kind === "saving"} checked={agentSettings.draft.providerPolicy.allowedInstanceIds.includes(instance.id)} onCheckedChange={(checked) => { const policy = agentSettings.draft.providerPolicy; if (policy) updateAgents("providerPolicy", { ...policy, allowedInstanceIds: checked ? [...policy.allowedInstanceIds, instance.id] : policy.allowedInstanceIds.filter((value) => value !== instance.id) }); }} /></SettingRow>
             : <SettingRow key={instance.id} label={instance.label} description={`${providerLabel(instance.provider)}. Restrictions are off.`}><span className="text-xs text-muted-foreground">Allowed</span></SettingRow>) : null}
         </SettingsSection>

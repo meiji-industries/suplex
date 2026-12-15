@@ -1,6 +1,7 @@
 import { updateTask, createTask } from "./lib/task-api.js";
 import { useEffect, useRef, useState, type ReactElement } from "react";
 import { isProfileAllowed } from "../projects/lib/provider-policy.js";
+import { useProjectProviderInstances } from "../projects/lib/use-project-provider-instances.js";
 import { TriangleAlert, ChevronDown, CirclePlus, FileText, FolderKanban, GitPullRequest, Inbox, Mic, Square, Play, X } from "lucide-react";
 import { TaskImageInputSchema, type Task, type TaskInput } from "../../contracts/tasks.js";
 import { ADVISOR_DEFAULT_LABELS, ADVISOR_LABELS, workflowDefinition } from "./workflow-presentation.js";
@@ -249,17 +250,19 @@ export function NewTaskDialog({ open, onOpenChange, companyId, onCreated, initia
     finally { if (imageRead.current.generation === generation) { imageRead.current.pending = false; setReadingImages(false); } }
   };
   const project = projects.find(project => project.id === projectId);
-  const eligibleProfiles = profiles.filter(profile => isProfileAllowed(editTask ? editTask.configuration.providerPolicy : project?.providerPolicy, profile));
+  const providerInstances = useProjectProviderInstances(editTask ? editTask.projectId : projectId, open);
+  const eligibleProfiles = profiles.filter(profile => isProfileAllowed(editTask ? editTask.configuration.providerPolicy : project?.providerPolicy, profile, providerInstances.instances));
   const repositoryConnection = editTask ? editTask.configuration.integration?.repository : project?.integration?.repository;
   const unsupportedTarget = !supportsDeliveryTarget(repositoryConnection, deliveryTarget);
   useEffect(() => { if (!repair && !supportsDeliveryTarget(repositoryConnection, deliveryTarget)) setDeliveryTarget("pull_request_draft"); }, [repair, repositoryConnection, deliveryTarget]);
   useEffect(() => {
-    if (editing || !open || !settingsLoaded || !project?.providerPolicy) return;
-    const allowed = (id: string) => profiles.some(profile => profile.id === id && isProfileAllowed(project.providerPolicy, profile));
+    // Selections stay while the named logins are unknown; the server enforces the policy.
+    if (editing || !open || !settingsLoaded || !project?.providerPolicy || providerInstances.status !== "ready") return;
+    const allowed = (id: string) => profiles.some(profile => profile.id === id && isProfileAllowed(project.providerPolicy, profile, providerInstances.instances));
     if (rootProfileId && !allowed(rootProfileId)) setRootProfileId("");
     if (workerProfileId && !allowed(workerProfileId)) setWorkerProfileId("");
     if (Object.values(advisorProfileIds).some(id => id && !allowed(id))) setAdvisorProfileIds(current => Object.fromEntries(Object.entries(current).filter(([, id]) => id && allowed(id))));
-  }, [editing, open, settingsLoaded, project, profiles, rootProfileId, workerProfileId, advisorProfileIds]);
+  }, [editing, open, settingsLoaded, project, profiles, providerInstances, rootProfileId, workerProfileId, advisorProfileIds]);
   const definition = workflowDefinition(workflow);
   const availableWorkflows = workflows.filter(record => (!record.archivedAt || record.id === workflowId) && (repositoryConnection?.kind !== "bitbucket" || record.engine !== REPAIR));
   const deliveryLabel = taskDeliveryTargetOptions.find(option => option.value === deliveryTarget)?.label ?? "Selected target";

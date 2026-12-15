@@ -199,6 +199,17 @@ pub fn reorder(
     })
 }
 
+/// A session of an open, unarchived task runs on this login. Its native
+/// transcripts live in the login's home, so removing the home would strand the
+/// session. A finished, cancelled, or archived task releases the login.
+fn bound_to_open_task(database: &SuplexDatabase, id: &str) -> rusqlite::Result<bool> {
+    database.connection().query_row(
+        "SELECT EXISTS(SELECT 1 FROM suplex_task_sessions s JOIN suplex_task_controls c ON c.task_id = s.task_id JOIN suplex_tasks t ON t.id = s.task_id WHERE json_extract(s.profile_json, '$.providerInstanceId') = ?1 AND s.lifecycle <> 'cancelled' AND t.archived_at IS NULL AND c.status NOT IN ('cancelled','delivered'))",
+        [id],
+        |row| row.get(0),
+    )
+}
+
 pub fn delete(database: &mut SuplexDatabase, user_id: &str, id: &str) -> Result<()> {
     require_admin(database, user_id)?;
     let instance = get(database, id)?;
@@ -211,6 +222,12 @@ pub fn delete(database: &mut SuplexDatabase, user_id: &str, id: &str) -> Result<
         if referenced {
             return Err(failure("This provider instance is used by an agent profile or project", 409));
         }
+        if bound_to_open_task(database, id)? {
+            return Err(failure(
+                "An open task uses this login. Cancel, deliver, or archive the task, then remove the login",
+                409,
+            ));
+        }
         database
             .connection()
             .execute("DELETE FROM suplex_provider_instances WHERE id = ?1", [id])?;
@@ -219,5 +236,53 @@ pub fn delete(database: &mut SuplexDatabase, user_id: &str, id: &str) -> Result<
     match std::fs::remove_dir_all(instance["homeDirectory"].as_str().unwrap_or_default()) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::database::OpenMode;
+
+    #[test]
+    fn a_login_bound_to_an_open_task_keeps_its_home_until_the_task_releases_it() {
+        let dir =
+            std::env::temp_dir().join(format!("suplex-instance-delete-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut database =
+            SuplexDatabase::open(&dir.join("suplex.sqlite"), OpenMode::Migrate).unwrap();
+        let time = now_millis_rfc3339();
+        let connection = database.connection();
+        connection.execute("INSERT INTO suplex_users (id, display_name, username, role, status, created_at, updated_at, identity_version) VALUES ('u', 'U', 'u', 'admin', 'active', ?1, ?1, 1)", [&time]).unwrap();
+        connection.execute("INSERT INTO suplex_companies (id,name,status,created_at) VALUES ('c','C','active',?1)", [&time]).unwrap();
+        connection.execute("INSERT INTO suplex_projects (id,company_id,name,repository_path,worktree_root,repository_identity,base_branch,setup_command,verification_command,root_profile_id,worker_profile_id,created_at,updated_at) VALUES ('p','c','P','/tmp/r','/tmp/w',NULL,'main','','','root','worker',?1,?1)", [&time]).unwrap();
+        connection.execute("INSERT INTO suplex_tasks (id,company_id,project_id,title,description,configuration_json,idempotency_key,request_hash,creator_user_id,created_at,updated_at) VALUES ('t','c','p','T','','{}','k','h','u',?1,?1)", [&time]).unwrap();
+        connection.execute("INSERT INTO suplex_task_controls (task_id,objective,delivery_target,delivery_intent_json,status,root_profile_json,worker_profile_json,workflow,advisor_profiles_json,workflow_state_json,status_changed_at,created_at,updated_at) VALUES ('t','T','local_worktree','{}','active','{}','{}','standard','{}','{}',?1,?1,?1)", [&time]).unwrap();
+        let instance = create(&mut database, "u", "claude-code", "Second account").unwrap();
+        let id = instance["id"].as_str().unwrap().to_owned();
+        let home = PathBuf::from(instance["homeDirectory"].as_str().unwrap());
+        assert!(home.is_dir());
+        let profile = json!({"profileId":"worker","provider":"claude-code","model":"opus","reasoningLevel":"high","serviceTier":"default","providerInstanceId":id,"instanceHomeDirectory":home,"accountMode":"cascade","accountBound":true});
+        database.connection().execute("INSERT INTO suplex_task_sessions (id,task_id,kind,generation,is_current,lifecycle,profile_json,created_at,updated_at) VALUES ('s','t','worker',1,1,'live',?1,?2,?2)", params![profile.to_string(), time]).unwrap();
+
+        let refused = delete(&mut database, "u", &id).unwrap_err();
+        assert!(
+            refused.to_string().contains("An open task uses this login"),
+            "{refused}"
+        );
+        assert!(home.is_dir());
+        assert!(get(&database, &id).is_ok());
+
+        // Waiting for a person still needs the login.
+        database.connection().execute("UPDATE suplex_task_controls SET status = 'waiting_human', human_question = 'Continue?', human_question_id = 'q' WHERE task_id = 't'", []).unwrap();
+        assert!(delete(&mut database, "u", &id).is_err());
+
+        // A cancelled task releases it.
+        database.connection().execute("UPDATE suplex_task_controls SET status = 'cancelled', human_question = NULL, human_question_id = NULL WHERE task_id = 't'", []).unwrap();
+        delete(&mut database, "u", &id).unwrap();
+        assert!(!home.exists());
+        assert!(get(&database, &id).is_err());
+        drop(database);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

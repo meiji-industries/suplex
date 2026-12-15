@@ -34,8 +34,7 @@ fn require_allowed_profile(
     let configuration: Value = serde_json::from_str(configuration_json)?;
     let policy: Option<ProjectProviderPolicy> =
         serde_json::from_value(configuration["providerPolicy"].clone())?;
-    if !crate::profiles::agent_profiles::allowed_profile_in_db(database, policy.as_ref(), profile)
-    {
+    if !crate::profiles::agent_profiles::allowed_profile(database, policy.as_ref(), profile) {
         return refuse("Select an agent with a provider and login allowed by this project");
     }
     Ok(())

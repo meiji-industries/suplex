@@ -62,14 +62,24 @@ Agent profiles on multi-account providers (`claude-code`, `codex`) default to
 `ProviderAccountMode::Cascade` (`All accounts`) and can also be pinned to a
 single account (`Single`). [Cascade](../../apps/server/src/coordination/cascade.rs)
 filters eligible accounts by the project's provider policy in stack order
-(System login, then named instances by `sort_order`). Account selection is
-task-sticky: when a task launches its first session for a provider, Suplex
-selects the first account that is not auth-failed, cooled down, or freshly
-observed at quota exhaustion, and binds subsequent sessions on that task and
-provider to the same account so one task never spans multiple accounts. When a
+(System login, then named instances by `sort_order`). A cascading profile is
+allowed wherever the policy allows at least one of these accounts, so task
+creation, editing, agent selection, and the web pickers accept it in a project
+that allows only named logins. Account selection is task-sticky: when a session
+first launches, Suplex selects the first account that is not auth-failed,
+cooled down, or freshly observed at quota exhaustion, writes it to the session
+snapshot with `accountBound`, and binds later sessions on that task and
+provider to the same account so one task never spans multiple accounts. A
+reserved Worker or Advisor snapshot without `accountBound` has no account yet.
+Selection never leaves the eligible pool: when the policy allows no account of
+the provider, the launch is refused instead of using the System login. When a
 turn stops with a [rate limit](../../apps/server/src/profiles/provider_quota.rs),
 Suplex records a cooldown on that account (so new tasks pick another ready
-account in stack order) and schedules an automatic retry on this task's sticky
-account via `wake_at` when the reset falls within six hours.
+account in stack order) and, when the reset falls within six hours, enqueues a
+retry turn on this task's sticky account with its reset time in the turn's
+`not_before`. Host sweeps and restarts do not dispatch that turn before then.
+The retry is enqueued only while the task is active and the session and turn
+still own the work, so cancelled or replaced work is never reactivated. A named
+login's home cannot be removed while a session of an open task uses it.
 
 [Architecture index](README.md)

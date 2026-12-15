@@ -29,7 +29,12 @@ use crate::{
     },
     projects::ProjectProviderPolicy,
     shared::time::rfc3339_millis,
-    tasks::control::{HarnessKind, ProviderAccountMode, SessionKind, SessionRow, TaskProfile, TurnRow},
+    tasks::{
+        TaskError,
+        control::{
+            HarnessKind, ProviderAccountMode, SessionKind, SessionRow, TaskProfile, TurnRow,
+        },
+    },
 };
 
 /// Maximum automatic deferred wait before escalating to a human (6 hours covers 5-hour windows).
@@ -60,6 +65,9 @@ pub enum RateLimitOutcome {
     ScheduledRetry { wake_at: DateTime<Utc> },
     /// No near-term automatic retry scheduled (e.g. weekly limit > 6h away).
     Exhausted,
+    /// The task, session, or turn no longer owns this work (cancelled, retired, or replaced),
+    /// so Suplex neither retries nor asks about it.
+    Superseded,
 }
 
 /// Inputs describing a rate-limited turn on a sticky account.
@@ -127,12 +135,15 @@ fn with_account(profile: &TaskProfile, candidate: &AccountCandidate) -> TaskProf
         provider_instance_id: Some(candidate.provider_instance_id.clone()),
         instance_home_directory: Some(candidate.home_directory.clone()),
         account_mode: Some(ProviderAccountMode::Cascade),
+        account_bound: Some(true),
         ..profile.clone()
     }
 }
 
-/// Returns the account already bound to an earlier session on the same task for `provider`,
-/// if any, so Coordinator and Worker sessions on one task stay sticky to one account.
+/// Returns the account bound to an earlier session on the same task for `provider`, if any,
+/// so Coordinator, Worker, and Advisor sessions on one task stay sticky to one account.
+/// Only a snapshot whose account Suplex selected counts: a reserved delegate snapshot that
+/// still waits for selection is not a binding.
 fn existing_task_account_for_provider(
     database: &SuplexDatabase,
     task_id: &str,
@@ -146,6 +157,7 @@ fn existing_task_account_for_provider(
         let json = row?;
         if let Ok(profile) = serde_json::from_str::<TaskProfile>(&json)
             && profile.provider == provider
+            && profile.has_bound_account()
         {
             return Ok(Some(profile.provider_instance_id().map(str::to_owned)));
         }
@@ -154,8 +166,11 @@ fn existing_task_account_for_provider(
 }
 
 /// Before dispatching the first turn of a fresh cascading session (no native session bound yet),
-/// reuses the task's existing account for this provider when present, or picks the first ready
-/// account in stack order and persists it onto `session.profile_json`.
+/// reuses the task's bound account for this provider when the project policy still allows it,
+/// or picks the first ready account in stack order and persists it onto `session.profile_json`.
+///
+/// The choice is always within the project's eligible pool. An empty pool refuses the launch:
+/// it never falls back to the System login.
 pub fn resolve_initial_session_account(
     database: &mut SuplexDatabase,
     rows: &RootObservationRows,
@@ -163,17 +178,25 @@ pub fn resolve_initial_session_account(
     profile: &TaskProfile,
     now: DateTime<Utc>,
 ) -> DatabaseResult<TaskProfile> {
-    if !profile.is_cascading() || session.native_session_id.is_some() {
+    // Pinned and legacy profiles keep their account, and a bound snapshot keeps its selection.
+    if !profile.is_cascading() || profile.has_bound_account() {
         return Ok(profile.clone());
     }
-    // If a session already has an explicit profile persisted, keep its bound account.
-    if session.profile.is_some() {
+    // A native session already lives in the account it started on.
+    if session.native_session_id.is_some() {
         return Ok(profile.clone());
     }
     let policy = task_provider_policy(rows);
     let candidates = eligible_accounts(database, profile.provider, policy.as_ref())?;
     if candidates.is_empty() {
-        return Ok(profile.clone());
+        return Err(TaskError::new(
+            format!(
+                "This project allows no {} login. Add a login to the project's allowed logins or select another agent",
+                provider_label(profile.provider)
+            ),
+            409,
+        )
+        .into());
     }
 
     // Stay sticky to the account already chosen for this task and provider when still eligible.
@@ -209,6 +232,51 @@ pub fn resolve_initial_session_account(
     Ok(resolved)
 }
 
+/// When a quota retry turn may first dispatch. The deadline lives on the turn row, so host
+/// sweeps that reschedule `wake_at` and host restarts cannot advance it.
+pub fn turn_not_before(
+    database: &SuplexDatabase,
+    turn_id: &str,
+) -> DatabaseResult<Option<DateTime<Utc>>> {
+    let value: Option<String> = database
+        .connection()
+        .query_row(
+            "SELECT not_before FROM suplex_task_turns WHERE id = ?1",
+            [turn_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(value
+        .and_then(|text| DateTime::parse_from_rfc3339(&text).ok())
+        .map(|time| time.with_timezone(&Utc)))
+}
+
+/// The retry notice for a turn that waits for its quota reset, shown again on each sweep.
+pub fn quota_wait_notice(
+    database: &SuplexDatabase,
+    session: &SessionRow,
+    profile: &TaskProfile,
+    not_before: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> DispatchNotice {
+    let label = login_label(database, profile.provider, profile.provider_instance_id());
+    let text =
+        format!("{label} reached its limit. Suplex retries automatically when quota resets.");
+    let agent = if session.kind == SessionKind::Root {
+        DispatchAgent::Coordinator
+    } else {
+        DispatchAgent::Worker
+    };
+    DispatchNotice::new(
+        DispatchNoticeKind::QuotaWait,
+        agent,
+        text,
+        Some(not_before),
+        now,
+    )
+}
+
 fn retry_wake_for_account(
     key: &ConnectionKey,
     failure_reset: Option<DateTime<Utc>>,
@@ -225,9 +293,26 @@ fn retry_wake_for_account(
     Some(now + Duration::seconds(clamped))
 }
 
+/// The task is active and unarchived, the session is still the current, uncancelled session of
+/// its generation, and the rate-limited turn is the session's only open turn of that generation.
+/// Mirrors the ownership checks of other coordination commands so a cancelled task or a retired
+/// or replaced session is never reactivated.
+fn retry_still_owned(
+    database: &SuplexDatabase,
+    session: &SessionRow,
+    turn: &TurnRow,
+) -> DatabaseResult<bool> {
+    let owned: bool = database.connection().query_row(
+        "SELECT EXISTS (SELECT 1 FROM suplex_task_controls c JOIN suplex_tasks t ON t.id = c.task_id JOIN suplex_task_sessions s ON s.task_id = c.task_id JOIN suplex_task_turns u ON u.session_id = s.id WHERE c.task_id = ?1 AND c.status = 'active' AND t.archived_at IS NULL AND s.id = ?2 AND s.generation = ?3 AND s.is_current = 1 AND s.lifecycle <> 'cancelled' AND s.stop_requested_at IS NULL AND (s.kind <> 'root' OR c.root_session_id = s.id) AND u.id = ?4 AND u.generation = s.generation AND NOT EXISTS (SELECT 1 FROM suplex_task_turns o WHERE o.session_id = s.id AND o.id <> u.id AND o.status IN ('pending_prompt','prompted','unknown')))",
+        params![session.task_id, session.id, session.generation, turn.id],
+        |row| row.get(0),
+    )?;
+    Ok(owned)
+}
+
 /// Records the rate-limit cooldown on this account so new tasks pick another account in the stack,
 /// and schedules an automatic deferred retry on this task's sticky account when quota resets
-/// within `MAX_AUTO_RETRY_WAIT_SECONDS`.
+/// within `MAX_AUTO_RETRY_WAIT_SECONDS`. The retry turn stores its deadline in `not_before`.
 pub fn handle_rate_limit(
     database: &mut SuplexDatabase,
     context: RateLimitContext<'_>,
@@ -267,16 +352,12 @@ pub fn handle_rate_limit(
         )
         .optional()?
         .flatten();
-    let label = login_label(database, profile.provider, profile.provider_instance_id());
-    let text = format!("{label} reached its limit. Suplex retries automatically when quota resets.");
-    let agent = if session.kind == SessionKind::Root {
-        DispatchAgent::Coordinator
-    } else {
-        DispatchAgent::Worker
-    };
-    let notice = DispatchNotice::new(DispatchNoticeKind::IdleWait, agent, text, Some(wake_at), now);
+    let notice = quota_wait_notice(database, session, profile, wake_at, now);
 
     database.transaction(true, |database| {
+        if !retry_still_owned(database, session, turn)? {
+            return Ok(RateLimitOutcome::Superseded);
+        }
         if let Some(obs) = terminal_observation_json {
             database.connection().execute(
                 "UPDATE suplex_task_turns SET status = 'completed', terminal_observation = ?1, completed_at = ?2, updated_at = ?2 WHERE id = ?3 AND status <> 'completed'",
@@ -297,14 +378,16 @@ pub fn handle_rate_limit(
             &time,
         )?;
         database.connection().execute(
-            "UPDATE suplex_task_controls SET status = 'active', wake_at = ?1, updated_at = ?2 WHERE task_id = ?3",
+            "UPDATE suplex_task_turns SET not_before = ?1 WHERE id = ?2",
+            params![wake_iso, new_turn],
+        )?;
+        database.connection().execute(
+            "UPDATE suplex_task_controls SET wake_at = ?1, updated_at = ?2 WHERE task_id = ?3 AND status = 'active'",
             params![wake_iso, time, session.task_id],
         )?;
         dispatch_notice::record(database, &session.task_id, &notice)?;
-        Ok(())
-    })?;
-
-    Ok(RateLimitOutcome::ScheduledRetry { wake_at })
+        Ok(RateLimitOutcome::ScheduledRetry { wake_at })
+    })
 }
 
 #[cfg(test)]
@@ -387,6 +470,7 @@ mod tests {
             provider_instance_id: Some(Some("inst_a".into())),
             instance_home_directory: Some(Some(home_a)),
             account_mode: Some(ProviderAccountMode::Cascade),
+            account_bound: Some(true),
         };
         let profile_json = serde_json::to_string(&bound_profile).unwrap();
         db.connection()
@@ -442,8 +526,14 @@ mod tests {
         };
         let restricted = eligible_accounts(&db, HarnessKind::ClaudeCode, Some(&policy)).unwrap();
         assert_eq!(restricted.len(), 2);
-        assert_eq!(restricted[0].provider_instance_id.as_deref(), Some("inst_a"));
-        assert_eq!(restricted[1].provider_instance_id.as_deref(), Some("inst_b"));
+        assert_eq!(
+            restricted[0].provider_instance_id.as_deref(),
+            Some("inst_a")
+        );
+        assert_eq!(
+            restricted[1].provider_instance_id.as_deref(),
+            Some("inst_b")
+        );
 
         std::fs::remove_dir_all(dir).unwrap();
     }

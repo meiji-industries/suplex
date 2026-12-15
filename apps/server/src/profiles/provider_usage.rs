@@ -248,11 +248,7 @@ impl ProviderUsageCache {
 
     /// Triggers a refresh if outside the manual floor and backoff window, and waits
     /// for it to complete (up to `wait_timeout`) if launched.
-    pub async fn refresh_keys(
-        self: &Arc<Self>,
-        keys: &[ConnectionKey],
-        wait_timeout: Duration,
-    ) {
+    pub async fn refresh_keys(self: &Arc<Self>, keys: &[ConnectionKey], wait_timeout: Duration) {
         let mut handles = Vec::new();
         {
             let mut entries = self
@@ -407,12 +403,7 @@ impl ProviderUsageCache {
 
     /// Records a runtime-observed rate limit / quota exhaustion on an account so
     /// cascading immediately shifts traffic to another eligible account.
-    pub fn record_rate_limit(
-        &self,
-        key: &ConnectionKey,
-        until: DateTime<Utc>,
-        reason: String,
-    ) {
+    pub fn record_rate_limit(&self, key: &ConnectionKey, until: DateTime<Utc>, reason: String) {
         let mut entries = self
             .entries
             .lock()
@@ -763,8 +754,8 @@ pub fn compute_pooled_windows(
         let avg_used_rounded = (avg_used * 10.0).round() / 10.0;
         let remaining = ((100.0 - avg_used_rounded) * 10.0).round() / 10.0;
         // Soonest future reset among accounts with usage > 0 (or soonest overall if all 0).
-        let resets_at = soonest_reset(&matching, now, true)
-            .or_else(|| soonest_reset(&matching, now, false));
+        let resets_at =
+            soonest_reset(&matching, now, true).or_else(|| soonest_reset(&matching, now, false));
         let window_minutes = matching
             .first()
             .and_then(|window| window.window_minutes)
@@ -782,11 +773,7 @@ pub fn compute_pooled_windows(
     pooled
 }
 
-fn soonest_reset(
-    windows: &[&UsageWindow],
-    now: DateTime<Utc>,
-    only_used: bool,
-) -> Option<String> {
+fn soonest_reset(windows: &[&UsageWindow], now: DateTime<Utc>, only_used: bool) -> Option<String> {
     windows
         .iter()
         .filter(|window| !only_used || window.used_percent > 0.0)
@@ -821,7 +808,11 @@ async fn fetch_account_quota(key: ConnectionKey) -> AccountQuotaObservation {
     match key.provider {
         HarnessKind::ClaudeCode => fetch_claude_quota(key.home_directory.as_deref()).await,
         HarnessKind::Codex => fetch_codex_quota(key.home_directory.as_deref()).await,
-        _ => AccountQuotaObservation {
+        HarnessKind::Opencode
+        | HarnessKind::Devin
+        | HarnessKind::Pi
+        | HarnessKind::Omp
+        | HarnessKind::Antigravity => AccountQuotaObservation {
             status: ProviderQuotaStatus::Unsupported,
             summary: Some("This provider does not report quota windows.".into()),
             account: None,
@@ -858,43 +849,37 @@ fn claude_config_dir(home_directory_override: Option<&str>) -> Option<PathBuf> {
     home_directory().map(|home| home.join(".claude"))
 }
 
-fn read_claude_profile_meta(config_dir: &Path) -> ClaudeProfileMeta {
-    let candidates = [
-        config_dir.join(".claude.json"),
-        home_directory()
-            .map(|home| home.join(".claude.json"))
-            .unwrap_or_default(),
-    ];
-    for path in candidates {
-        if path.as_os_str().is_empty() {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-            continue;
-        };
-        if let Some(oauth) = value.get("oauthAccount") {
-            let email = oauth
-                .get("emailAddress")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned);
-            let plan = oauth
-                .get("subscriptionType")
-                .or_else(|| oauth.get("billingType"))
-                .and_then(Value::as_str)
-                .map(format_plan_label);
-            if email.is_some() || plan.is_some() {
-                return ClaudeProfileMeta { email, plan };
-            }
-        }
-        // For dedicated instances, never fall back to host ~/.claude.json
-        break;
+/// Reads the account email and plan Claude Code recorded for a login. A
+/// dedicated login reads only its own home: when that home has no identity,
+/// the identity is unknown. Only the System login also reads the host
+/// `~/.claude.json`.
+fn read_claude_profile_meta(config_dir: &Path, dedicated: bool) -> ClaudeProfileMeta {
+    let mut candidates = vec![config_dir.join(".claude.json")];
+    if !dedicated && let Some(home) = home_directory() {
+        candidates.push(home.join(".claude.json"));
     }
-    ClaudeProfileMeta::default()
+    candidates
+        .iter()
+        .find_map(|path| claude_profile_meta_at(path))
+        .unwrap_or_default()
+}
+
+fn claude_profile_meta_at(path: &Path) -> Option<ClaudeProfileMeta> {
+    let bytes = fs::read(path).ok()?;
+    let value = serde_json::from_slice::<Value>(&bytes).ok()?;
+    let oauth = value.get("oauthAccount")?;
+    let email = oauth
+        .get("emailAddress")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let plan = oauth
+        .get("subscriptionType")
+        .or_else(|| oauth.get("billingType"))
+        .and_then(Value::as_str)
+        .map(format_plan_label);
+    (email.is_some() || plan.is_some()).then_some(ClaudeProfileMeta { email, plan })
 }
 
 fn parse_claude_credentials_json(raw: &str) -> Option<ClaudeOAuthCredential> {
@@ -1038,7 +1023,11 @@ fn claude_system_uses_non_oauth_billing() -> bool {
         "CLAUDE_CODE_USE_FOUNDRY",
     ]
     .iter()
-    .any(|key| std::env::var(key).ok().is_some_and(|v| !v.trim().is_empty()))
+    .any(|key| {
+        std::env::var(key)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    })
 }
 
 #[allow(dead_code)]
@@ -1055,12 +1044,15 @@ async fn fetch_claude_quota(home_directory_override: Option<&str>) -> AccountQuo
             rate_limited_http: false,
         };
     };
-    let meta = read_claude_profile_meta(&config_dir);
+    let dedicated = home_directory_override.is_some_and(|dir| !dir.trim().is_empty());
+    let meta = read_claude_profile_meta(&config_dir, dedicated);
     let Some(cred) = read_claude_credential(home_directory_override, &config_dir).await else {
         if home_directory_override.is_none() && claude_system_uses_non_oauth_billing() {
             return AccountQuotaObservation {
                 status: ProviderQuotaStatus::Unsupported,
-                summary: Some("API key or cloud billing does not report subscription windows.".into()),
+                summary: Some(
+                    "API key or cloud billing does not report subscription windows.".into(),
+                ),
                 account: meta.email,
                 plan: Some("API".into()),
                 windows: Vec::new(),
@@ -1148,7 +1140,9 @@ async fn fetch_claude_quota(home_directory_override: Option<&str>) -> AccountQuo
     if !response.status().is_success() {
         return AccountQuotaObservation {
             status: ProviderQuotaStatus::Unavailable,
-            summary: Some(format!("Claude usage endpoint returned HTTP {status_code}.")),
+            summary: Some(format!(
+                "Claude usage endpoint returned HTTP {status_code}."
+            )),
             account: meta.email,
             plan: meta.plan,
             windows: Vec::new(),
@@ -1220,9 +1214,15 @@ pub fn parse_claude_usage_payload(payload: &Value) -> Vec<UsageWindow> {
         ("seven_day_fable", "Weekly · Fable"),
         ("fable_weekly", "Weekly · Fable"),
     ] {
-        if let Some(window) =
-            parse_claude_window(payload.get(field), field, UsageWindowKind::Model, label, 10_080)
-            && !windows.iter().any(|existing| existing.label == window.label)
+        if let Some(window) = parse_claude_window(
+            payload.get(field),
+            field,
+            UsageWindowKind::Model,
+            label,
+            10_080,
+        ) && !windows
+            .iter()
+            .any(|existing| existing.label == window.label)
         {
             windows.push(window);
         }
@@ -1723,6 +1723,33 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
+    fn dedicated_claude_home_without_identity_reports_unknown_identity() {
+        let dir = std::env::temp_dir().join(format!("suplex-claude-meta-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        // No `.claude.json`: the identity is unknown, never the System login's.
+        let missing = read_claude_profile_meta(&dir, true);
+        assert_eq!((missing.email, missing.plan), (None, None));
+        // A metadata file without an OAuth account is also unknown.
+        fs::write(dir.join(".claude.json"), r#"{"numStartups":3}"#).unwrap();
+        let empty = read_claude_profile_meta(&dir, true);
+        assert_eq!((empty.email, empty.plan), (None, None));
+        // An unreadable metadata file is unknown too.
+        fs::write(dir.join(".claude.json"), "not json").unwrap();
+        let invalid = read_claude_profile_meta(&dir, true);
+        assert_eq!((invalid.email, invalid.plan), (None, None));
+        // The dedicated home's own identity is reported.
+        fs::write(
+            dir.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"dedicated@example.invalid","subscriptionType":"max"}}"#,
+        )
+        .unwrap();
+        let own = read_claude_profile_meta(&dir, true);
+        assert_eq!(own.email.as_deref(), Some("dedicated@example.invalid"));
+        assert!(own.plan.is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn parses_claude_oauth_usage_windows() {
         let payload = json!({
             "five_hour": {
@@ -1849,9 +1876,24 @@ mod tests {
             }
         };
         let accounts = vec![
-            acct("Account 1", ProviderQuotaStatus::RateLimited, 100.0, "2026-12-15T19:00:00.000Z"),
-            acct("Account 2", ProviderQuotaStatus::Ready, 50.0, "2026-12-15T21:00:00.000Z"),
-            acct("Account 3", ProviderQuotaStatus::Ready, 0.0, "2026-12-15T18:30:00.000Z"),
+            acct(
+                "Account 1",
+                ProviderQuotaStatus::RateLimited,
+                100.0,
+                "2026-12-15T19:00:00.000Z",
+            ),
+            acct(
+                "Account 2",
+                ProviderQuotaStatus::Ready,
+                50.0,
+                "2026-12-15T21:00:00.000Z",
+            ),
+            acct(
+                "Account 3",
+                ProviderQuotaStatus::Ready,
+                0.0,
+                "2026-12-15T18:30:00.000Z",
+            ),
         ];
         let pooled = compute_pooled_windows(&accounts, now);
         assert_eq!(pooled.len(), 1);
@@ -1934,7 +1976,10 @@ mod tests {
         cache.record_rate_limit(&key, future, "Hit 5-hour limit".into());
         assert!(cache.is_rate_limited(&key, now));
         assert!(cache.is_exhausted(&key, now));
-        assert_eq!(cache.read(&key, now).status, ProviderQuotaStatus::RateLimited);
+        assert_eq!(
+            cache.read(&key, now).status,
+            ProviderQuotaStatus::RateLimited
+        );
         cache.clear_rate_limit(&key);
         assert!(!cache.is_rate_limited(&key, now));
     }

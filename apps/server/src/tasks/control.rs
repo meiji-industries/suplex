@@ -162,6 +162,11 @@ pub struct TaskProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub account_mode: Option<ProviderAccountMode>,
+    /// A cascading session snapshot records `true` once Suplex selected its
+    /// account. A reserved snapshot without it has no account yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub account_bound: Option<bool>,
 }
 
 impl TaskProfile {
@@ -184,6 +189,11 @@ impl TaskProfile {
     pub fn is_cascading(&self) -> bool {
         self.effective_account_mode() == ProviderAccountMode::Cascade
             && crate::profiles::provider_instances::supports_instances(self.provider.as_str())
+    }
+
+    /// A cascading snapshot whose account Suplex already selected.
+    pub fn has_bound_account(&self) -> bool {
+        self.is_cascading() && self.account_bound == Some(true)
     }
 }
 
@@ -239,6 +249,7 @@ impl TaskControlRow {
             provider_instance_id: None,
             instance_home_directory: None,
             account_mode: None,
+            account_bound: None,
         };
         Self {
             task_id: "task".into(),

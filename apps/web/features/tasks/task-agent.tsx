@@ -3,6 +3,7 @@ import { useState } from "react";
 import type { Task } from "../../contracts/tasks.js";
 import type { TaskAgentSelectionRequest } from "../../contracts/agent-selection.js";
 import { isProfileAllowed } from "../projects/lib/provider-policy.js";
+import { useProjectProviderInstances } from "../projects/lib/use-project-provider-instances.js";
 import { EntityAvatar } from "../../components/app/entity-avatar.js";
 import { Alert, AlertDescription } from "../../components/ui/alert.js";
 import { Button } from "../../components/ui/button.js";
@@ -36,7 +37,8 @@ export function TaskAgent({ task, role, onChange, onActivityChange }: {
   const question = intent?.task.status === "waiting_human" ? intent.task.humanQuestion : null;
   const canResume = question?.kind === "question" && !question.requiresCommandCleanup;
   const noChange = selected === (intent ? roleProfile(intent.task, role).profileId : "") && !direction.trim() && !resume;
-  const allowed = profiles.filter(item => item.role === (role === "worker" ? "worker" : "root") && !item.archivedAt && isProfileAllowed(intent?.task.configuration.providerPolicy, item));
+  const providerInstances = useProjectProviderInstances(task.projectId, open);
+  const allowed = profiles.filter(item => item.role === (role === "worker" ? "worker" : "root") && !item.archivedAt && isProfileAllowed(intent?.task.configuration.providerPolicy, item, providerInstances));
   const openDialog = async () => {
     if (busy) return;
     setBusy(true); setError(""); setIntent(null);

@@ -16,6 +16,7 @@ import { WorkflowIdSchema } from "../../contracts/workflows.js";
 import type { MoveResponse } from "../../contracts/generated/MoveResponse.js";
 import type { ApiProfile, ApiProject } from "../../shell/view-shared.js";
 import { isProfileAllowed } from "../projects/lib/provider-policy.js";
+import { useProjectProviderInstances } from "../projects/lib/use-project-provider-instances.js";
 import { TaskOptionFilter } from "../tasks/task-option-filter.js";
 import { TaskChecksOption, TaskDeliveryOption, workflowIcons } from "../tasks/task-settings-options.js";
 import { WORKFLOWS } from "../tasks/workflow-presentation.js";
@@ -91,7 +92,8 @@ export function MoveDialog({ companyId, projects, move, open, onOpenChange, onSa
   useEffect(() => {
     if (draft.runner === "task" && draft.deliveryTarget && !supportsDeliveryTarget(connection, draft.deliveryTarget)) setDraft(current => ({ ...current, deliveryTarget: "pull_request_draft" }));
   }, [draft.runner, draft.deliveryTarget, connection]);
-  const agents = profiles.filter(profile => profile.role === "worker" && !profile.archivedAt && isProfileAllowed(project?.providerPolicy, profile));
+  const providerInstances = useProjectProviderInstances(draft.projectId, open);
+  const agents = profiles.filter(profile => profile.role === "worker" && !profile.archivedAt && isProfileAllowed(project?.providerPolicy, profile, providerInstances));
   const fallback = profiles.find(profile => profile.id === project?.workerProfileId);
   const agentOptions = [{ value: "default", label: "the default agent", icon: fallback ? <EntityAvatar kind="agent" id={fallback.id} name={fallback.name} seed={fallback.avatarSeed} size="xs" /> : <Bot aria-hidden="true" className="size-[11px]" /> }, ...agents.map(profile => ({ value: profile.id, label: profile.name, icon: <EntityAvatar kind="agent" id={profile.id} name={profile.name} seed={profile.avatarSeed} size="xs" /> }))];
   const save = async (): Promise<void> => {

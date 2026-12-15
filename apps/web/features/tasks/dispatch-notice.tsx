@@ -24,7 +24,7 @@ export function DispatchNoticeAlert({ notice }: { notice: DispatchNotice }) {
     const timer = setInterval(() => setNow(Date.now()), 1_000);
     return () => clearInterval(timer);
   }, [nextWakeAt]);
-  const waiting = notice.kind === "idle_wait";
+  const waiting = notice.kind === "idle_wait" || notice.kind === "quota_wait";
   return <Alert variant={waiting ? "default" : "destructive"} data-dispatch-notice={notice.kind}>
     {waiting ? <Clock aria-hidden="true" /> : <TriangleAlert aria-hidden="true" />}
     <AlertDescription>

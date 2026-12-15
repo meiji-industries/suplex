@@ -126,7 +126,8 @@ async fn probe(key: ConnectionKey) -> ProviderConnection {
             let inherited = std::env::vars().collect::<HashMap<_, _>>();
             let environment =
                 provider_readiness::instance_environment(provider.as_str(), Some(&home), inherited);
-            let check = provider_readiness::check(provider.as_str(), Some(environment), false).await;
+            let check =
+                provider_readiness::check(provider.as_str(), Some(environment), false).await;
             provider_connection::connection_from_health(&check)
         }
         // Callers only probe Antigravity when its experiment is enabled.

@@ -9,4 +9,9 @@ import type { ServiceTier } from "./ServiceTier.js";
  * The instance fields are optional in older snapshots, and a snapshot
  * serializes with exactly the fields it was saved with.
  */
-export type TaskProfile = { profileId: string, provider: HarnessKind, model: string, reasoningLevel: ReasoningLevel, serviceTier: ServiceTier, providerInstanceId?: string | null, instanceHomeDirectory?: string | null, accountMode?: ProviderAccountMode, };
+export type TaskProfile = { profileId: string, provider: HarnessKind, model: string, reasoningLevel: ReasoningLevel, serviceTier: ServiceTier, providerInstanceId?: string | null, instanceHomeDirectory?: string | null, accountMode?: ProviderAccountMode, 
+/**
+ * A cascading session snapshot records `true` once Suplex selected its
+ * account. A reserved snapshot without it has no account yet.
+ */
+accountBound?: boolean, };

@@ -192,11 +192,8 @@ fn validate_provider_policy(
                     )],
                 )
             })?;
-        let allowed = crate::profiles::agent_profiles::allowed_profile_in_db(
-            database,
-            Some(policy),
-            &profile,
-        );
+        let allowed =
+            crate::profiles::agent_profiles::allowed_profile(database, Some(policy), &profile);
         if !allowed {
             return Err(failure(
                 "Project configuration is invalid",
@@ -450,7 +447,7 @@ pub fn create_local(
         )?;
         crate::profiles::agent_profiles::read_profile(database, &alt_default, "root")?
             .filter(|profile| {
-                crate::profiles::agent_profiles::allowed_profile_in_db(
+                crate::profiles::agent_profiles::allowed_profile(
                     database,
                     provider_policy.as_ref(),
                     profile,

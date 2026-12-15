@@ -119,10 +119,9 @@ pub fn parse_reset_time(text: &str, native: &Value, now: DateTime<Utc>) -> Optio
     }
 
     // 2. ISO-8601 timestamp inside error text
-    let iso_re = Regex::new(
-        r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b",
-    )
-    .expect("iso regex");
+    let iso_re =
+        Regex::new(r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b")
+            .expect("iso regex");
     if let Some(found) = iso_re.find(text)
         && let Ok(parsed) = DateTime::parse_from_rfc3339(found.as_str())
     {
@@ -151,16 +150,14 @@ pub fn parse_reset_time(text: &str, native: &Value, now: DateTime<Utc>) -> Optio
     {
         return Some(now + Duration::hours(hours));
     }
-    let mins_re =
-        Regex::new(r"(?:in|after)\s+(\d+)\s*(?:minutes?|mins?|m)\b").expect("m regex");
+    let mins_re = Regex::new(r"(?:in|after)\s+(\d+)\s*(?:minutes?|mins?|m)\b").expect("m regex");
     if let Some(cap) = mins_re.captures(&lower)
         && let Ok(mins) = cap[1].parse::<i64>()
         && mins > 0
     {
         return Some(now + Duration::minutes(mins));
     }
-    let secs_re =
-        Regex::new(r"(?:in|after)\s+(\d+)\s*(?:seconds?|secs?|s)\b").expect("s regex");
+    let secs_re = Regex::new(r"(?:in|after)\s+(\d+)\s*(?:seconds?|secs?|s)\b").expect("s regex");
     if let Some(cap) = secs_re.captures(&lower)
         && let Ok(secs) = cap[1].parse::<i64>()
         && secs > 0

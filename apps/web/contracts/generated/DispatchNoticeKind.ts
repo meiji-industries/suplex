@@ -3,5 +3,6 @@
 /**
  * `dispatch`: the runtime did not accept a prompt. `sweep`: the host sweep
  * failed before dispatch. `idle_wait`: the idle Coordinator wake waits.
+ * `quota_wait`: a retry waits until its login's quota resets.
  */
-export type DispatchNoticeKind = "dispatch" | "sweep" | "idle_wait";
+export type DispatchNoticeKind = "dispatch" | "sweep" | "idle_wait" | "quota_wait";

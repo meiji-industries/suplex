@@ -733,7 +733,8 @@ async fn complete_root_if_terminal(
                 rate_limit.summary.clone(),
                 rate_limit.resets_at,
             )? {
-                super::cascade::RateLimitOutcome::ScheduledRetry { .. } => {
+                super::cascade::RateLimitOutcome::ScheduledRetry { .. }
+                | super::cascade::RateLimitOutcome::Superseded => {
                     return Ok(completed);
                 }
                 super::cascade::RateLimitOutcome::Exhausted => {
@@ -1050,6 +1051,20 @@ fn recoverable_session(
     if !root && !root_session_store::worker_replacement_ready(database, &session.id)? {
         return Ok(None);
     }
+    // A quota retry waits for its durable reset deadline, whatever `wake_at` says.
+    if turn.status == TurnStatus::PendingPrompt
+        && let Some(not_before) = super::cascade::turn_not_before(database, &turn.id)?
+    {
+        let now = Utc::now();
+        if not_before > now {
+            if let Some(profile) = session.profile.as_ref() {
+                let notice =
+                    super::cascade::quota_wait_notice(database, &session, profile, not_before, now);
+                dispatch_notice::record(database, task_id, &notice)?;
+            }
+            return Ok(None);
+        }
+    }
     Ok(Some((session, turn)))
 }
 
@@ -1316,9 +1331,10 @@ async fn recover_session(
     let rows = root_session_store::root_observation_rows(database, task_id)?;
     let mut delegate = matches!(plan, LaunchPlan::Delegate(_))
         .then(|| delegate_launch(&rows, &session.id, &turn.id));
-    let initial_profile = delegate
-        .as_ref()
-        .map_or_else(|| selected_profile(&rows, "root").clone(), |d| d.profile.clone());
+    let initial_profile = delegate.as_ref().map_or_else(
+        || selected_profile(&rows, "root").clone(),
+        |d| d.profile.clone(),
+    );
     let resolved_profile = super::cascade::resolve_initial_session_account(
         database,
         &rows,

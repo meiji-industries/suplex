@@ -2034,7 +2034,7 @@ fn selection_profile(
     .ok_or_else(|| TaskError::new(missing, 409))?;
     let policy: Option<ProjectProviderPolicy> =
         serde_json::from_value(rows.context["configuration"]["providerPolicy"].clone())?;
-    if !allowed_profile(policy.as_ref(), &profile) {
+    if !allowed_profile(database, policy.as_ref(), &profile) {
         return Err(TaskError::new(
             "Select an agent with a provider and login allowed by this project",
             409,

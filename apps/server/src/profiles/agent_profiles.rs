@@ -654,12 +654,6 @@ pub(crate) fn home_directory() -> Option<std::path::PathBuf> {
 
 use crate::projects::ProjectProviderPolicy;
 use crate::tasks::control::TaskProfile;
-pub(crate) fn allowed_profile(
-    policy: Option<&ProjectProviderPolicy>,
-    profile: &TaskProfile,
-) -> bool {
-    policy_allows(policy, profile.provider, profile.provider_instance_id())
-}
 
 /// A project's provider policy allows an agent on this provider and login. A
 /// dedicated login must be listed; the system login needs its provider listed.
@@ -677,10 +671,11 @@ pub(crate) fn policy_allows(
     }
 }
 
-/// Checks whether a project's provider policy allows this task profile,
-/// accounting for cascade mode (allowed if the system login or any dedicated
-/// instance of the provider is permitted by the policy).
-pub(crate) fn allowed_profile_in_db(
+/// Checks whether a project's provider policy allows this task profile. A
+/// pinned profile needs its login listed. A cascading profile needs at least
+/// one eligible login: the System login with its provider listed, or a
+/// listed named login of its provider.
+pub(crate) fn allowed_profile(
     database: &SuplexDatabase,
     policy: Option<&ProjectProviderPolicy>,
     profile: &TaskProfile,
@@ -698,12 +693,19 @@ pub(crate) fn allowed_profile_in_db(
         return crate::profiles::provider_instances::list_for_provider(database, profile.provider)
             .ok()
             .is_some_and(|instances| {
-                instances
-                    .iter()
-                    .any(|instance| policy.allowed_instance_ids.iter().any(|id| id == &instance.id))
+                instances.iter().any(|instance| {
+                    policy
+                        .allowed_instance_ids
+                        .iter()
+                        .any(|id| id == &instance.id)
+                })
             });
     }
-    policy_allows(Some(policy), profile.provider, profile.provider_instance_id())
+    policy_allows(
+        Some(policy),
+        profile.provider,
+        profile.provider_instance_id(),
+    )
 }
 
 pub(crate) fn read_profile(
@@ -725,6 +727,7 @@ pub(crate) fn read_profile(
                     provider_instance_id: Some(row.get(5)?),
                     instance_home_directory: Some(row.get(6)?),
                     account_mode: Some(account_mode),
+                    account_bound: None,
                 })
             },
         ).optional()?;
@@ -886,10 +889,44 @@ mod tests {
             allowed_providers: vec![],
             allowed_instance_ids: vec!["instance_a".into()],
         };
-        assert!(allowed_profile(Some(&providers), &system));
-        assert!(!allowed_profile(Some(&providers), &dedicated));
-        assert!(!allowed_profile(Some(&instances), &system));
-        assert!(allowed_profile(Some(&instances), &dedicated));
+        let path = std::env::temp_dir().join(format!(
+            "suplex-profile-policy-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let database = SuplexDatabase::open(&path, OpenMode::Migrate).unwrap();
+        for (id, provider) in [("instance_a", "claude-code"), ("instance_c", "codex")] {
+            database
+                .connection()
+                .execute(
+                    "INSERT INTO suplex_provider_instances (id, provider, label, home_directory, created_at, updated_at) VALUES (?1, ?2, ?1, ?3, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+                    params![id, provider, format!("/tmp/{id}")],
+                )
+                .unwrap();
+        }
+        assert!(allowed_profile(&database, Some(&providers), &system));
+        assert!(!allowed_profile(&database, Some(&providers), &dedicated));
+        assert!(!allowed_profile(&database, Some(&instances), &system));
+        assert!(allowed_profile(&database, Some(&instances), &dedicated));
+
+        // A cascading profile is allowed when the project allows any of its logins.
+        let cascade: TaskProfile = serde_json::from_value(serde_json::json!({
+            "profileId":"cascade", "provider":"claude-code", "model":"haiku",
+            "reasoningLevel":"medium", "serviceTier":"default", "providerInstanceId":null,
+            "accountMode":"cascade"
+        }))
+        .unwrap();
+        let other_provider = ProjectProviderPolicy {
+            allowed_providers: vec![],
+            allowed_instance_ids: vec!["instance_c".into()],
+        };
+        assert!(allowed_profile(&database, Some(&providers), &cascade));
+        assert!(allowed_profile(&database, Some(&instances), &cascade));
+        assert!(!allowed_profile(&database, Some(&other_provider), &cascade));
+        assert!(allowed_profile(&database, None, &cascade));
+        drop(database);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     #[test]

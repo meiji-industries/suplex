@@ -238,11 +238,8 @@ where
             .as_deref(),
         guard.environment.clone(),
     );
-    let environment = task_harness::task_bridge_environment(
-        &base_env,
-        bridge_environment.as_ref(),
-        &additions,
-    );
+    let environment =
+        task_harness::task_bridge_environment(&base_env, bridge_environment.as_ref(), &additions);
     let environment = task_harness::task_scope_environment(
         environment,
         input.worktree,

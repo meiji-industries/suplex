@@ -176,6 +176,9 @@ struct CacheEntry {
     backoff_until: Option<Instant>,
     cooldown: Option<RuntimeCooldown>,
     probing: bool,
+    /// When the last full quota probe finished. A partial stream event never advances it, so
+    /// it alone decides when the next full probe runs.
+    probed_at: Option<Instant>,
 }
 
 type Fetcher = Arc<
@@ -234,10 +237,9 @@ impl ProviderUsageCache {
         let entry = entries.entry(key.clone()).or_default();
         self.clear_expired_cooldown(entry, now);
 
-        let needs_refresh = match &entry.observed {
-            None => true,
-            Some((at, _)) => at.elapsed() >= self.fresh_for,
-        };
+        let needs_refresh = entry
+            .probed_at
+            .is_none_or(|at| at.elapsed() >= self.fresh_for);
         let backed_off = entry
             .backoff_until
             .is_some_and(|until| Instant::now() < until);
@@ -264,9 +266,8 @@ impl ProviderUsageCache {
                     .backoff_until
                     .is_some_and(|until| Instant::now() < until);
                 let too_recent = entry
-                    .observed
-                    .as_ref()
-                    .is_some_and(|(at, _)| at.elapsed() < self.manual_floor);
+                    .probed_at
+                    .is_some_and(|at| at.elapsed() < self.manual_floor);
                 if !backed_off && !too_recent && !entry.probing {
                     handles.push(self.spawn_fetch(entry, key.clone()));
                 }
@@ -325,7 +326,9 @@ impl ProviderUsageCache {
                 entry.last_good_account = observed.account.clone();
                 entry.last_good_plan = observed.plan.clone();
             }
-            entry.observed = Some((Instant::now(), observed));
+            let probed = Instant::now();
+            entry.probed_at = Some(probed);
+            entry.observed = Some((probed, observed));
             drop(entries);
             drop(guard);
         })
@@ -400,6 +403,19 @@ impl ProviderUsageCache {
         } else {
             base_status
         };
+        // Each window is current only when it was itself read within the freshness interval.
+        // A window merged in from an older reading is shown stale and never counts against
+        // the account's availability.
+        let current_window_ids: Vec<String> = windows
+            .iter()
+            .filter(|window| self.window_is_fresh(entry, window))
+            .map(|window| window.id.clone())
+            .collect();
+        let stale = stale
+            || (entry.observed.is_some()
+                && windows
+                    .iter()
+                    .any(|window| !current_window_ids.contains(&window.id)));
 
         CachedAccountQuota {
             status,
@@ -411,6 +427,7 @@ impl ProviderUsageCache {
             cooldown_reason: active_cooldown.map(|cooldown| cooldown.reason.clone()),
             checked_at,
             stale,
+            current_window_ids,
         }
     }
 
@@ -610,6 +627,7 @@ impl ProviderUsageCache {
             .collect();
         entry.last_good_account = observed.account.clone();
         entry.last_good_plan = observed.plan.clone();
+        entry.probed_at = Some(seen);
         entry.observed = Some((seen, observed));
     }
 
@@ -634,6 +652,8 @@ pub struct CachedAccountQuota {
     pub cooldown_reason: Option<String>,
     pub checked_at: Option<String>,
     pub stale: bool,
+    /// Ids of the windows read within the freshness interval.
+    pub current_window_ids: Vec<String>,
 }
 
 fn window_reset_in_future(resets_at: Option<&str>, now: DateTime<Utc>) -> bool {
@@ -663,40 +683,35 @@ pub fn build_response(
             continue;
         }
         let mut accounts = Vec::new();
+        let mut available_accounts = 0_u32;
         // System login (sort_order = 0)
         let system_key = ConnectionKey {
             provider,
             home_directory: None,
         };
-        accounts.push(account_snapshot(
-            cache,
-            &system_key,
-            None,
-            "System".into(),
-            0,
-            now,
-        ));
+        let (account, available) =
+            account_snapshot(cache, &system_key, None, "System".into(), 0, now);
+        available_accounts += u32::from(available);
+        accounts.push(account);
         // Named company instances in stack order
         for instance in provider_instances {
             let key = ConnectionKey {
                 provider,
                 home_directory: Some(instance.home_directory.clone()),
             };
-            accounts.push(account_snapshot(
+            let (account, available) = account_snapshot(
                 cache,
                 &key,
                 Some(instance.id.clone()),
                 instance.label.clone(),
                 instance.sort_order,
                 now,
-            ));
+            );
+            available_accounts += u32::from(available);
+            accounts.push(account);
         }
 
         let pooled_windows = compute_pooled_windows(&accounts, now);
-        let available_accounts = accounts
-            .iter()
-            .filter(|account| is_account_available(account, now))
-            .count() as u32;
         let account_count = accounts.len() as u32;
         providers.push(ProviderPoolSummary {
             provider,
@@ -740,6 +755,7 @@ pub fn tracked_keys(database: &SuplexDatabase) -> Vec<ConnectionKey> {
     keys
 }
 
+/// The account's usage row, and whether it counts as available.
 fn account_snapshot(
     cache: &Arc<ProviderUsageCache>,
     key: &ConnectionKey,
@@ -747,7 +763,7 @@ fn account_snapshot(
     label: String,
     sort_order: i64,
     now: DateTime<Utc>,
-) -> AccountUsageSnapshot {
+) -> (AccountUsageSnapshot, bool) {
     let quota = cache.read(key, now);
     let status = if connection_cache::HOST.auth_failed(key)
         && !matches!(
@@ -758,7 +774,7 @@ fn account_snapshot(
     } else {
         quota.status
     };
-    AccountUsageSnapshot {
+    let snapshot = AccountUsageSnapshot {
         provider: key.provider,
         provider_instance_id,
         label,
@@ -772,18 +788,28 @@ fn account_snapshot(
         cooldown_reason: quota.cooldown_reason,
         checked_at: quota.checked_at,
         stale: quota.stale,
-    }
+    };
+    let available = is_account_available(&snapshot, &quota.current_window_ids, now);
+    (snapshot, available)
 }
 
-fn is_account_available(account: &AccountUsageSnapshot, now: DateTime<Utc>) -> bool {
+/// Ready, and no current primary window is exhausted. A stale window alone never makes an
+/// account unavailable, matching the scheduler's per-window freshness.
+fn is_account_available(
+    account: &AccountUsageSnapshot,
+    current_window_ids: &[String],
+    now: DateTime<Utc>,
+) -> bool {
     if !matches!(account.status, ProviderQuotaStatus::Ready) {
         return false;
     }
     !account.windows.iter().any(|window| {
-        matches!(
-            window.kind,
-            UsageWindowKind::Session | UsageWindowKind::Weekly | UsageWindowKind::Monthly
-        ) && window.used_percent >= EXHAUSTED_USED_PERCENT
+        current_window_ids.contains(&window.id)
+            && matches!(
+                window.kind,
+                UsageWindowKind::Session | UsageWindowKind::Weekly | UsageWindowKind::Monthly
+            )
+            && window.used_percent >= EXHAUSTED_USED_PERCENT
             && window_reset_in_future(window.resets_at.as_deref(), now)
     })
 }
@@ -2145,6 +2171,149 @@ mod tests {
         let cooldown = now + chrono::Duration::minutes(20);
         cache.record_rate_limit(&key, cooldown, "limit".into());
         assert_eq!(cache.earliest_reset(&key, now), Some(cooldown));
+    }
+
+    /// A Claude five-hour stream event does not postpone the full quota probe after the full
+    /// observation expires. Until the probe answers, the old weekly window is shown stale and
+    /// does not make the account unavailable.
+    #[tokio::test]
+    async fn a_stream_event_does_not_postpone_the_full_probe_or_revive_an_old_weekly_window() {
+        let now = Utc::now();
+        let home = format!("/tmp/suplex-usage-stream-{}", uuid::Uuid::new_v4());
+        let key = ConnectionKey {
+            provider: HarnessKind::ClaudeCode,
+            home_directory: Some(home.clone()),
+        };
+        let weekly_reset = now + chrono::Duration::days(3);
+        let five_hour = move |used: f64| UsageWindow {
+            id: "five_hour".into(),
+            kind: UsageWindowKind::Session,
+            label: "5-hour".into(),
+            used_percent: used,
+            remaining_percent: 100.0 - used,
+            resets_at: Some(rfc3339_millis(now + chrono::Duration::hours(2))),
+            window_minutes: Some(300),
+        };
+        let probes = Arc::new(AtomicUsize::new(0));
+        let counter = probes.clone();
+        let probed_key = key.clone();
+        let cache = ProviderUsageCache::new(
+            Duration::from_millis(40),
+            Duration::from_millis(0),
+            Arc::new(move |requested| {
+                let ours = requested == probed_key;
+                let n = if ours {
+                    counter.fetch_add(1, Ordering::SeqCst) + 1
+                } else {
+                    0
+                };
+                Box::pin(async move {
+                    match n {
+                        0 => observation(ProviderQuotaStatus::Unsupported, None, None, Vec::new()),
+                        // The first full probe: weekly exhausted for three more days.
+                        1 => observation(
+                            ProviderQuotaStatus::Ready,
+                            None,
+                            None,
+                            vec![window(100.0, Some(weekly_reset)), five_hour(10.0)],
+                        ),
+                        // A later full probe: the weekly window has room again.
+                        _ => observation(
+                            ProviderQuotaStatus::Ready,
+                            None,
+                            None,
+                            vec![window(30.0, Some(weekly_reset)), five_hour(20.0)],
+                        ),
+                    }
+                })
+            }),
+        );
+        let instance = ProviderInstanceRecord {
+            id: "inst_stream".into(),
+            provider: HarnessKind::ClaudeCode,
+            label: "Stream".into(),
+            home_directory: home,
+            sort_order: 10,
+            created_at: rfc3339_millis(now),
+            updated_at: rfc3339_millis(now),
+        };
+        let row = |response: &ProviderUsageResponse| {
+            let pool = response
+                .providers
+                .iter()
+                .find(|pool| pool.provider == HarnessKind::ClaudeCode)
+                .unwrap();
+            let account = pool
+                .accounts
+                .iter()
+                .find(|account| account.provider_instance_id.as_deref() == Some("inst_stream"))
+                .unwrap()
+                .clone();
+            (account, pool.available_accounts)
+        };
+
+        cache
+            .refresh_keys(std::slice::from_ref(&key), Duration::from_secs(5))
+            .await;
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        let (fresh, _) = row(&build_response(
+            &cache,
+            std::slice::from_ref(&instance),
+            now,
+        ));
+        assert!(!fresh.stale);
+        assert!(!is_account_available(
+            &fresh,
+            &cache.read(&key, now).current_window_ids,
+            now
+        ));
+
+        // The full observation expires, then a fresh five-hour event arrives.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        cache.record_claude_rate_limit_event(
+            &key,
+            &json!({"type": "rate_limit_event", "rate_limit_info": {"rateLimitType": "five_hour", "utilization": 0.15, "resetsAt": rfc3339_millis(now + chrono::Duration::hours(2))}}),
+        );
+        // `read` still starts the full probe, once, and the response shows the old weekly
+        // window stale without counting it against the account.
+        let before = cache.read(&key, now);
+        assert!(before.stale);
+        assert_eq!(before.current_window_ids, vec!["five_hour".to_owned()]);
+        let response = build_response(&cache, std::slice::from_ref(&instance), now);
+        let (account, available) = row(&response);
+        assert!(account.stale);
+        assert_eq!(account.status, ProviderQuotaStatus::Ready);
+        assert!(
+            account
+                .windows
+                .iter()
+                .any(|window| window.id == "seven_day" && window.used_percent == 100.0)
+        );
+        assert!(is_account_available(
+            &account,
+            &before.current_window_ids,
+            now
+        ));
+        // The System login is still loading, so the named login is the one available account.
+        assert_eq!(available, 1);
+        // The scheduler agrees: the expired weekly window sets no retry time.
+        assert_eq!(cache.earliest_reset(&key, now), None);
+        assert!(!cache.is_exhausted(&key, now));
+
+        // The single probe in flight answers; no second probe started.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        let after = cache.read(&key, now);
+        assert!(!after.stale);
+        assert_eq!(
+            after
+                .windows
+                .iter()
+                .find(|window| window.id == "seven_day")
+                .map(|window| window.used_percent),
+            Some(30.0)
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

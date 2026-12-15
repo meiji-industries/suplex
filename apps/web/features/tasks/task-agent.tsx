@@ -38,7 +38,7 @@ export function TaskAgent({ task, role, onChange, onActivityChange }: {
   const canResume = question?.kind === "question" && !question.requiresCommandCleanup;
   const noChange = selected === (intent ? roleProfile(intent.task, role).profileId : "") && !direction.trim() && !resume;
   const providerInstances = useProjectProviderInstances(task.projectId, open);
-  const allowed = profiles.filter(item => item.role === (role === "worker" ? "worker" : "root") && !item.archivedAt && isProfileAllowed(intent?.task.configuration.providerPolicy, item, providerInstances));
+  const allowed = profiles.filter(item => item.role === (role === "worker" ? "worker" : "root") && !item.archivedAt && isProfileAllowed(intent?.task.configuration.providerPolicy, item, providerInstances.instances));
   const openDialog = async () => {
     if (busy) return;
     setBusy(true); setError(""); setIntent(null);

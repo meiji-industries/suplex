@@ -251,13 +251,14 @@ export function NewTaskDialog({ open, onOpenChange, companyId, onCreated, initia
   };
   const project = projects.find(project => project.id === projectId);
   const providerInstances = useProjectProviderInstances(editTask ? editTask.projectId : projectId, open);
-  const eligibleProfiles = profiles.filter(profile => isProfileAllowed(editTask ? editTask.configuration.providerPolicy : project?.providerPolicy, profile, providerInstances));
+  const eligibleProfiles = profiles.filter(profile => isProfileAllowed(editTask ? editTask.configuration.providerPolicy : project?.providerPolicy, profile, providerInstances.instances));
   const repositoryConnection = editTask ? editTask.configuration.integration?.repository : project?.integration?.repository;
   const unsupportedTarget = !supportsDeliveryTarget(repositoryConnection, deliveryTarget);
   useEffect(() => { if (!repair && !supportsDeliveryTarget(repositoryConnection, deliveryTarget)) setDeliveryTarget("pull_request_draft"); }, [repair, repositoryConnection, deliveryTarget]);
   useEffect(() => {
-    if (editing || !open || !settingsLoaded || !project?.providerPolicy || !providerInstances) return;
-    const allowed = (id: string) => profiles.some(profile => profile.id === id && isProfileAllowed(project.providerPolicy, profile, providerInstances));
+    // Selections stay while the named logins are unknown; the server enforces the policy.
+    if (editing || !open || !settingsLoaded || !project?.providerPolicy || providerInstances.status !== "ready") return;
+    const allowed = (id: string) => profiles.some(profile => profile.id === id && isProfileAllowed(project.providerPolicy, profile, providerInstances.instances));
     if (rootProfileId && !allowed(rootProfileId)) setRootProfileId("");
     if (workerProfileId && !allowed(workerProfileId)) setWorkerProfileId("");
     if (Object.values(advisorProfileIds).some(id => id && !allowed(id))) setAdvisorProfileIds(current => Object.fromEntries(Object.entries(current).filter(([, id]) => id && allowed(id))));

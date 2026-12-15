@@ -77,7 +77,14 @@ turn stops with a [rate limit](../../apps/server/src/profiles/provider_quota.rs)
 Suplex records a cooldown on that account (so new tasks pick another ready
 account in stack order) and, when the reset falls within six hours, enqueues a
 retry turn on this task's sticky account with its reset time in the turn's
-`not_before`. Host sweeps and restarts do not dispatch that turn before then.
+`not_before`. The failed turn's completion and its retry are written in one
+transaction, so an interruption leaves the open turn to observe again. Host
+sweeps and restarts do not dispatch that turn before then. When the runtime
+reports no reset time, only a fresh quota observation can set it; an expired
+one is ignored. Choosing and binding a login happen in one write transaction,
+so a concurrent login deletion is either seen before the choice or refused
+afterwards. Web pickers treat named logins that failed to load as unknown,
+not as none: they keep cascading agents selectable and the server decides.
 The retry is enqueued only while the task is active and the session and turn
 still own the work, so cancelled or replaced work is never reactivated. A named
 login's home cannot be removed while a session of an open task uses it.

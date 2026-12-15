@@ -93,7 +93,7 @@ export function MoveDialog({ companyId, projects, move, open, onOpenChange, onSa
     if (draft.runner === "task" && draft.deliveryTarget && !supportsDeliveryTarget(connection, draft.deliveryTarget)) setDraft(current => ({ ...current, deliveryTarget: "pull_request_draft" }));
   }, [draft.runner, draft.deliveryTarget, connection]);
   const providerInstances = useProjectProviderInstances(draft.projectId, open);
-  const agents = profiles.filter(profile => profile.role === "worker" && !profile.archivedAt && isProfileAllowed(project?.providerPolicy, profile, providerInstances));
+  const agents = profiles.filter(profile => profile.role === "worker" && !profile.archivedAt && isProfileAllowed(project?.providerPolicy, profile, providerInstances.instances));
   const fallback = profiles.find(profile => profile.id === project?.workerProfileId);
   const agentOptions = [{ value: "default", label: "the default agent", icon: fallback ? <EntityAvatar kind="agent" id={fallback.id} name={fallback.name} seed={fallback.avatarSeed} size="xs" /> : <Bot aria-hidden="true" className="size-[11px]" /> }, ...agents.map(profile => ({ value: profile.id, label: profile.name, icon: <EntityAvatar kind="agent" id={profile.id} name={profile.name} seed={profile.avatarSeed} size="xs" /> }))];
   const save = async (): Promise<void> => {

@@ -3120,6 +3120,97 @@ mod host_tests {
         fs::remove_dir_all(base).unwrap();
     }
 
+    /// Adds a second allowed named Codex login after `inst_named` in stack order.
+    fn add_second_login(database_path: &Path, task_id: &str) -> PathBuf {
+        let database = SuplexDatabase::open(database_path, OpenMode::ReadWrite).unwrap();
+        let home = database_path.parent().unwrap().join("second-home");
+        fs::create_dir_all(&home).unwrap();
+        let time = rfc3339_millis(Utc::now());
+        database.connection().execute(
+            "INSERT INTO suplex_provider_instances (id, provider, label, home_directory, sort_order, created_at, updated_at) VALUES ('inst_second', 'codex', 'Second', ?1, 20, ?2, ?2)",
+            rusqlite::params![home.to_string_lossy(), time],
+        ).unwrap();
+        database.connection().execute(
+            "UPDATE suplex_tasks SET configuration_json = json_set(configuration_json, '$.providerPolicy.allowedInstanceIds', json('[\"inst_named\",\"inst_second\"]')) WHERE id = ?1",
+            [task_id],
+        ).unwrap();
+        home
+    }
+
+    fn bind(database_path: &Path, task_id: &str, worker: &SessionRow) -> DatabaseResult<TaskProfile> {
+        let mut database = SuplexDatabase::open(database_path, OpenMode::ReadWrite).unwrap();
+        let rows = root_session_store::root_observation_rows(&database, task_id).unwrap();
+        let profile = worker.profile.clone().unwrap();
+        super::super::cascade::resolve_initial_session_account(
+            &mut database,
+            &rows,
+            worker,
+            &profile,
+            Utc::now(),
+        )
+    }
+
+    /// A login deletion that commits while a first launch selects an account wins: the launch
+    /// waits for it, then chooses among the remaining logins and never binds the deleted one.
+    #[test]
+    fn a_login_deleted_during_a_first_launch_is_never_bound() {
+        let (base, database_path, task_id, _home, worker) =
+            reserved_cascade_worker(&["inst_named"], &[]);
+        add_second_login(&database_path, &task_id);
+        // The deletion is in progress: its write transaction holds the database.
+        let deleting = SuplexDatabase::open(&database_path, OpenMode::ReadWrite).unwrap();
+        deleting
+            .connection()
+            .execute_batch("BEGIN IMMEDIATE; DELETE FROM suplex_provider_instances WHERE id = 'inst_named';")
+            .unwrap();
+        let launch = {
+            let database_path = database_path.clone();
+            let task_id = task_id.clone();
+            let worker = worker.clone();
+            std::thread::spawn(move || {
+                bind(&database_path, &task_id, &worker).map_err(|error| error.to_string())
+            })
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        deleting.connection().execute_batch("COMMIT;").unwrap();
+        let bound = launch.join().unwrap().unwrap();
+        assert_eq!(bound.provider_instance_id(), Some("inst_second"));
+        let stored = stored_session_profile(&database_path, &worker.id);
+        assert_eq!(stored.provider_instance_id(), Some("inst_second"));
+        drop(deleting);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A first launch that binds a login before its deletion keeps it: deletion refuses while
+    /// the open task uses the login and keeps its home. A competing launch of the same session
+    /// reuses the binding.
+    #[test]
+    fn a_bound_login_survives_a_later_deletion_and_a_competing_launch() {
+        let (base, database_path, task_id, home, worker) =
+            reserved_cascade_worker(&["inst_named"], &[]);
+        add_second_login(&database_path, &task_id);
+        let bound = bind(&database_path, &task_id, &worker).unwrap();
+        assert_eq!(bound.provider_instance_id(), Some("inst_named"));
+        // A competing first launch read the unbound snapshot; it reuses the binding.
+        let again = bind(&database_path, &task_id, &worker).unwrap();
+        assert_eq!(again, bound);
+        let mut database = SuplexDatabase::open(&database_path, OpenMode::ReadWrite).unwrap();
+        let refused = crate::profiles::provider_instances::delete(
+            &mut database,
+            "user_development",
+            "inst_named",
+        )
+        .unwrap_err();
+        assert!(refused.to_string().contains("An open task uses this login"), "{refused}");
+        assert!(home.is_dir());
+        assert_eq!(
+            stored_session_profile(&database_path, &worker.id).provider_instance_id(),
+            Some("inst_named")
+        );
+        drop(database);
+        fs::remove_dir_all(base).unwrap();
+    }
+
     /// No allowed login for the provider refuses the launch. It never falls
     /// back to the System login.
     #[tokio::test]

@@ -2,7 +2,7 @@ import type { RepositorySettings } from "../../contracts/generated/RepositorySet
 import type { RepositorySettingsField } from "../../contracts/generated/RepositorySettingsField.js";
 import type { ProjectExecution } from "../../contracts/project-execution.js";
 import type { ProjectIntegration } from "../../contracts/project-integration.js";
-import { isProfileAllowed } from "./lib/provider-policy.js";
+import { isProfileAllowed, type KnownProviderInstances } from "./lib/provider-policy.js";
 import type { ProjectProviderPolicy } from "../../contracts/provider-policy.js";
 import type { AgentProfile } from "../../contracts/profiles.js";
 import type { ProjectDeliveryDefaults } from "../../contracts/generated/ProjectDeliveryDefaults.js";
@@ -78,7 +78,7 @@ export function agentsProjectPatch(saved: AgentsDraft, draft: AgentsDraft): Proj
 export function agentsDraftFindings(
   draft: AgentsDraft,
   profiles: readonly Pick<AgentProfile, "id" | "role" | "provider" | "providerInstanceId" | "accountMode">[],
-  instances?: readonly { id: string; provider: AgentProfile["provider"] }[],
+  instances: KnownProviderInstances,
 ): AgentsDraftFinding[] {
   return ([
     ["rootProfileId", "root"],

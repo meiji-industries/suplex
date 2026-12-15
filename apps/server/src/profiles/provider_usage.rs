@@ -308,10 +308,12 @@ impl ProviderUsageCache {
             ) {
                 entry.last_good_windows.clear();
             }
-            if observed.account.is_some() {
+            // A probe that answered (signed in, signed out, or expired) states this
+            // login's identity now; it replaces the last known one, missing fields
+            // included, so a switched or signed-out login never shows the previous
+            // email or plan. Only a transient failure keeps the last known identity.
+            if observed.status != ProviderQuotaStatus::Unavailable {
                 entry.last_good_account = observed.account.clone();
-            }
-            if observed.plan.is_some() {
                 entry.last_good_plan = observed.plan.clone();
             }
             entry.observed = Some((Instant::now(), observed));
@@ -364,17 +366,19 @@ impl ProviderUsageCache {
                     } else {
                         observed.status
                     };
+                    // Identity falls back only across a transient probe failure.
+                    let transient = observed.status == ProviderQuotaStatus::Unavailable;
                     (
                         status,
                         observed.summary.clone(),
                         observed
                             .account
                             .clone()
-                            .or_else(|| entry.last_good_account.clone()),
+                            .or_else(|| entry.last_good_account.clone().filter(|_| transient)),
                         observed
                             .plan
                             .clone()
-                            .or_else(|| entry.last_good_plan.clone()),
+                            .or_else(|| entry.last_good_plan.clone().filter(|_| transient)),
                         windows,
                         Some(observed.checked_at.clone()),
                         is_transient_fail,
@@ -472,7 +476,9 @@ impl ProviderUsageCache {
         })
     }
 
-    /// Earliest known reset timestamp for an account (from active cooldown or exhausted windows).
+    /// Earliest known reset timestamp for an account: an active cooldown, or an exhausted window
+    /// of a fresh, ready observation. An expired observation is ignored: its windows may have
+    /// reset since, so it must not lengthen a retry the runtime gave no reset time for.
     pub fn earliest_reset(&self, key: &ConnectionKey, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         let entries = self
             .entries
@@ -487,6 +493,9 @@ impl ProviderUsageCache {
         let window_reset = entry
             .observed
             .as_ref()
+            .filter(|(at, observed)| {
+                at.elapsed() < self.fresh_for && observed.status == ProviderQuotaStatus::Ready
+            })
             .into_iter()
             .flat_map(|(_, observed)| observed.windows.iter())
             .filter(|window| window.used_percent >= EXHAUSTED_USED_PERCENT)
@@ -1982,5 +1991,164 @@ mod tests {
         );
         cache.clear_rate_limit(&key);
         assert!(!cache.is_rate_limited(&key, now));
+    }
+
+    fn observation(
+        status: ProviderQuotaStatus,
+        account: Option<&str>,
+        plan: Option<&str>,
+        windows: Vec<UsageWindow>,
+    ) -> AccountQuotaObservation {
+        AccountQuotaObservation {
+            status,
+            summary: None,
+            account: account.map(str::to_owned),
+            plan: plan.map(str::to_owned),
+            windows,
+            checked_at: rfc3339_millis(Utc::now()),
+            rate_limited_http: false,
+        }
+    }
+
+    fn window(used_percent: f64, resets_at: Option<DateTime<Utc>>) -> UsageWindow {
+        UsageWindow {
+            id: "seven_day".into(),
+            kind: UsageWindowKind::Weekly,
+            label: "Weekly".into(),
+            used_percent,
+            remaining_percent: 100.0 - used_percent,
+            resets_at: resets_at.map(rfc3339_millis),
+            window_minutes: None,
+        }
+    }
+
+    /// A cache whose fetcher returns the given observations in order, then repeats the last.
+    fn scripted(
+        fresh_for: Duration,
+        script: Vec<AccountQuotaObservation>,
+    ) -> Arc<ProviderUsageCache> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        ProviderUsageCache::new(
+            fresh_for,
+            Duration::from_millis(0),
+            Arc::new(move |_| {
+                let index = calls.fetch_add(1, Ordering::SeqCst).min(script.len() - 1);
+                let observed = script[index].clone();
+                Box::pin(async move { observed })
+            }),
+        )
+    }
+
+    fn claude_key() -> ConnectionKey {
+        ConnectionKey {
+            provider: HarnessKind::ClaudeCode,
+            home_directory: Some("/tmp/suplex-usage-identity".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_observation_never_sets_the_retry_time() {
+        let now = Utc::now();
+        let weekly_reset = now + chrono::Duration::days(3);
+        let exhausted = observation(
+            ProviderQuotaStatus::Ready,
+            None,
+            None,
+            vec![window(100.0, Some(weekly_reset))],
+        );
+        let key = claude_key();
+        let cache = scripted(Duration::from_millis(40), vec![exhausted]);
+        cache
+            .refresh_keys(std::slice::from_ref(&key), Duration::from_secs(5))
+            .await;
+        // A fresh exhausted window gives its reset.
+        assert_eq!(
+            cache.earliest_reset(&key, now).map(rfc3339_millis),
+            Some(rfc3339_millis(weekly_reset))
+        );
+        // Once the observation expires, it no longer sets a retry time.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(cache.earliest_reset(&key, now), None);
+        // A runtime cooldown still does.
+        let cooldown = now + chrono::Duration::minutes(20);
+        cache.record_rate_limit(&key, cooldown, "limit".into());
+        assert_eq!(cache.earliest_reset(&key, now), Some(cooldown));
+    }
+
+    #[tokio::test]
+    async fn a_switched_login_without_an_email_shows_no_previous_identity() {
+        let key = claude_key();
+        let cache = scripted(
+            Duration::from_secs(300),
+            vec![
+                observation(
+                    ProviderQuotaStatus::Ready,
+                    Some("first@example.invalid"),
+                    Some("Max"),
+                    vec![window(10.0, None)],
+                ),
+                // The login now belongs to another account; the probe returns windows only.
+                observation(
+                    ProviderQuotaStatus::Ready,
+                    None,
+                    None,
+                    vec![window(20.0, None)],
+                ),
+                // A transient failure keeps the identity of this same login.
+                observation(ProviderQuotaStatus::Unavailable, None, None, Vec::new()),
+            ],
+        );
+        let now = Utc::now();
+        cache
+            .refresh_keys(std::slice::from_ref(&key), Duration::from_secs(5))
+            .await;
+        let first = cache.read(&key, now);
+        assert_eq!(first.account.as_deref(), Some("first@example.invalid"));
+        cache
+            .refresh_keys(std::slice::from_ref(&key), Duration::from_secs(5))
+            .await;
+        let switched = cache.read(&key, now);
+        assert_eq!((switched.account, switched.plan), (None, None));
+        assert_eq!(switched.windows[0].used_percent, 20.0);
+        cache
+            .refresh_keys(std::slice::from_ref(&key), Duration::from_secs(5))
+            .await;
+        let transient = cache.read(&key, now);
+        assert_eq!((transient.account, transient.plan), (None, None));
+    }
+
+    #[tokio::test]
+    async fn sign_out_after_a_successful_read_shows_no_previous_identity() {
+        let key = claude_key();
+        let cache = scripted(
+            Duration::from_secs(300),
+            vec![
+                observation(
+                    ProviderQuotaStatus::Ready,
+                    Some("first@example.invalid"),
+                    Some("Max"),
+                    vec![window(10.0, None)],
+                ),
+                observation(ProviderQuotaStatus::Unavailable, None, None, Vec::new()),
+                observation(ProviderQuotaStatus::SignedOut, None, None, Vec::new()),
+            ],
+        );
+        let now = Utc::now();
+        cache
+            .refresh_keys(std::slice::from_ref(&key), Duration::from_secs(5))
+            .await;
+        cache
+            .refresh_keys(std::slice::from_ref(&key), Duration::from_secs(5))
+            .await;
+        // A transient failure of the same login keeps its identity.
+        let transient = cache.read(&key, now);
+        assert_eq!(transient.account.as_deref(), Some("first@example.invalid"));
+        assert_eq!(transient.plan.as_deref(), Some("Max"));
+        cache
+            .refresh_keys(std::slice::from_ref(&key), Duration::from_secs(5))
+            .await;
+        let signed_out = cache.read(&key, now);
+        assert_eq!(signed_out.status, ProviderQuotaStatus::SignedOut);
+        assert_eq!((signed_out.account, signed_out.plan), (None, None));
     }
 }

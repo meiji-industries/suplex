@@ -171,6 +171,11 @@ fn existing_task_account_for_provider(
 ///
 /// The choice is always within the project's eligible pool. An empty pool refuses the launch:
 /// it never falls back to the System login.
+///
+/// Reading the eligible logins and writing the binding happen in one write transaction. A login
+/// deletion (`provider_instances::delete`) or a competing first launch is either fully before it,
+/// so the choice is recomputed without that login or reuses the other launch's binding, or fully
+/// after it, so deletion sees the bound session and keeps the login's home.
 pub fn resolve_initial_session_account(
     database: &mut SuplexDatabase,
     rows: &RootObservationRows,
@@ -187,49 +192,68 @@ pub fn resolve_initial_session_account(
         return Ok(profile.clone());
     }
     let policy = task_provider_policy(rows);
-    let candidates = eligible_accounts(database, profile.provider, policy.as_ref())?;
-    if candidates.is_empty() {
-        return Err(TaskError::new(
-            format!(
-                "This project allows no {} login. Add a login to the project's allowed logins or select another agent",
-                provider_label(profile.provider)
-            ),
-            409,
-        )
-        .into());
-    }
+    database.transaction(true, |database| {
+        // A competing launch may have bound this session since the caller read it.
+        let (stored, native): (Option<String>, Option<String>) = database.connection().query_row(
+            "SELECT profile_json, native_session_id FROM suplex_task_sessions WHERE id = ?1",
+            [&session.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if native.is_some() {
+            return Ok(profile.clone());
+        }
+        if let Some(bound) = stored
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<TaskProfile>(json).ok())
+            .filter(TaskProfile::has_bound_account)
+        {
+            return Ok(bound);
+        }
+        let candidates = eligible_accounts(database, profile.provider, policy.as_ref())?;
+        if candidates.is_empty() {
+            return Err(TaskError::new(
+                format!(
+                    "This project allows no {} login. Add a login to the project's allowed logins or select another agent",
+                    provider_label(profile.provider)
+                ),
+                409,
+            )
+            .into());
+        }
 
-    // Stay sticky to the account already chosen for this task and provider when still eligible.
-    let sticky = existing_task_account_for_provider(database, &session.task_id, profile.provider)?
-        .and_then(|bound_id| {
-            candidates
-                .iter()
-                .find(|candidate| candidate.provider_instance_id == bound_id)
-        });
+        // Stay sticky to the account already chosen for this task and provider when still eligible.
+        let sticky =
+            existing_task_account_for_provider(database, &session.task_id, profile.provider)?
+                .and_then(|bound_id| {
+                    candidates
+                        .iter()
+                        .find(|candidate| candidate.provider_instance_id == bound_id)
+                });
 
-    // Otherwise pick the first ready candidate in stack order; if none is ready, pick the first
-    // non-auth-failed candidate (never hard-block on cached observations).
-    let chosen = sticky
-        .or_else(|| {
-            candidates
-                .iter()
-                .find(|candidate| is_candidate_ready(candidate, now))
-        })
-        .or_else(|| {
-            candidates
-                .iter()
-                .find(|candidate| !connection_cache::HOST.auth_failed(&candidate.connection_key()))
-        })
-        .unwrap_or(&candidates[0]);
+        // Otherwise pick the first ready candidate in stack order; if none is ready, pick the
+        // first non-auth-failed candidate (never hard-block on cached observations).
+        let chosen = sticky
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .find(|candidate| is_candidate_ready(candidate, now))
+            })
+            .or_else(|| {
+                candidates.iter().find(|candidate| {
+                    !connection_cache::HOST.auth_failed(&candidate.connection_key())
+                })
+            })
+            .unwrap_or(&candidates[0]);
 
-    let resolved = with_account(profile, chosen);
-    let profile_json = serde_json::to_string(&resolved)?;
-    let time = rfc3339_millis(now);
-    database.connection().execute(
-        "UPDATE suplex_task_sessions SET profile_json = ?1, updated_at = ?2 WHERE id = ?3 AND native_session_id IS NULL",
-        params![profile_json, time, session.id],
-    )?;
-    Ok(resolved)
+        let resolved = with_account(profile, chosen);
+        let profile_json = serde_json::to_string(&resolved)?;
+        let time = rfc3339_millis(now);
+        database.connection().execute(
+            "UPDATE suplex_task_sessions SET profile_json = ?1, updated_at = ?2 WHERE id = ?3 AND native_session_id IS NULL",
+            params![profile_json, time, session.id],
+        )?;
+        Ok(resolved)
+    })
 }
 
 /// When a quota retry turn may first dispatch. The deadline lives on the turn row, so host
@@ -289,8 +313,8 @@ fn retry_wake_for_account(
     if wait_secs <= 0 || wait_secs > MAX_AUTO_RETRY_WAIT_SECONDS {
         return None;
     }
-    let clamped = wait_secs.max(MIN_AUTO_RETRY_WAIT_SECONDS);
-    Some(now + Duration::seconds(clamped))
+    // The retry waits for the reset itself, and at least the minimum wait.
+    Some(wake.max(now + Duration::seconds(MIN_AUTO_RETRY_WAIT_SECONDS)))
 }
 
 /// The task is active and unarchived, the session is still the current, uncancelled session of
@@ -358,11 +382,16 @@ pub fn handle_rate_limit(
         if !retry_still_owned(database, session, turn)? {
             return Ok(RateLimitOutcome::Superseded);
         }
+        // The failed turn completes in the same transaction that enqueues its retry, so an
+        // interruption leaves either the open turn (observed again) or both rows.
         if let Some(obs) = terminal_observation_json {
-            database.connection().execute(
-                "UPDATE suplex_task_turns SET status = 'completed', terminal_observation = ?1, completed_at = ?2, updated_at = ?2 WHERE id = ?3 AND status <> 'completed'",
+            let completed = database.connection().execute(
+                "UPDATE suplex_task_turns SET status = 'completed', terminal_observation = ?1, completed_at = ?2, updated_at = ?2 WHERE id = ?3 AND status IN ('pending_prompt','prompted','unknown')",
                 params![obs, time, turn.id],
             )?;
+            if completed != 1 {
+                return Ok(RateLimitOutcome::Superseded);
+            }
         }
         root_session_store::insert_pending_turn(
             database,

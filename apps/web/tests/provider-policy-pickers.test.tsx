@@ -27,10 +27,13 @@ const move: MoveResponse = {
 let root: Root | undefined;
 const settle = () => act(async () => { for (let index = 0; index < 5; index += 1) await new Promise(resolve => setTimeout(resolve, 0)); });
 
-function serve(instances: { id: string; provider: string; label: string }[]) {
+function serve(instances: { id: string; provider: string; label: string }[] | "fail") {
   api.readJsonUnchecked.mockImplementation(async (url: string) => {
     if (url === "/api/profiles") return { profiles: [cascade] };
-    if (url === "/api/projects/project/provider-instances") return { instances };
+    if (url === "/api/projects/project/provider-instances") {
+      if (instances === "fail") throw new Error("Service unavailable");
+      return { instances };
+    }
     return {};
   });
 }
@@ -52,10 +55,14 @@ test("a cascading agent is allowed when the project allows one of its provider's
   const instances = [{ id: "inst_named", provider: "codex" as const }];
   expect(isProfileAllowed(namedOnly, cascade, instances)).toBe(true);
   expect(isProfileAllowed(namedOnly, cascade, [{ id: "inst_named", provider: "claude-code" as const }])).toBe(false);
-  expect(isProfileAllowed(namedOnly, cascade)).toBe(false);
-  expect(isProfileAllowed({ allowedProviders: ["codex"], allowedInstanceIds: [] }, cascade)).toBe(true);
-  expect(isProfileAllowed(namedOnly, { provider: "codex", providerInstanceId: "inst_named" })).toBe(true);
-  expect(isProfileAllowed(namedOnly, { provider: "codex", providerInstanceId: null })).toBe(false);
+  expect(isProfileAllowed(namedOnly, cascade, [])).toBe(false);
+  expect(isProfileAllowed({ allowedProviders: ["codex"], allowedInstanceIds: [] }, cascade, [])).toBe(true);
+  expect(isProfileAllowed(namedOnly, { provider: "codex", providerInstanceId: "inst_named" }, [])).toBe(true);
+  expect(isProfileAllowed(namedOnly, { provider: "codex", providerInstanceId: null }, [])).toBe(false);
+  // Unknown named logins keep a cascading agent allowed; a pinned or System agent is still checked.
+  expect(isProfileAllowed(namedOnly, cascade, null)).toBe(true);
+  expect(isProfileAllowed(namedOnly, { provider: "codex", providerInstanceId: null }, null)).toBe(false);
+  expect(isProfileAllowed(namedOnly, { provider: "codex", providerInstanceId: "inst_other" }, null)).toBe(false);
 });
 
 test("the move picker reads the project's named logins and lists the cascading agent", async () => {
@@ -67,4 +74,9 @@ test("the move picker reads the project's named logins and lists the cascading a
 test("the move picker omits the cascading agent when the project allows no login of its provider", async () => {
   serve([{ id: "inst_named", provider: "claude-code", label: "Named" }]);
   expect(await agentLabel()).toBe("profile_cascade");
+});
+
+test("a failed named-login read keeps the cascading agent of a named-only project selected", async () => {
+  serve("fail");
+  expect(await agentLabel()).toBe("Cascade agent");
 });

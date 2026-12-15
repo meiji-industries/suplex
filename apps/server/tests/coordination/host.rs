@@ -3063,6 +3063,63 @@ mod host_tests {
         fs::remove_dir_all(base).unwrap();
     }
 
+    /// After its account is selected, the delegate session stays compatible
+    /// with the task's profile, so the next assignment of the role reuses the
+    /// session and its account instead of starting another session.
+    #[tokio::test]
+    async fn a_bound_cascading_delegate_takes_the_next_assignment_of_its_role() {
+        let (base, database_path, task_id, _home, worker) =
+            reserved_cascade_worker(&["inst_named"], &[]);
+        let turn = {
+            let database = SuplexDatabase::open(&database_path, OpenMode::ReadOnly).unwrap();
+            root_session_store::pending_turns(&database, &worker.id)
+                .unwrap()
+                .remove(0)
+        };
+        let codex = recording_codex(&base);
+        let environment = HashMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
+        recover_prepared_worker(&database_path, &base, &task_id, Some(&codex), &environment)
+            .await
+            .unwrap()
+            .unwrap();
+        wait_for_exit(&database_path, &worker.id, &turn.id).await;
+        let bound = stored_session_profile(&database_path, &worker.id);
+        assert!(bound.has_bound_account());
+        let mut database = SuplexDatabase::open(&database_path, OpenMode::ReadWrite).unwrap();
+        database
+            .connection()
+            .execute(
+                "UPDATE suplex_task_turns SET status = 'completed' WHERE task_id = ?1",
+                [&task_id],
+            )
+            .unwrap();
+        let root = root_session_store::current_root(&database, &task_id)
+            .unwrap()
+            .unwrap();
+        let next = root_session_store::launch_standard_worker(
+            &mut database,
+            &root,
+            "Repair the fixture",
+            "Worker prompt",
+            Some(&serde_json::json!({"kind":"worker","purpose":"implementation"})),
+            Utc::now(),
+        )
+        .unwrap();
+        assert_eq!(next.id, worker.id);
+        let workers: i64 = database
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM suplex_task_sessions WHERE task_id = ?1 AND kind = 'worker'",
+                [&task_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(workers, 1);
+        drop(database);
+        assert_eq!(stored_session_profile(&database_path, &worker.id), bound);
+        fs::remove_dir_all(base).unwrap();
+    }
+
     /// No allowed login for the provider refuses the launch. It never falls
     /// back to the System login.
     #[tokio::test]

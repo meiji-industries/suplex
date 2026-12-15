@@ -123,11 +123,36 @@ pub fn eligible_accounts(
     Ok(accounts)
 }
 
+/// Ready for a fresh selection: no runtime auth failure, no fresh signed-out probe, no active
+/// cooldown, and no freshly observed exhausted window. Unknown observations are ready.
 fn is_candidate_ready(candidate: &AccountCandidate, now: DateTime<Utc>) -> bool {
     let key = candidate.connection_key();
     !connection_cache::HOST.auth_failed(&key)
+        && !provider_usage::HOST.is_signed_out(&key)
         && !provider_usage::HOST.is_rate_limited(&key, now)
         && !provider_usage::HOST.is_exhausted(&key, now)
+}
+
+/// The task's sticky account when it is still eligible; otherwise the first ready candidate in
+/// stack order; otherwise the first candidate without a runtime auth failure, so cached
+/// observations never block a launch outright.
+fn choose_account<'a>(
+    candidates: &'a [AccountCandidate],
+    sticky: Option<&'a AccountCandidate>,
+    now: DateTime<Utc>,
+) -> Option<&'a AccountCandidate> {
+    sticky
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|candidate| is_candidate_ready(candidate, now))
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|candidate| !connection_cache::HOST.auth_failed(&candidate.connection_key()))
+        })
+        .or_else(|| candidates.first())
 }
 
 fn with_account(profile: &TaskProfile, candidate: &AccountCandidate) -> TaskProfile {
@@ -230,20 +255,9 @@ pub fn resolve_initial_session_account(
                         .find(|candidate| candidate.provider_instance_id == bound_id)
                 });
 
-        // Otherwise pick the first ready candidate in stack order; if none is ready, pick the
-        // first non-auth-failed candidate (never hard-block on cached observations).
-        let chosen = sticky
-            .or_else(|| {
-                candidates
-                    .iter()
-                    .find(|candidate| is_candidate_ready(candidate, now))
-            })
-            .or_else(|| {
-                candidates.iter().find(|candidate| {
-                    !connection_cache::HOST.auth_failed(&candidate.connection_key())
-                })
-            })
-            .unwrap_or(&candidates[0]);
+        let Some(chosen) = choose_account(&candidates, sticky, now) else {
+            return Err(TaskError::internal("No eligible login could be selected").into());
+        };
 
         let resolved = with_account(profile, chosen);
         let profile_json = serde_json::to_string(&resolved)?;
@@ -309,8 +323,9 @@ fn retry_wake_for_account(
     let wake = failure_reset
         .filter(|dt| *dt > now)
         .or_else(|| provider_usage::HOST.earliest_reset(key, now))?;
-    let wait_secs = (wake - now).num_seconds();
-    if wait_secs <= 0 || wait_secs > MAX_AUTO_RETRY_WAIT_SECONDS {
+    // Compare the exact interval: a reset 500 ms ahead is a positive wait, not zero.
+    let wait = wake - now;
+    if wait <= Duration::zero() || wait > Duration::seconds(MAX_AUTO_RETRY_WAIT_SECONDS) {
         return None;
     }
     // The retry waits for the reset itself, and at least the minimum wait.
@@ -565,5 +580,86 @@ mod tests {
         );
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn candidate(instance: Option<&str>, home: Option<&str>) -> AccountCandidate {
+        AccountCandidate {
+            provider: HarnessKind::ClaudeCode,
+            provider_instance_id: instance.map(str::to_owned),
+            home_directory: home.map(str::to_owned),
+            label: instance.unwrap_or("System").to_owned(),
+        }
+    }
+
+    /// A fresh task skips a System login a fresh probe found signed out and takes the ready
+    /// named login, before any runtime launch failed. Unknown observations stay ready, and a
+    /// task already bound keeps its account.
+    #[test]
+    fn a_fresh_task_skips_a_freshly_signed_out_system_login() {
+        let now = Utc::now();
+        let home = std::env::temp_dir()
+            .join(format!("suplex-cascade-signed-out-{}", Uuid::new_v4()))
+            .to_string_lossy()
+            .into_owned();
+        let system = candidate(None, None);
+        let named = candidate(Some("inst_named"), Some(&home));
+        let candidates = vec![system.clone(), named.clone()];
+        let system_key = system.connection_key();
+        let observed = |status| provider_usage::AccountQuotaObservation {
+            status,
+            summary: None,
+            account: None,
+            plan: None,
+            windows: Vec::new(),
+            checked_at: rfc3339_millis(now),
+            rate_limited_http: false,
+        };
+
+        // Unknown observations never block: the System login is first in stack order.
+        provider_usage::HOST.forget_for_test(&system_key);
+        assert!(is_candidate_ready(&system, now));
+        assert_eq!(choose_account(&candidates, None, now), Some(&system));
+
+        provider_usage::HOST.seed_for_test(
+            &system_key,
+            observed(provider_usage::ProviderQuotaStatus::SignedOut),
+        );
+        assert!(!connection_cache::HOST.auth_failed(&system_key));
+        assert!(!is_candidate_ready(&system, now));
+        assert!(is_candidate_ready(&named, now));
+        assert_eq!(choose_account(&candidates, None, now), Some(&named));
+        // A task already bound to the System login keeps it.
+        assert_eq!(
+            choose_account(&candidates, Some(&candidates[0]), now),
+            Some(&system)
+        );
+        // With no ready login, the launch still gets a login rather than a gate.
+        assert_eq!(choose_account(&candidates[..1], None, now), Some(&system));
+
+        provider_usage::HOST.forget_for_test(&system_key);
+    }
+
+    #[test]
+    fn a_reset_under_a_second_away_waits_the_minimum_and_one_beyond_six_hours_is_not_automatic() {
+        let now = Utc::now();
+        let key = ConnectionKey {
+            provider: HarnessKind::ClaudeCode,
+            home_directory: Some(format!("/tmp/suplex-retry-wake-{}", Uuid::new_v4())),
+        };
+        let soon = now + Duration::milliseconds(500);
+        assert_eq!(
+            retry_wake_for_account(&key, Some(soon), now),
+            Some(now + Duration::seconds(MIN_AUTO_RETRY_WAIT_SECONDS))
+        );
+        let limit = now + Duration::seconds(MAX_AUTO_RETRY_WAIT_SECONDS);
+        assert_eq!(retry_wake_for_account(&key, Some(limit), now), Some(limit));
+        let beyond = limit + Duration::milliseconds(500);
+        assert_eq!(retry_wake_for_account(&key, Some(beyond), now), None);
+        assert_eq!(
+            retry_wake_for_account(&key, Some(now + Duration::hours(7)), now),
+            None
+        );
+        let later = now + Duration::minutes(30);
+        assert_eq!(retry_wake_for_account(&key, Some(later), now), Some(later));
     }
 }

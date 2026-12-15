@@ -168,6 +168,9 @@ struct RuntimeCooldown {
 struct CacheEntry {
     observed: Option<(Instant, AccountQuotaObservation)>,
     last_good_windows: Vec<UsageWindow>,
+    /// When each window id was last observed. A stream event refreshes only the windows it
+    /// reports, so a merged older window keeps its own age.
+    window_seen: HashMap<String, Instant>,
     last_good_account: Option<String>,
     last_good_plan: Option<String>,
     backoff_until: Option<Instant>,
@@ -300,6 +303,12 @@ impl ProviderUsageCache {
             }
             if !observed.windows.is_empty() {
                 entry.last_good_windows = observed.windows.clone();
+                let seen = Instant::now();
+                entry.window_seen = observed
+                    .windows
+                    .iter()
+                    .map(|window| (window.id.clone(), seen))
+                    .collect();
             } else if matches!(
                 observed.status,
                 ProviderQuotaStatus::Unsupported
@@ -467,13 +476,39 @@ impl ProviderUsageCache {
         if at.elapsed() >= self.fresh_for || observed.status != ProviderQuotaStatus::Ready {
             return false;
         }
+        // Only windows read within the freshness interval exclude the account.
         observed.windows.iter().any(|window| {
-            matches!(
-                window.kind,
-                UsageWindowKind::Session | UsageWindowKind::Weekly | UsageWindowKind::Monthly
-            ) && window.used_percent >= EXHAUSTED_USED_PERCENT
+            self.window_is_fresh(entry, window)
+                && matches!(
+                    window.kind,
+                    UsageWindowKind::Session | UsageWindowKind::Weekly | UsageWindowKind::Monthly
+                )
+                && window.used_percent >= EXHAUSTED_USED_PERCENT
                 && window_reset_in_future(window.resets_at.as_deref(), now)
         })
+    }
+
+    /// A window of a ready observation that was itself read within the freshness interval.
+    fn window_is_fresh(&self, entry: &CacheEntry, window: &UsageWindow) -> bool {
+        entry
+            .window_seen
+            .get(&window.id)
+            .is_some_and(|seen| seen.elapsed() < self.fresh_for)
+    }
+
+    /// True when a fresh probe found this login signed out. Unknown or stale observations
+    /// return `false`.
+    pub fn is_signed_out(&self, key: &ConnectionKey) -> bool {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries
+            .get(key)
+            .and_then(|entry| entry.observed.as_ref())
+            .is_some_and(|(at, observed)| {
+                at.elapsed() < self.fresh_for && observed.status == ProviderQuotaStatus::SignedOut
+            })
     }
 
     /// Earliest known reset timestamp for an account: an active cooldown, or an exhausted window
@@ -493,11 +528,10 @@ impl ProviderUsageCache {
         let window_reset = entry
             .observed
             .as_ref()
-            .filter(|(at, observed)| {
-                at.elapsed() < self.fresh_for && observed.status == ProviderQuotaStatus::Ready
-            })
+            .filter(|(_, observed)| observed.status == ProviderQuotaStatus::Ready)
             .into_iter()
             .flat_map(|(_, observed)| observed.windows.iter())
+            .filter(|window| self.window_is_fresh(entry, window))
             .filter(|window| window.used_percent >= EXHAUSTED_USED_PERCENT)
             .filter_map(|window| {
                 window
@@ -528,7 +562,11 @@ impl ProviderUsageCache {
         let entry = entries.entry(key.clone()).or_default();
         let now_iso = rfc3339_millis(Utc::now());
         let mut merged = entry.last_good_windows.clone();
+        let seen = Instant::now();
         for window in updated_windows {
+            // Only the windows this event reports are observed now; merged older windows
+            // keep the time they were last read.
+            entry.window_seen.insert(window.id.clone(), seen);
             if let Some(existing) = merged.iter_mut().find(|item| item.id == window.id) {
                 *existing = window;
             } else {
@@ -564,9 +602,24 @@ impl ProviderUsageCache {
         if !observed.windows.is_empty() {
             entry.last_good_windows = observed.windows.clone();
         }
+        let seen = Instant::now();
+        entry.window_seen = observed
+            .windows
+            .iter()
+            .map(|window| (window.id.clone(), seen))
+            .collect();
         entry.last_good_account = observed.account.clone();
         entry.last_good_plan = observed.plan.clone();
-        entry.observed = Some((Instant::now(), observed));
+        entry.observed = Some((seen, observed));
+    }
+
+    /// Removes every observation of one account.
+    #[cfg(test)]
+    pub fn forget_for_test(&self, key: &ConnectionKey) {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(key);
     }
 }
 
@@ -2069,6 +2122,25 @@ mod tests {
         // Once the observation expires, it no longer sets a retry time.
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert_eq!(cache.earliest_reset(&key, now), None);
+        assert!(!cache.is_exhausted(&key, now));
+        // A fresh five-hour stream event does not make the expired weekly reading fresh again.
+        let five_hour_reset = now + chrono::Duration::hours(2);
+        cache.record_claude_rate_limit_event(
+            &key,
+            &json!({"type": "rate_limit_event", "rate_limit_info": {"rateLimitType": "five_hour", "utilization": 0.2, "resetsAt": rfc3339_millis(five_hour_reset)}}),
+        );
+        assert_eq!(cache.earliest_reset(&key, now), None);
+        assert!(!cache.is_exhausted(&key, now));
+        // A window the event reports as exhausted is current, so its reset counts.
+        cache.record_claude_rate_limit_event(
+            &key,
+            &json!({"type": "rate_limit_event", "rate_limit_info": {"rateLimitType": "five_hour", "utilization": 1.0, "resetsAt": rfc3339_millis(five_hour_reset)}}),
+        );
+        assert_eq!(
+            cache.earliest_reset(&key, now).map(rfc3339_millis),
+            Some(rfc3339_millis(five_hour_reset))
+        );
+        assert!(cache.is_exhausted(&key, now));
         // A runtime cooldown still does.
         let cooldown = now + chrono::Duration::minutes(20);
         cache.record_rate_limit(&key, cooldown, "limit".into());

@@ -25,7 +25,7 @@ mod tests {
                 "id": "profile_fixed", "name": "Fixed", "role": "worker",
                 "avatarSeed": "0123456789abcdef0123456789abcdef", "provider": "codex",
                 "model": "gpt-6-sol", "reasoningLevel": "medium", "serviceTier": "priority",
-                "providerInstanceId": null, "archivedAt": null,
+                "providerInstanceId": null, "accountMode": "single", "archivedAt": null,
                 "createdAt": "2026-09-24T00:00:00.000Z", "updatedAt": "2026-09-24T00:00:00.000Z"
             }))
             .unwrap()),
@@ -35,7 +35,7 @@ mod tests {
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         assert_eq!(
             body,
-            r#"{"provider":"codex","model":"gpt-6-sol","reasoningLevel":"medium","serviceTier":"priority","providerInstanceId":null,"name":"Fixed","role":"worker","avatarSeed":"0123456789abcdef0123456789abcdef","id":"profile_fixed","archivedAt":null,"createdAt":"2026-09-24T00:00:00.000Z","updatedAt":"2026-09-24T00:00:00.000Z"}"#
+            r#"{"provider":"codex","model":"gpt-6-sol","reasoningLevel":"medium","serviceTier":"priority","providerInstanceId":null,"accountMode":"single","name":"Fixed","role":"worker","avatarSeed":"0123456789abcdef0123456789abcdef","id":"profile_fixed","archivedAt":null,"createdAt":"2026-09-24T00:00:00.000Z","updatedAt":"2026-09-24T00:00:00.000Z"}"#
         );
     }
 

@@ -8,4 +8,6 @@ pub mod provider_catalog;
 pub mod provider_connection;
 pub mod provider_instances;
 pub mod provider_login;
+pub mod provider_quota;
 pub mod provider_readiness;
+pub mod provider_usage;

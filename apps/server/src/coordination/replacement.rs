@@ -12,7 +12,7 @@ use crate::{
         advisor_bridge::AdvisorRole,
         root_prompts::{self, PendingQuestion, without_current_dependency_status},
     },
-    profiles::agent_profiles::{allowed_profile, read_profile},
+    profiles::agent_profiles::read_profile,
     projects::ProjectProviderPolicy,
 };
 use chrono::{DateTime, Utc};
@@ -26,11 +26,16 @@ fn refuse<T>(message: &str) -> DatabaseResult<T> {
 }
 
 /// Refuse a replacement profile that the project's provider policy does not allow.
-fn require_allowed_profile(configuration_json: &str, profile: &TaskProfile) -> DatabaseResult<()> {
+fn require_allowed_profile(
+    database: &SuplexDatabase,
+    configuration_json: &str,
+    profile: &TaskProfile,
+) -> DatabaseResult<()> {
     let configuration: Value = serde_json::from_str(configuration_json)?;
     let policy: Option<ProjectProviderPolicy> =
         serde_json::from_value(configuration["providerPolicy"].clone())?;
-    if !allowed_profile(policy.as_ref(), profile) {
+    if !crate::profiles::agent_profiles::allowed_profile_in_db(database, policy.as_ref(), profile)
+    {
         return refuse("Select an agent with a provider and login allowed by this project");
     }
     Ok(())
@@ -128,7 +133,7 @@ fn worker_profile(
         })?,
         None => previous_profile,
     };
-    require_allowed_profile(configuration_json, &profile)?;
+    require_allowed_profile(database, configuration_json, &profile)?;
     Ok(profile)
 }
 
@@ -350,7 +355,7 @@ fn coordinator_profile(
     let profile = read_profile(database, &request.root_profile_id, "root")?.ok_or_else(|| {
         CoordinationError::refused("The selected Coordinator profile does not exist.")
     })?;
-    require_allowed_profile(configuration_json, &profile)?;
+    require_allowed_profile(database, configuration_json, &profile)?;
     Ok(profile)
 }
 

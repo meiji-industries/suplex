@@ -9,8 +9,9 @@ use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 use crate::platform::database::{DatabaseResult, SuplexDatabase};
+use crate::tasks::control::ProviderAccountMode;
 
-const SELECTION: &str = "SELECT id, name, role, avatar_seed, provider, model, reasoning_level, service_tier, provider_instance_id, archived_at, created_at, updated_at FROM suplex_profiles";
+const SELECTION: &str = "SELECT id, name, role, avatar_seed, provider, model, reasoning_level, service_tier, provider_instance_id, account_mode, archived_at, created_at, updated_at FROM suplex_profiles";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,6 +25,7 @@ pub struct AgentProfile {
     pub reasoning_level: String,
     pub service_tier: String,
     pub provider_instance_id: Option<String>,
+    pub account_mode: ProviderAccountMode,
     pub archived_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -40,6 +42,8 @@ pub struct ProfileInput {
     pub reasoning_level: String,
     pub service_tier: String,
     pub provider_instance_id: Option<String>,
+    #[serde(default)]
+    pub account_mode: Option<ProviderAccountMode>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -54,6 +58,7 @@ pub struct ProfilePatch {
     pub service_tier: Option<String>,
     #[serde(default, deserialize_with = "present_nullable_string")]
     pub provider_instance_id: Option<Option<String>>,
+    pub account_mode: Option<ProviderAccountMode>,
     pub archived: Option<bool>,
 }
 
@@ -96,10 +101,31 @@ fn profile(row: &Row<'_>) -> rusqlite::Result<AgentProfile> {
         reasoning_level: row.get(6)?,
         service_tier: row.get(7)?,
         provider_instance_id: row.get(8)?,
-        archived_at: row.get(9)?,
-        created_at: row.get(10)?,
-        updated_at: row.get(11)?,
+        account_mode: row.get(9)?,
+        archived_at: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
     })
+}
+
+/// Resolves the stored `(account_mode, provider_instance_id)` pair for a profile input.
+/// Cascade mode clears any pinned `provider_instance_id`. An explicit `provider_instance_id`
+/// implies `Single` mode unless `Cascade` was explicitly requested (which clears the pin).
+fn normalize_account_selection(
+    account_mode: Option<ProviderAccountMode>,
+    provider_instance_id: Option<String>,
+) -> (ProviderAccountMode, Option<String>) {
+    match account_mode {
+        Some(ProviderAccountMode::Cascade) => (ProviderAccountMode::Cascade, None),
+        Some(ProviderAccountMode::Single) => (ProviderAccountMode::Single, provider_instance_id),
+        None => {
+            if provider_instance_id.is_some() {
+                (ProviderAccountMode::Single, provider_instance_id)
+            } else {
+                (ProviderAccountMode::Cascade, None)
+            }
+        }
+    }
 }
 
 fn profile_id() -> DatabaseResult<String> {
@@ -264,11 +290,18 @@ pub fn create(
     let id = profile_id()?;
     let now_iso = rfc3339_millis(now);
     database.transaction(false, |database| {
-        assert_name(database, &input.name, "")?;
-        assert_instance(database, input)?;
+        let (account_mode, provider_instance_id) =
+            normalize_account_selection(input.account_mode, input.provider_instance_id.clone());
+        let normalized = ProfileInput {
+            provider_instance_id: provider_instance_id.clone(),
+            account_mode: Some(account_mode),
+            ..input.clone()
+        };
+        assert_name(database, &normalized.name, "")?;
+        assert_instance(database, &normalized)?;
         database.connection().execute(
-            "INSERT INTO suplex_profiles (id, name, role, avatar_seed, provider, model, reasoning_level, service_tier, provider_instance_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
-            params![id, input.name, input.role, input.avatar_seed, input.provider, input.model, input.reasoning_level, input.service_tier, input.provider_instance_id, now_iso],
+            "INSERT INTO suplex_profiles (id, name, role, avatar_seed, provider, model, reasoning_level, service_tier, provider_instance_id, account_mode, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+            params![id, normalized.name, normalized.role, normalized.avatar_seed, normalized.provider, normalized.model, normalized.reasoning_level, normalized.service_tier, provider_instance_id, account_mode, now_iso],
         )?;
         audit(database, user_id, "agent_profile_created", &id, now)?;
         Ok(())
@@ -286,6 +319,17 @@ pub fn update(
     actor(database, user_id, true)?;
     database.transaction(false, |database| {
         let current = get(database, id)?;
+        let requested_instance = changes
+            .provider_instance_id
+            .unwrap_or_else(|| current.provider_instance_id.clone());
+        let requested_mode = match (changes.account_mode, &requested_instance) {
+            (Some(mode), _) => Some(mode),
+            // Explicitly setting a provider_instance_id without account_mode pins to Single.
+            (None, Some(_)) => Some(ProviderAccountMode::Single),
+            (None, None) => Some(current.account_mode),
+        };
+        let (account_mode, provider_instance_id) =
+            normalize_account_selection(requested_mode, requested_instance);
         let input = ProfileInput {
             name: changes.name.unwrap_or_else(|| current.name.clone()),
             role: changes.role.unwrap_or_else(|| current.role.clone()),
@@ -294,7 +338,8 @@ pub fn update(
             model: changes.model.unwrap_or_else(|| current.model.clone()),
             reasoning_level: changes.reasoning_level.unwrap_or_else(|| current.reasoning_level.clone()),
             service_tier: changes.service_tier.unwrap_or_else(|| current.service_tier.clone()),
-            provider_instance_id: changes.provider_instance_id.unwrap_or_else(|| current.provider_instance_id.clone()),
+            provider_instance_id,
+            account_mode: Some(account_mode),
         };
         assert_name(database, &input.name, id)?;
         assert_provider_enabled(
@@ -328,8 +373,8 @@ pub fn update(
             Some(false) => None,
         };
         database.connection().execute(
-            "UPDATE suplex_profiles SET name = ?1, role = ?2, avatar_seed = ?3, provider = ?4, model = ?5, reasoning_level = ?6, service_tier = ?7, provider_instance_id = ?8, archived_at = ?9, updated_at = ?10 WHERE id = ?11",
-            params![input.name, input.role, input.avatar_seed, input.provider, input.model, input.reasoning_level, input.service_tier, input.provider_instance_id, archived_at, now_iso, id],
+            "UPDATE suplex_profiles SET name = ?1, role = ?2, avatar_seed = ?3, provider = ?4, model = ?5, reasoning_level = ?6, service_tier = ?7, provider_instance_id = ?8, account_mode = ?9, archived_at = ?10, updated_at = ?11 WHERE id = ?12",
+            params![input.name, input.role, input.avatar_seed, input.provider, input.model, input.reasoning_level, input.service_tier, input.provider_instance_id, account_mode, archived_at, now_iso, id],
         )?;
         audit(database, user_id, "agent_profile_updated", id, now)?;
         get(database, id)
@@ -366,6 +411,7 @@ pub fn duplicate(
         reasoning_level: source.reasoning_level,
         service_tier: source.service_tier,
         provider_instance_id: source.provider_instance_id,
+        account_mode: Some(source.account_mode),
     };
     create(database, user_id, &input, now)
 }
@@ -631,23 +677,56 @@ pub(crate) fn policy_allows(
     }
 }
 
+/// Checks whether a project's provider policy allows this task profile,
+/// accounting for cascade mode (allowed if the system login or any dedicated
+/// instance of the provider is permitted by the policy).
+pub(crate) fn allowed_profile_in_db(
+    database: &SuplexDatabase,
+    policy: Option<&ProjectProviderPolicy>,
+    profile: &TaskProfile,
+) -> bool {
+    let Some(policy) = policy else {
+        return true;
+    };
+    if profile.is_cascading() {
+        if policy.allowed_providers.contains(&profile.provider) {
+            return true;
+        }
+        if policy.allowed_instance_ids.is_empty() {
+            return false;
+        }
+        return crate::profiles::provider_instances::list_for_provider(database, profile.provider)
+            .ok()
+            .is_some_and(|instances| {
+                instances
+                    .iter()
+                    .any(|instance| policy.allowed_instance_ids.iter().any(|id| id == &instance.id))
+            });
+    }
+    policy_allows(Some(policy), profile.provider, profile.provider_instance_id())
+}
+
 pub(crate) fn read_profile(
     database: &SuplexDatabase,
     id: &str,
     role: &str,
 ) -> DatabaseResult<Option<TaskProfile>> {
     let profile = database.connection().query_row(
-            "SELECT p.id, p.provider, p.model, p.reasoning_level, p.service_tier, p.provider_instance_id, i.home_directory FROM suplex_profiles p LEFT JOIN suplex_provider_instances i ON i.id = p.provider_instance_id WHERE p.id = ?1 AND p.role = ?2 AND p.archived_at IS NULL",
+            "SELECT p.id, p.provider, p.model, p.reasoning_level, p.service_tier, p.provider_instance_id, i.home_directory, p.account_mode FROM suplex_profiles p LEFT JOIN suplex_provider_instances i ON i.id = p.provider_instance_id WHERE p.id = ?1 AND p.role = ?2 AND p.archived_at IS NULL",
             params![id, role],
-            |row| Ok(TaskProfile {
-                profile_id: row.get(0)?,
-                provider: row.get(1)?,
-                model: row.get(2)?,
-                reasoning_level: row.get(3)?,
-                service_tier: row.get(4)?,
-                provider_instance_id: Some(row.get(5)?),
-                instance_home_directory: Some(row.get(6)?),
-            }),
+            |row| {
+                let account_mode: ProviderAccountMode = row.get(7)?;
+                Ok(TaskProfile {
+                    profile_id: row.get(0)?,
+                    provider: row.get(1)?,
+                    model: row.get(2)?,
+                    reasoning_level: row.get(3)?,
+                    service_tier: row.get(4)?,
+                    provider_instance_id: Some(row.get(5)?),
+                    instance_home_directory: Some(row.get(6)?),
+                    account_mode: Some(account_mode),
+                })
+            },
         ).optional()?;
     Ok(profile)
 }
@@ -773,6 +852,7 @@ mod tests {
                 reasoning_level: "high".into(),
                 service_tier: "default".into(),
                 provider_instance_id: None,
+                account_mode: None,
             };
             let created = create(&mut database, &admin, &input, now).unwrap_err();
             assert_eq!(
@@ -936,6 +1016,7 @@ mod tests {
             reasoning_level: "medium".to_owned(),
             service_tier: "priority".to_owned(),
             provider_instance_id: None,
+            account_mode: None,
         };
         let created = create(&mut database, &admin.user.id, &input, now).unwrap();
         assert!(created.id.starts_with("profile_"));

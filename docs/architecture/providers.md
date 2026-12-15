@@ -41,8 +41,36 @@ Headless processes need the host's executable path and tool configuration.
 the inherited environment, applies the Worker Git guard where needed, then
 adds task and project settings. A dedicated Claude login keeps general host
 settings such as `PATH` and `HOME` but removes inherited Claude credentials
-and routing settings before selecting its own configuration directory. The
-Herdr display Shell is a different process: a command succeeding there does
-not establish that the headless agent has the same authentication.
+and routing settings before selecting its own configuration directory. A
+dedicated Codex login similarly removes inherited OpenAI and Codex routing
+variables before setting `CODEX_HOME`. The Herdr display Shell is a different
+process: a command succeeding there does not establish that the headless agent
+has the same authentication.
+
+## Quota observation and multi-account cascading
+
+[Provider usage](../../apps/server/src/profiles/provider_usage.rs) reads live
+subscription quota windows (such as 5-hour and weekly limits) for Claude Code
+and Codex CLI using existing CLI credentials strictly read-only. Suplex never
+refreshes OAuth tokens and caches per-account reads for at least 5 minutes to
+avoid upstream throttling. Claude Code turns also feed streamed
+`rate_limit_event` updates into the host cache with no extra HTTP requests.
+Quota observations are display data and scheduling hints; unknown or stale
+observations never block commands or execution.
+
+Agent profiles on multi-account providers (`claude-code`, `codex`) default to
+`ProviderAccountMode::Cascade` (`All accounts`) and can also be pinned to a
+single account (`Single`). [Cascade](../../apps/server/src/coordination/cascade.rs)
+filters eligible accounts by the project's provider policy in stack order
+(System login, then named instances by `sort_order`). Before launching a fresh
+session, Suplex selects the first account that is not auth-failed, cooled down,
+or freshly observed at quota exhaustion. When a turn stops with a
+[rate limit](../../apps/server/src/profiles/provider_quota.rs) or auth failure,
+Suplex records a cooldown on that account and automatically cascades to the
+next eligible account—reusing the exact prompt on first-turn failures and
+creating a fresh successor session with a structured handoff on later turns so
+earlier transcripts stay readable under their originating login. If every
+eligible account is rate-limited with a near-term reset, Suplex schedules an
+automatic retry via `wake_at`.
 
 [Architecture index](README.md)

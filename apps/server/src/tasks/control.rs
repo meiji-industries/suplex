@@ -126,6 +126,14 @@ wire_enum! {
     }
 }
 
+wire_enum! {
+    /// How an agent profile chooses provider accounts when a provider has multiple logins.
+    pub enum ProviderAccountMode {
+        Cascade = "cascade",
+        Single = "single",
+    }
+}
+
 /// TypeScript `TaskProfile`: the agent profile a task or session captured.
 /// The instance fields are optional in older snapshots, and a snapshot
 /// serializes with exactly the fields it was saved with.
@@ -151,6 +159,9 @@ pub struct TaskProfile {
     )]
     #[ts(optional, type = "string | null")]
     pub instance_home_directory: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub account_mode: Option<ProviderAccountMode>,
 }
 
 impl TaskProfile {
@@ -160,6 +171,19 @@ impl TaskProfile {
 
     pub fn instance_home_directory(&self) -> Option<&str> {
         self.instance_home_directory.as_ref()?.as_deref()
+    }
+
+    /// Effective account selection mode. Legacy snapshots without `account_mode` stay pinned.
+    pub fn effective_account_mode(&self) -> ProviderAccountMode {
+        match self.account_mode {
+            Some(mode) => mode,
+            None => ProviderAccountMode::Single,
+        }
+    }
+
+    pub fn is_cascading(&self) -> bool {
+        self.effective_account_mode() == ProviderAccountMode::Cascade
+            && crate::profiles::provider_instances::supports_instances(self.provider.as_str())
     }
 }
 
@@ -214,6 +238,7 @@ impl TaskControlRow {
             service_tier: crate::tasks::control::ServiceTier::Default,
             provider_instance_id: None,
             instance_home_directory: None,
+            account_mode: None,
         };
         Self {
             task_id: "task".into(),

@@ -286,6 +286,13 @@ pub struct ProviderInstanceCreateBody {
     pub label: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInstanceReorderBody {
+    pub provider: String,
+    pub instance_ids: Vec<String>,
+}
+
 fn environment_reference(value: &str, _: &()) -> garde::Result {
     let mut chars = value.chars();
     rule(
@@ -781,6 +788,15 @@ impl Contract for ProviderInstanceCreateBody {
     }
 }
 
+impl Contract for ProviderInstanceReorderBody {
+    fn schema(input: Option<&Value>) -> ContractResult<Value> {
+        Fields::new(input)?
+            .req("provider", one_of(HARNESSES))
+            .req("instanceIds", list(text(1, MAX), 0, MAX))
+            .strict()
+    }
+}
+
 /// `POST /api/admin/local-endpoints/test`: the fields to check before Add.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -832,8 +848,8 @@ fn profile_fields(input: Option<&Value>, patch: bool) -> ContractResult<Fields<'
             "invalid_format",
         )
     }
-    // `providerInstanceId` is always optional; the order is the Zod shape's.
-    let parsers: [(&'static str, bool, Parse); 8] = [
+    // `providerInstanceId` and `accountMode` are always optional; the order is the Zod shape's.
+    let parsers: [(&'static str, bool, Parse); 9] = [
         ("provider", patch, &one_of(HARNESSES)),
         ("model", patch, &|input| {
             super::string(input, true, (1, 256), Some(model))
@@ -845,6 +861,7 @@ fn profile_fields(input: Option<&Value>, patch: bool) -> ContractResult<Fields<'
         ),
         ("serviceTier", patch, &one_of(&["default", "priority"])),
         ("providerInstanceId", true, &nullable(text(1, MAX))),
+        ("accountMode", true, &one_of(&["cascade", "single"])),
         ("name", patch, &trimmed(1, MAX)),
         ("role", patch, &one_of(&["root", "worker"])),
         ("avatarSeed", patch, &formatted(0, MAX, avatar)),

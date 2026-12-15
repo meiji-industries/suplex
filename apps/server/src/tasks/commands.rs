@@ -188,7 +188,11 @@ fn selected_profile_with(
         .ok_or_else(|| TaskError::new("The selected agent profile does not exist", 422))?;
     let usable = |profile: &TaskProfile| {
         require_enabled(profile.provider.as_str(), antigravity_enabled).is_ok()
-            && allowed_profile(project.provider_policy.as_ref(), profile)
+            && crate::profiles::agent_profiles::allowed_profile_in_db(
+                database,
+                project.provider_policy.as_ref(),
+                profile,
+            )
     };
     // A selected or default Antigravity agent is an error, not a reason to
     // use another agent.

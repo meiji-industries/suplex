@@ -1,0 +1,1941 @@
+//! Host-wide read-only provider quota and rate-limit observation cache.
+//!
+//! Fetches subscription utilization windows (for example 5-hour and weekly
+//! limits) for Claude Code and Codex CLI using existing CLI credentials
+//! strictly read-only: Suplex never refreshes OAuth tokens, never alters CLI
+//! auth files, and caches results for at least 5 minutes per account to avoid
+//! upstream throttling.
+//!
+//! All quota observations are display data and scheduling hints. Unknown or
+//! stale observations never block commands or agent execution.
+
+use std::{
+    collections::HashMap,
+    fs,
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{Arc, LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+
+use base64::Engine;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use ts_rs::TS;
+
+use crate::{
+    platform::database::SuplexDatabase,
+    profiles::{
+        agent_profiles::home_directory,
+        connection_cache::{self, ConnectionKey},
+        provider_auth::provider_label,
+        provider_instances::{self, ProviderInstanceRecord},
+        provider_readiness,
+    },
+    shared::time::rfc3339_millis,
+    tasks::control::HarnessKind,
+};
+
+crate::shared::wire_enum! {
+    /// Classification of one provider quota window.
+    pub enum UsageWindowKind {
+        Session = "session",
+        Weekly = "weekly",
+        Model = "model",
+        Monthly = "monthly",
+        Other = "other",
+    }
+}
+
+crate::shared::wire_enum! {
+    /// Live quota observation state for one provider account.
+    pub enum ProviderQuotaStatus {
+        Ready = "ready",
+        RateLimited = "rate-limited",
+        TokenStale = "token-stale",
+        TokenExpired = "token-expired",
+        Unsupported = "unsupported",
+        SignedOut = "signed-out",
+        Unavailable = "unavailable",
+        Loading = "loading",
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UsageWindow {
+    pub id: String,
+    pub kind: UsageWindowKind,
+    pub label: String,
+    pub used_percent: f64,
+    pub remaining_percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub resets_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub window_minutes: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AccountUsageSnapshot {
+    pub provider: HarnessKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub provider_instance_id: Option<String>,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub plan: Option<String>,
+    pub sort_order: i64,
+    pub status: ProviderQuotaStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub summary: Option<String>,
+    pub windows: Vec<UsageWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cooldown_until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cooldown_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub checked_at: Option<String>,
+    pub stale: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ProviderPoolSummary {
+    pub provider: HarnessKind,
+    pub label: String,
+    pub account_count: u32,
+    pub available_accounts: u32,
+    pub pooled_windows: Vec<UsageWindow>,
+    pub accounts: Vec<AccountUsageSnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ProviderUsageResponse {
+    pub observed_at: String,
+    pub providers: Vec<ProviderPoolSummary>,
+}
+
+/// Minimum cache TTL between automatic quota probes (5 minutes to avoid Anthropic 429 throttling).
+pub const FRESH_FOR: Duration = Duration::from_secs(300);
+/// Floor between explicit manual refreshes of one account.
+pub const MANUAL_REFRESH_FLOOR: Duration = Duration::from_secs(30);
+/// Backoff after receiving HTTP 429 from an upstream usage endpoint.
+pub const RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(600);
+/// Utilization threshold at or above which an account is treated as exhausted for cascade pre-selection.
+pub const EXHAUSTED_USED_PERCENT: f64 = 98.0;
+
+const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccountQuotaObservation {
+    pub status: ProviderQuotaStatus,
+    pub summary: Option<String>,
+    pub account: Option<String>,
+    pub plan: Option<String>,
+    pub windows: Vec<UsageWindow>,
+    pub checked_at: String,
+    pub rate_limited_http: bool,
+}
+
+#[derive(Clone, Debug)]
+struct RuntimeCooldown {
+    until: DateTime<Utc>,
+    reason: String,
+}
+
+#[derive(Default)]
+struct CacheEntry {
+    observed: Option<(Instant, AccountQuotaObservation)>,
+    last_good_windows: Vec<UsageWindow>,
+    last_good_account: Option<String>,
+    last_good_plan: Option<String>,
+    backoff_until: Option<Instant>,
+    cooldown: Option<RuntimeCooldown>,
+    probing: bool,
+}
+
+type Fetcher = Arc<
+    dyn Fn(ConnectionKey) -> Pin<Box<dyn Future<Output = AccountQuotaObservation> + Send>>
+        + Send
+        + Sync,
+>;
+
+struct ProbingGuard {
+    cache: Arc<ProviderUsageCache>,
+    key: ConnectionKey,
+}
+
+impl Drop for ProbingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut entries) = self.cache.entries.lock()
+            && let Some(entry) = entries.get_mut(&self.key)
+        {
+            entry.probing = false;
+        }
+    }
+}
+
+pub struct ProviderUsageCache {
+    entries: Mutex<HashMap<ConnectionKey, CacheEntry>>,
+    fetcher: Fetcher,
+    fresh_for: Duration,
+    manual_floor: Duration,
+}
+
+pub static HOST: LazyLock<Arc<ProviderUsageCache>> = LazyLock::new(|| {
+    ProviderUsageCache::new(
+        FRESH_FOR,
+        MANUAL_REFRESH_FLOOR,
+        Arc::new(|key| Box::pin(fetch_account_quota(key))),
+    )
+});
+
+impl ProviderUsageCache {
+    pub fn new(fresh_for: Duration, manual_floor: Duration, fetcher: Fetcher) -> Arc<Self> {
+        Arc::new(Self {
+            entries: Mutex::default(),
+            fetcher,
+            fresh_for,
+            manual_floor,
+        })
+    }
+
+    /// Reads the current cached quota for one account without blocking, starting a
+    /// background refresh if missing or stale.
+    pub fn read(self: &Arc<Self>, key: &ConnectionKey, now: DateTime<Utc>) -> CachedAccountQuota {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = entries.entry(key.clone()).or_default();
+        self.clear_expired_cooldown(entry, now);
+
+        let needs_refresh = match &entry.observed {
+            None => true,
+            Some((at, _)) => at.elapsed() >= self.fresh_for,
+        };
+        let backed_off = entry
+            .backoff_until
+            .is_some_and(|until| Instant::now() < until);
+
+        if needs_refresh && !backed_off && !entry.probing {
+            self.spawn_fetch(entry, key.clone());
+        }
+
+        self.snapshot_entry(entry, now)
+    }
+
+    /// Triggers a refresh if outside the manual floor and backoff window, and waits
+    /// for it to complete (up to `wait_timeout`) if launched.
+    pub async fn refresh_keys(
+        self: &Arc<Self>,
+        keys: &[ConnectionKey],
+        wait_timeout: Duration,
+    ) {
+        let mut handles = Vec::new();
+        {
+            let mut entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for key in keys {
+                let entry = entries.entry(key.clone()).or_default();
+                let backed_off = entry
+                    .backoff_until
+                    .is_some_and(|until| Instant::now() < until);
+                let too_recent = entry
+                    .observed
+                    .as_ref()
+                    .is_some_and(|(at, _)| at.elapsed() < self.manual_floor);
+                if !backed_off && !too_recent && !entry.probing {
+                    handles.push(self.spawn_fetch(entry, key.clone()));
+                }
+            }
+        }
+        if !handles.is_empty() {
+            let _ = tokio::time::timeout(wait_timeout, futures::future::join_all(handles)).await;
+        }
+    }
+
+    fn spawn_fetch(
+        self: &Arc<Self>,
+        entry: &mut CacheEntry,
+        key: ConnectionKey,
+    ) -> tokio::task::JoinHandle<()> {
+        entry.probing = true;
+        let guard = ProbingGuard {
+            cache: self.clone(),
+            key: key.clone(),
+        };
+        let fut = (self.fetcher)(key);
+        tokio::spawn(async move {
+            let observed = fut.await;
+            let mut entries = guard
+                .cache
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = entries.entry(guard.key.clone()).or_default();
+            if observed.rate_limited_http {
+                entry.backoff_until = Some(Instant::now() + RATE_LIMIT_BACKOFF);
+            } else {
+                entry.backoff_until = None;
+            }
+            if !observed.windows.is_empty() {
+                entry.last_good_windows = observed.windows.clone();
+            } else if matches!(
+                observed.status,
+                ProviderQuotaStatus::Unsupported
+                    | ProviderQuotaStatus::SignedOut
+                    | ProviderQuotaStatus::TokenExpired
+            ) {
+                entry.last_good_windows.clear();
+            }
+            if observed.account.is_some() {
+                entry.last_good_account = observed.account.clone();
+            }
+            if observed.plan.is_some() {
+                entry.last_good_plan = observed.plan.clone();
+            }
+            entry.observed = Some((Instant::now(), observed));
+            drop(entries);
+            drop(guard);
+        })
+    }
+
+    fn clear_expired_cooldown(&self, entry: &mut CacheEntry, now: DateTime<Utc>) {
+        if entry
+            .cooldown
+            .as_ref()
+            .is_some_and(|cooldown| cooldown.until <= now)
+        {
+            entry.cooldown = None;
+        }
+    }
+
+    fn snapshot_entry(&self, entry: &CacheEntry, now: DateTime<Utc>) -> CachedAccountQuota {
+        let active_cooldown = entry
+            .cooldown
+            .as_ref()
+            .filter(|cooldown| cooldown.until > now);
+
+        let (base_status, summary, account, plan, windows, checked_at, stale) =
+            match &entry.observed {
+                None => (
+                    if entry.probing {
+                        ProviderQuotaStatus::Loading
+                    } else {
+                        ProviderQuotaStatus::Unavailable
+                    },
+                    None,
+                    entry.last_good_account.clone(),
+                    entry.last_good_plan.clone(),
+                    entry.last_good_windows.clone(),
+                    None,
+                    false,
+                ),
+                Some((_, observed)) => {
+                    let is_transient_fail = observed.status == ProviderQuotaStatus::Unavailable
+                        && !entry.last_good_windows.is_empty();
+                    let windows = if observed.windows.is_empty() && is_transient_fail {
+                        entry.last_good_windows.clone()
+                    } else {
+                        observed.windows.clone()
+                    };
+                    let status = if is_transient_fail {
+                        ProviderQuotaStatus::Ready
+                    } else {
+                        observed.status
+                    };
+                    (
+                        status,
+                        observed.summary.clone(),
+                        observed
+                            .account
+                            .clone()
+                            .or_else(|| entry.last_good_account.clone()),
+                        observed
+                            .plan
+                            .clone()
+                            .or_else(|| entry.last_good_plan.clone()),
+                        windows,
+                        Some(observed.checked_at.clone()),
+                        is_transient_fail,
+                    )
+                }
+            };
+
+        let status = if active_cooldown.is_some() {
+            ProviderQuotaStatus::RateLimited
+        } else {
+            base_status
+        };
+
+        CachedAccountQuota {
+            status,
+            summary,
+            account,
+            plan,
+            windows,
+            cooldown_until: active_cooldown.map(|cooldown| rfc3339_millis(cooldown.until)),
+            cooldown_reason: active_cooldown.map(|cooldown| cooldown.reason.clone()),
+            checked_at,
+            stale,
+        }
+    }
+
+    /// Records a runtime-observed rate limit / quota exhaustion on an account so
+    /// cascading immediately shifts traffic to another eligible account.
+    pub fn record_rate_limit(
+        &self,
+        key: &ConnectionKey,
+        until: DateTime<Utc>,
+        reason: String,
+    ) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = entries.entry(key.clone()).or_default();
+        entry.cooldown = Some(RuntimeCooldown { until, reason });
+    }
+
+    /// Clears any runtime rate-limit cooldown after a turn succeeds on this account.
+    pub fn clear_rate_limit(&self, key: &ConnectionKey) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = entries.get_mut(key) {
+            entry.cooldown = None;
+        }
+    }
+
+    /// Returns the active runtime cooldown timestamp if this account is currently cooled down.
+    pub fn cooldown_until(&self, key: &ConnectionKey, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = entries.get_mut(key)?;
+        self.clear_expired_cooldown(entry, now);
+        entry.cooldown.as_ref().map(|cooldown| cooldown.until)
+    }
+
+    /// True if a runtime turn observed rate limiting on this account and its cooldown has not elapsed.
+    pub fn is_rate_limited(&self, key: &ConnectionKey, now: DateTime<Utc>) -> bool {
+        self.cooldown_until(key, now).is_some()
+    }
+
+    /// True only when fresh quota data shows a primary general window (`session` or `weekly`)
+    /// at or above `EXHAUSTED_USED_PERCENT` whose reset time has not yet passed.
+    /// Unknown, stale, or unsupported observations always return `false`.
+    pub fn is_exhausted(&self, key: &ConnectionKey, now: DateTime<Utc>) -> bool {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = entries.get(key) else {
+            return false;
+        };
+        if entry
+            .cooldown
+            .as_ref()
+            .is_some_and(|cooldown| cooldown.until > now)
+        {
+            return true;
+        }
+        let Some((at, observed)) = &entry.observed else {
+            return false;
+        };
+        if at.elapsed() >= self.fresh_for || observed.status != ProviderQuotaStatus::Ready {
+            return false;
+        }
+        observed.windows.iter().any(|window| {
+            matches!(
+                window.kind,
+                UsageWindowKind::Session | UsageWindowKind::Weekly | UsageWindowKind::Monthly
+            ) && window.used_percent >= EXHAUSTED_USED_PERCENT
+                && window_reset_in_future(window.resets_at.as_deref(), now)
+        })
+    }
+
+    /// Earliest known reset timestamp for an account (from active cooldown or exhausted windows).
+    pub fn earliest_reset(&self, key: &ConnectionKey, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = entries.get(key)?;
+        let cooldown = entry
+            .cooldown
+            .as_ref()
+            .filter(|cooldown| cooldown.until > now)
+            .map(|cooldown| cooldown.until);
+        let window_reset = entry
+            .observed
+            .as_ref()
+            .into_iter()
+            .flat_map(|(_, observed)| observed.windows.iter())
+            .filter(|window| window.used_percent >= EXHAUSTED_USED_PERCENT)
+            .filter_map(|window| {
+                window
+                    .resets_at
+                    .as_deref()
+                    .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                    .map(|time| time.with_timezone(&Utc))
+                    .filter(|time| *time > now)
+            })
+            .min();
+        match (cooldown, window_reset) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Passively ingests a live Claude Code stream-json `rate_limit_event` with zero HTTP calls.
+    pub fn record_claude_rate_limit_event(&self, key: &ConnectionKey, event: &Value) {
+        let Some(updated_windows) = parse_claude_rate_limit_event(event) else {
+            return;
+        };
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = entries.entry(key.clone()).or_default();
+        let now_iso = rfc3339_millis(Utc::now());
+        let mut merged = entry.last_good_windows.clone();
+        for window in updated_windows {
+            if let Some(existing) = merged.iter_mut().find(|item| item.id == window.id) {
+                *existing = window;
+            } else {
+                merged.push(window);
+            }
+        }
+        entry.last_good_windows = merged.clone();
+        let existing_account = entry.last_good_account.clone();
+        let existing_plan = entry.last_good_plan.clone();
+        entry.observed = Some((
+            Instant::now(),
+            AccountQuotaObservation {
+                status: ProviderQuotaStatus::Ready,
+                summary: None,
+                account: existing_account,
+                plan: existing_plan,
+                windows: merged,
+                checked_at: now_iso,
+                rate_limited_http: false,
+            },
+        ));
+    }
+
+    /// Injects a test observation directly.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn seed_for_test(&self, key: &ConnectionKey, observed: AccountQuotaObservation) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = entries.entry(key.clone()).or_default();
+        if !observed.windows.is_empty() {
+            entry.last_good_windows = observed.windows.clone();
+        }
+        entry.last_good_account = observed.account.clone();
+        entry.last_good_plan = observed.plan.clone();
+        entry.observed = Some((Instant::now(), observed));
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CachedAccountQuota {
+    pub status: ProviderQuotaStatus,
+    pub summary: Option<String>,
+    pub account: Option<String>,
+    pub plan: Option<String>,
+    pub windows: Vec<UsageWindow>,
+    pub cooldown_until: Option<String>,
+    pub cooldown_reason: Option<String>,
+    pub checked_at: Option<String>,
+    pub stale: bool,
+}
+
+fn window_reset_in_future(resets_at: Option<&str>, now: DateTime<Utc>) -> bool {
+    match resets_at {
+        None => true,
+        Some(raw) => DateTime::parse_from_rfc3339(raw)
+            .map(|parsed| parsed.with_timezone(&Utc) > now)
+            .unwrap_or(true),
+    }
+}
+
+/// Builds the full `ProviderUsageResponse` for every quota-capable provider
+/// (`claude-code`, `codex`) installed on this host or having dedicated instances.
+pub fn build_response(
+    cache: &Arc<ProviderUsageCache>,
+    instances: &[ProviderInstanceRecord],
+    now: DateTime<Utc>,
+) -> ProviderUsageResponse {
+    let mut providers = Vec::new();
+    for provider in [HarnessKind::ClaudeCode, HarnessKind::Codex] {
+        let provider_instances: Vec<&ProviderInstanceRecord> = instances
+            .iter()
+            .filter(|instance| instance.provider == provider)
+            .collect();
+        let installed = provider_readiness::resolve_executable(provider.as_str()).is_ok();
+        if !installed && provider_instances.is_empty() {
+            continue;
+        }
+        let mut accounts = Vec::new();
+        // System login (sort_order = 0)
+        let system_key = ConnectionKey {
+            provider,
+            home_directory: None,
+        };
+        accounts.push(account_snapshot(
+            cache,
+            &system_key,
+            None,
+            "System".into(),
+            0,
+            now,
+        ));
+        // Named company instances in stack order
+        for instance in provider_instances {
+            let key = ConnectionKey {
+                provider,
+                home_directory: Some(instance.home_directory.clone()),
+            };
+            accounts.push(account_snapshot(
+                cache,
+                &key,
+                Some(instance.id.clone()),
+                instance.label.clone(),
+                instance.sort_order,
+                now,
+            ));
+        }
+
+        let pooled_windows = compute_pooled_windows(&accounts, now);
+        let available_accounts = accounts
+            .iter()
+            .filter(|account| is_account_available(account, now))
+            .count() as u32;
+        let account_count = accounts.len() as u32;
+        providers.push(ProviderPoolSummary {
+            provider,
+            label: provider_label(provider).into(),
+            account_count,
+            available_accounts,
+            pooled_windows,
+            accounts,
+        });
+    }
+    ProviderUsageResponse {
+        observed_at: rfc3339_millis(now),
+        providers,
+    }
+}
+
+/// Lists every `ConnectionKey` tracked by the provider usage view.
+pub fn tracked_keys(database: &SuplexDatabase) -> Vec<ConnectionKey> {
+    let instances = provider_instances::list_all(database).unwrap_or_default();
+    let mut keys = Vec::new();
+    for provider in [HarnessKind::ClaudeCode, HarnessKind::Codex] {
+        let provider_instances: Vec<&ProviderInstanceRecord> = instances
+            .iter()
+            .filter(|instance| instance.provider == provider)
+            .collect();
+        let installed = provider_readiness::resolve_executable(provider.as_str()).is_ok();
+        if !installed && provider_instances.is_empty() {
+            continue;
+        }
+        keys.push(ConnectionKey {
+            provider,
+            home_directory: None,
+        });
+        for instance in provider_instances {
+            keys.push(ConnectionKey {
+                provider,
+                home_directory: Some(instance.home_directory.clone()),
+            });
+        }
+    }
+    keys
+}
+
+fn account_snapshot(
+    cache: &Arc<ProviderUsageCache>,
+    key: &ConnectionKey,
+    provider_instance_id: Option<String>,
+    label: String,
+    sort_order: i64,
+    now: DateTime<Utc>,
+) -> AccountUsageSnapshot {
+    let quota = cache.read(key, now);
+    let status = if connection_cache::HOST.auth_failed(key)
+        && !matches!(
+            quota.status,
+            ProviderQuotaStatus::SignedOut | ProviderQuotaStatus::TokenExpired
+        ) {
+        ProviderQuotaStatus::TokenExpired
+    } else {
+        quota.status
+    };
+    AccountUsageSnapshot {
+        provider: key.provider,
+        provider_instance_id,
+        label,
+        account: quota.account,
+        plan: quota.plan,
+        sort_order,
+        status,
+        summary: quota.summary,
+        windows: quota.windows,
+        cooldown_until: quota.cooldown_until,
+        cooldown_reason: quota.cooldown_reason,
+        checked_at: quota.checked_at,
+        stale: quota.stale,
+    }
+}
+
+fn is_account_available(account: &AccountUsageSnapshot, now: DateTime<Utc>) -> bool {
+    if !matches!(account.status, ProviderQuotaStatus::Ready) {
+        return false;
+    }
+    !account.windows.iter().any(|window| {
+        matches!(
+            window.kind,
+            UsageWindowKind::Session | UsageWindowKind::Weekly | UsageWindowKind::Monthly
+        ) && window.used_percent >= EXHAUSTED_USED_PERCENT
+            && window_reset_in_future(window.resets_at.as_deref(), now)
+    })
+}
+
+/// Computes pooled utilization across all accounts that report quota windows for a provider.
+pub fn compute_pooled_windows(
+    accounts: &[AccountUsageSnapshot],
+    now: DateTime<Utc>,
+) -> Vec<UsageWindow> {
+    let mut pooled = Vec::new();
+    for (kind, id, label, default_minutes) in [
+        (UsageWindowKind::Session, "pooled_session", "5-hour", 300),
+        (UsageWindowKind::Weekly, "pooled_weekly", "Weekly", 10_080),
+    ] {
+        let matching: Vec<&UsageWindow> = accounts
+            .iter()
+            .filter(|account| {
+                matches!(
+                    account.status,
+                    ProviderQuotaStatus::Ready | ProviderQuotaStatus::RateLimited
+                )
+            })
+            .filter_map(|account| account.windows.iter().find(|window| window.kind == kind))
+            .collect();
+        if matching.is_empty() {
+            continue;
+        }
+        let sum_used: f64 = matching.iter().map(|window| window.used_percent).sum();
+        let avg_used = (sum_used / matching.len() as f64).clamp(0.0, 100.0);
+        let avg_used_rounded = (avg_used * 10.0).round() / 10.0;
+        let remaining = ((100.0 - avg_used_rounded) * 10.0).round() / 10.0;
+        // Soonest future reset among accounts with usage > 0 (or soonest overall if all 0).
+        let resets_at = soonest_reset(&matching, now, true)
+            .or_else(|| soonest_reset(&matching, now, false));
+        let window_minutes = matching
+            .first()
+            .and_then(|window| window.window_minutes)
+            .or(Some(default_minutes));
+        pooled.push(UsageWindow {
+            id: id.into(),
+            kind,
+            label: label.into(),
+            used_percent: avg_used_rounded,
+            remaining_percent: remaining,
+            resets_at,
+            window_minutes,
+        });
+    }
+    pooled
+}
+
+fn soonest_reset(
+    windows: &[&UsageWindow],
+    now: DateTime<Utc>,
+    only_used: bool,
+) -> Option<String> {
+    windows
+        .iter()
+        .filter(|window| !only_used || window.used_percent > 0.0)
+        .filter_map(|window| {
+            let raw = window.resets_at.as_deref()?;
+            let parsed = DateTime::parse_from_rfc3339(raw).ok()?.with_timezone(&Utc);
+            (parsed > now).then_some(parsed)
+        })
+        .min()
+        .map(rfc3339_millis)
+}
+
+// ---------------------------------------------------------------------------
+// Upstream read-only fetchers
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+async fn fetch_account_quota(_key: ConnectionKey) -> AccountQuotaObservation {
+    AccountQuotaObservation {
+        status: ProviderQuotaStatus::Unavailable,
+        summary: Some("Usage probe disabled in unit tests".into()),
+        account: None,
+        plan: None,
+        windows: Vec::new(),
+        checked_at: rfc3339_millis(Utc::now()),
+        rate_limited_http: false,
+    }
+}
+
+#[cfg(not(test))]
+async fn fetch_account_quota(key: ConnectionKey) -> AccountQuotaObservation {
+    match key.provider {
+        HarnessKind::ClaudeCode => fetch_claude_quota(key.home_directory.as_deref()).await,
+        HarnessKind::Codex => fetch_codex_quota(key.home_directory.as_deref()).await,
+        _ => AccountQuotaObservation {
+            status: ProviderQuotaStatus::Unsupported,
+            summary: Some("This provider does not report quota windows.".into()),
+            account: None,
+            plan: None,
+            windows: Vec::new(),
+            checked_at: rfc3339_millis(Utc::now()),
+            rate_limited_http: false,
+        },
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ClaudeOAuthCredential {
+    access_token: String,
+    has_refresh_token: bool,
+    expires_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ClaudeProfileMeta {
+    email: Option<String>,
+    plan: Option<String>,
+}
+
+fn claude_config_dir(home_directory_override: Option<&str>) -> Option<PathBuf> {
+    if let Some(dir) = home_directory_override.filter(|dir| !dir.trim().is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Ok(env_dir) = std::env::var("CLAUDE_CONFIG_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        return Some(PathBuf::from(env_dir));
+    }
+    home_directory().map(|home| home.join(".claude"))
+}
+
+fn read_claude_profile_meta(config_dir: &Path) -> ClaudeProfileMeta {
+    let candidates = [
+        config_dir.join(".claude.json"),
+        home_directory()
+            .map(|home| home.join(".claude.json"))
+            .unwrap_or_default(),
+    ];
+    for path in candidates {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if let Some(oauth) = value.get("oauthAccount") {
+            let email = oauth
+                .get("emailAddress")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            let plan = oauth
+                .get("subscriptionType")
+                .or_else(|| oauth.get("billingType"))
+                .and_then(Value::as_str)
+                .map(format_plan_label);
+            if email.is_some() || plan.is_some() {
+                return ClaudeProfileMeta { email, plan };
+            }
+        }
+        // For dedicated instances, never fall back to host ~/.claude.json
+        break;
+    }
+    ClaudeProfileMeta::default()
+}
+
+fn parse_claude_credentials_json(raw: &str) -> Option<ClaudeOAuthCredential> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let oauth = value.get("claudeAiOauth").unwrap_or(&value);
+    let access_token = oauth
+        .get("accessToken")
+        .or_else(|| oauth.get("access_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?
+        .to_owned();
+    let has_refresh_token = oauth
+        .get("refreshToken")
+        .or_else(|| oauth.get("refresh_token"))
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty());
+    let expires_at_ms = oauth
+        .get("expiresAt")
+        .or_else(|| oauth.get("expires_at"))
+        .and_then(Value::as_i64);
+    Some(ClaudeOAuthCredential {
+        access_token,
+        has_refresh_token,
+        expires_at_ms,
+    })
+}
+
+fn claude_keychain_service_names(custom_config_dir: Option<&Path>) -> Vec<String> {
+    let Some(dir) = custom_config_dir else {
+        return vec!["Claude Code-credentials".into()];
+    };
+    let mut paths = Vec::new();
+    let literal = dir.to_string_lossy().into_owned();
+    let trimmed = literal.trim_end_matches('/').to_owned();
+    paths.push(literal);
+    if !paths.contains(&trimmed) {
+        paths.push(trimmed);
+    }
+    if let Ok(canonical) = fs::canonicalize(dir) {
+        let canon = canonical.to_string_lossy().into_owned();
+        if !paths.contains(&canon) {
+            paths.push(canon);
+        }
+    }
+    let mut services = Vec::new();
+    for candidate in paths {
+        let mut hasher = Sha256::new();
+        hasher.update(candidate.as_bytes());
+        let digest = format!("{:x}", hasher.finalize());
+        let service = format!("Claude Code-credentials-{}", &digest[..8]);
+        if !services.contains(&service) {
+            services.push(service);
+        }
+    }
+    services
+}
+
+#[cfg(target_os = "macos")]
+async fn read_macos_keychain_password(service: &str) -> Option<String> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::process::Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", service, "-w"])
+            .stdin(std::process::Stdio::null())
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn read_macos_keychain_password(_service: &str) -> Option<String> {
+    None
+}
+
+fn pick_freshest_claude_credential(
+    candidates: Vec<ClaudeOAuthCredential>,
+    now_ms: i64,
+) -> Option<ClaudeOAuthCredential> {
+    candidates.into_iter().max_by_key(|cred| {
+        let tier = match cred.expires_at_ms {
+            None => 2,
+            Some(exp) if exp > now_ms => 3,
+            Some(_) if cred.has_refresh_token => 1,
+            Some(_) => 0,
+        };
+        (tier, cred.expires_at_ms.unwrap_or(i64::MIN))
+    })
+}
+
+async fn read_claude_credential(
+    home_directory_override: Option<&str>,
+    config_dir: &Path,
+) -> Option<ClaudeOAuthCredential> {
+    let mut candidates = Vec::new();
+    let is_custom = home_directory_override.is_some()
+        || std::env::var("CLAUDE_CONFIG_DIR")
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty());
+
+    // 1. Plaintext credentials file in config dir
+    if let Ok(text) = fs::read_to_string(config_dir.join(".credentials.json"))
+        && let Some(cred) = parse_claude_credentials_json(&text)
+    {
+        candidates.push(cred);
+    }
+    // 2. XDG credentials file for default login only
+    if !is_custom
+        && let Some(home) = home_directory()
+        && let Ok(text) = fs::read_to_string(home.join(".config/claude/credentials.json"))
+        && let Some(cred) = parse_claude_credentials_json(&text)
+    {
+        candidates.push(cred);
+    }
+    // 3. macOS Keychain (scoped hash for custom config dirs, legacy name for default)
+    let services = claude_keychain_service_names(is_custom.then_some(config_dir));
+    for service in services {
+        if let Some(raw) = read_macos_keychain_password(&service).await
+            && let Some(cred) = parse_claude_credentials_json(&raw)
+        {
+            candidates.push(cred);
+        }
+    }
+
+    pick_freshest_claude_credential(candidates, Utc::now().timestamp_millis())
+}
+
+fn claude_system_uses_non_oauth_billing() -> bool {
+    [
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ]
+    .iter()
+    .any(|key| std::env::var(key).ok().is_some_and(|v| !v.trim().is_empty()))
+}
+
+#[allow(dead_code)]
+async fn fetch_claude_quota(home_directory_override: Option<&str>) -> AccountQuotaObservation {
+    let checked_at = rfc3339_millis(Utc::now());
+    let Some(config_dir) = claude_config_dir(home_directory_override) else {
+        return AccountQuotaObservation {
+            status: ProviderQuotaStatus::SignedOut,
+            summary: Some("Claude Code configuration directory is not available.".into()),
+            account: None,
+            plan: None,
+            windows: Vec::new(),
+            checked_at,
+            rate_limited_http: false,
+        };
+    };
+    let meta = read_claude_profile_meta(&config_dir);
+    let Some(cred) = read_claude_credential(home_directory_override, &config_dir).await else {
+        if home_directory_override.is_none() && claude_system_uses_non_oauth_billing() {
+            return AccountQuotaObservation {
+                status: ProviderQuotaStatus::Unsupported,
+                summary: Some("API key or cloud billing does not report subscription windows.".into()),
+                account: meta.email,
+                plan: Some("API".into()),
+                windows: Vec::new(),
+                checked_at,
+                rate_limited_http: false,
+            };
+        }
+        return AccountQuotaObservation {
+            status: ProviderQuotaStatus::SignedOut,
+            summary: Some("Claude Code is not signed in.".into()),
+            account: meta.email,
+            plan: meta.plan,
+            windows: Vec::new(),
+            checked_at,
+            rate_limited_http: false,
+        };
+    };
+
+    let Ok(client) = reqwest::Client::builder().timeout(HTTP_TIMEOUT).build() else {
+        return AccountQuotaObservation {
+            status: ProviderQuotaStatus::Unavailable,
+            summary: Some("Suplex could not create the usage client.".into()),
+            account: meta.email,
+            plan: meta.plan,
+            windows: Vec::new(),
+            checked_at,
+            rate_limited_http: false,
+        };
+    };
+
+    let Ok(response) = client
+        .get(CLAUDE_USAGE_URL)
+        .header("Authorization", format!("Bearer {}", cred.access_token))
+        .header("anthropic-beta", "oauth-2025-04-20")
+        .header("User-Agent", "claude-code/2.1.0")
+        .header("Accept", "application/json")
+        .send()
+        .await
+    else {
+        return AccountQuotaObservation {
+            status: ProviderQuotaStatus::Unavailable,
+            summary: Some("Suplex could not reach the Claude usage endpoint.".into()),
+            account: meta.email,
+            plan: meta.plan,
+            windows: Vec::new(),
+            checked_at,
+            rate_limited_http: false,
+        };
+    };
+
+    let status_code = response.status().as_u16();
+    if status_code == 429 {
+        return AccountQuotaObservation {
+            status: ProviderQuotaStatus::Unavailable,
+            summary: Some("Claude throttled usage checks. Suplex waits before retrying.".into()),
+            account: meta.email,
+            plan: meta.plan,
+            windows: Vec::new(),
+            checked_at,
+            rate_limited_http: true,
+        };
+    }
+    if status_code == 401 || status_code == 403 {
+        let (status, summary) = if cred.has_refresh_token {
+            (
+                ProviderQuotaStatus::TokenStale,
+                "Token refreshes automatically when Claude Code runs.",
+            )
+        } else {
+            (
+                ProviderQuotaStatus::TokenExpired,
+                "Claude Code sign-in expired. Sign in again.",
+            )
+        };
+        return AccountQuotaObservation {
+            status,
+            summary: Some(summary.into()),
+            account: meta.email,
+            plan: meta.plan,
+            windows: Vec::new(),
+            checked_at,
+            rate_limited_http: false,
+        };
+    }
+    if !response.status().is_success() {
+        return AccountQuotaObservation {
+            status: ProviderQuotaStatus::Unavailable,
+            summary: Some(format!("Claude usage endpoint returned HTTP {status_code}.")),
+            account: meta.email,
+            plan: meta.plan,
+            windows: Vec::new(),
+            checked_at,
+            rate_limited_http: false,
+        };
+    }
+
+    let Ok(payload) = response.json::<Value>().await else {
+        return AccountQuotaObservation {
+            status: ProviderQuotaStatus::Unavailable,
+            summary: Some("Claude usage endpoint returned invalid JSON.".into()),
+            account: meta.email,
+            plan: meta.plan,
+            windows: Vec::new(),
+            checked_at,
+            rate_limited_http: false,
+        };
+    };
+
+    let windows = parse_claude_usage_payload(&payload);
+    if windows.is_empty() {
+        return AccountQuotaObservation {
+            status: ProviderQuotaStatus::Unsupported,
+            summary: Some("This Claude plan does not report subscription windows.".into()),
+            account: meta.email,
+            plan: meta.plan,
+            windows,
+            checked_at,
+            rate_limited_http: false,
+        };
+    }
+
+    AccountQuotaObservation {
+        status: ProviderQuotaStatus::Ready,
+        summary: None,
+        account: meta.email,
+        plan: meta.plan,
+        windows,
+        checked_at,
+        rate_limited_http: false,
+    }
+}
+
+/// Parses `GET https://api.anthropic.com/api/oauth/usage` response JSON into `UsageWindow`s.
+pub fn parse_claude_usage_payload(payload: &Value) -> Vec<UsageWindow> {
+    let mut windows = Vec::new();
+    if let Some(window) = parse_claude_window(
+        payload.get("five_hour"),
+        "five_hour",
+        UsageWindowKind::Session,
+        "5-hour",
+        300,
+    ) {
+        windows.push(window);
+    }
+    if let Some(window) = parse_claude_window(
+        payload.get("seven_day"),
+        "seven_day",
+        UsageWindowKind::Weekly,
+        "Weekly",
+        10_080,
+    ) {
+        windows.push(window);
+    }
+    for (field, label) in [
+        ("seven_day_sonnet", "Weekly · Sonnet"),
+        ("seven_day_opus", "Weekly · Opus"),
+        ("seven_day_fable", "Weekly · Fable"),
+        ("fable_weekly", "Weekly · Fable"),
+    ] {
+        if let Some(window) =
+            parse_claude_window(payload.get(field), field, UsageWindowKind::Model, label, 10_080)
+            && !windows.iter().any(|existing| existing.label == window.label)
+        {
+            windows.push(window);
+        }
+    }
+    if let Some(limits) = payload.get("limits").and_then(Value::as_array) {
+        for limit in limits {
+            if limit.get("kind").and_then(Value::as_str) != Some("weekly_scoped") {
+                continue;
+            }
+            let Some(percent) = limit
+                .get("percent")
+                .or_else(|| limit.get("utilization"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+            else {
+                continue;
+            };
+            let model_name = limit
+                .pointer("/scope/model/display_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or("Model");
+            let label = format!("Weekly · {model_name}");
+            if windows.iter().any(|existing| existing.label == label) {
+                continue;
+            }
+            let used = normalize_percent(percent);
+            windows.push(UsageWindow {
+                id: format!("weekly_{}", model_name.to_lowercase()),
+                kind: UsageWindowKind::Model,
+                label,
+                used_percent: used,
+                remaining_percent: round_one_decimal(100.0 - used),
+                resets_at: parse_reset_timestamp(limit.get("resets_at")),
+                window_minutes: Some(10_080),
+            });
+        }
+    }
+    windows
+}
+
+fn parse_claude_window(
+    value: Option<&Value>,
+    id: &str,
+    kind: UsageWindowKind,
+    label: &str,
+    window_minutes: u32,
+) -> Option<UsageWindow> {
+    let object = value?.as_object()?;
+    let raw_percent = object
+        .get("utilization")
+        .or_else(|| object.get("used_percentage"))
+        .or_else(|| object.get("used_percent"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())?;
+    let used = normalize_percent(raw_percent);
+    Some(UsageWindow {
+        id: id.into(),
+        kind,
+        label: label.into(),
+        used_percent: used,
+        remaining_percent: round_one_decimal(100.0 - used),
+        resets_at: parse_reset_timestamp(object.get("resets_at")),
+        window_minutes: Some(window_minutes),
+    })
+}
+
+/// Parses a Claude Code headless stream-json `rate_limit_event` line into `UsageWindow`s.
+pub fn parse_claude_rate_limit_event(event: &Value) -> Option<Vec<UsageWindow>> {
+    if event.get("type").and_then(Value::as_str) != Some("rate_limit_event") {
+        return None;
+    }
+    let info = event.get("rate_limit_info").unwrap_or(event);
+    let rate_limit_type = info.get("rateLimitType").and_then(Value::as_str)?;
+    let utilization = info
+        .get("utilization")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())?;
+    // Claude stream rate_limit_event reports 0..=1 fraction (or 0..=100 if > 1).
+    let used = if utilization <= 1.0 {
+        round_one_decimal((utilization * 100.0).clamp(0.0, 100.0))
+    } else {
+        normalize_percent(utilization)
+    };
+    let resets_at = parse_reset_timestamp(info.get("resetsAt").or_else(|| info.get("resets_at")));
+    let (id, kind, label, mins) = match rate_limit_type {
+        "five_hour" => ("five_hour", UsageWindowKind::Session, "5-hour", 300),
+        "seven_day" | "seven_day_overage_included" => {
+            ("seven_day", UsageWindowKind::Weekly, "Weekly", 10_080)
+        }
+        "seven_day_sonnet" => (
+            "seven_day_sonnet",
+            UsageWindowKind::Model,
+            "Weekly · Sonnet",
+            10_080,
+        ),
+        "seven_day_opus" => (
+            "seven_day_opus",
+            UsageWindowKind::Model,
+            "Weekly · Opus",
+            10_080,
+        ),
+        _ => return None,
+    };
+    Some(vec![UsageWindow {
+        id: id.into(),
+        kind,
+        label: label.into(),
+        used_percent: used,
+        remaining_percent: round_one_decimal(100.0 - used),
+        resets_at,
+        window_minutes: Some(mins),
+    }])
+}
+
+// ---------------------------------------------------------------------------
+// Codex CLI read-only quota fetcher
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct CodexOAuthCredential {
+    access_token: String,
+    account_id: Option<String>,
+    email: Option<String>,
+}
+
+fn codex_home_dir(home_directory_override: Option<&str>) -> Option<PathBuf> {
+    if let Some(dir) = home_directory_override.filter(|dir| !dir.trim().is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Ok(env_dir) = std::env::var("CODEX_HOME")
+        && !env_dir.trim().is_empty()
+    {
+        return Some(PathBuf::from(env_dir));
+    }
+    home_directory().map(|home| home.join(".codex"))
+}
+
+fn extract_jwt_email(jwt: &str) -> Option<String> {
+    let payload_b64 = jwt.split('.').nth(1)?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+        .ok()?;
+    let json: Value = serde_json::from_slice(&decoded).ok()?;
+    json.get("email")
+        .or_else(|| json.pointer("/https:~1~1api.openai.com~1profile/email"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn read_codex_auth_file(codex_home: &Path) -> Option<CodexAuthFile> {
+    let bytes = fs::read(codex_home.join("auth.json")).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let access_token = value
+        .pointer("/tokens/access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if let Some(access_token) = access_token {
+        let account_id = value
+            .pointer("/tokens/account_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let email = value
+            .pointer("/tokens/id_token")
+            .and_then(Value::as_str)
+            .and_then(extract_jwt_email);
+        return Some(CodexAuthFile::OAuth(CodexOAuthCredential {
+            access_token,
+            account_id,
+            email,
+        }));
+    }
+    let has_api_key = value
+        .get("OPENAI_API_KEY")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty());
+    if has_api_key {
+        return Some(CodexAuthFile::ApiKey);
+    }
+    None
+}
+
+enum CodexAuthFile {
+    OAuth(CodexOAuthCredential),
+    ApiKey,
+}
+
+#[allow(dead_code)]
+async fn fetch_codex_quota(home_directory_override: Option<&str>) -> AccountQuotaObservation {
+    let checked_at = rfc3339_millis(Utc::now());
+    let Some(codex_home) = codex_home_dir(home_directory_override) else {
+        return AccountQuotaObservation {
+            status: ProviderQuotaStatus::SignedOut,
+            summary: Some("Codex home directory is not available.".into()),
+            account: None,
+            plan: None,
+            windows: Vec::new(),
+            checked_at,
+            rate_limited_http: false,
+        };
+    };
+
+    let cred = match read_codex_auth_file(&codex_home) {
+        Some(CodexAuthFile::OAuth(cred)) => cred,
+        Some(CodexAuthFile::ApiKey) => {
+            return AccountQuotaObservation {
+                status: ProviderQuotaStatus::Unsupported,
+                summary: Some("API key billing does not report subscription windows.".into()),
+                account: None,
+                plan: Some("API".into()),
+                windows: Vec::new(),
+                checked_at,
+                rate_limited_http: false,
+            };
+        }
+        None => {
+            if home_directory_override.is_none()
+                && std::env::var("OPENAI_API_KEY")
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty())
+            {
+                return AccountQuotaObservation {
+                    status: ProviderQuotaStatus::Unsupported,
+                    summary: Some("API key billing does not report subscription windows.".into()),
+                    account: None,
+                    plan: Some("API".into()),
+                    windows: Vec::new(),
+                    checked_at,
+                    rate_limited_http: false,
+                };
+            }
+            return AccountQuotaObservation {
+                status: ProviderQuotaStatus::SignedOut,
+                summary: Some("Codex CLI is not signed in.".into()),
+                account: None,
+                plan: None,
+                windows: Vec::new(),
+                checked_at,
+                rate_limited_http: false,
+            };
+        }
+    };
+
+    let Ok(client) = reqwest::Client::builder().timeout(HTTP_TIMEOUT).build() else {
+        return AccountQuotaObservation {
+            status: ProviderQuotaStatus::Unavailable,
+            summary: Some("Suplex could not create the usage client.".into()),
+            account: cred.email,
+            plan: None,
+            windows: Vec::new(),
+            checked_at,
+            rate_limited_http: false,
+        };
+    };
+
+    let mut request = client
+        .get(CODEX_USAGE_URL)
+        .header("Authorization", format!("Bearer {}", cred.access_token))
+        .header("OpenAI-Beta", "codex-1")
+        .header("Originator", "Codex Desktop")
+        .header("Accept", "application/json");
+    if let Some(account_id) = &cred.account_id {
+        request = request.header("ChatGPT-Account-Id", account_id);
+    }
+
+    let Ok(response) = request.send().await else {
+        return AccountQuotaObservation {
+            status: ProviderQuotaStatus::Unavailable,
+            summary: Some("Suplex could not reach the Codex usage endpoint.".into()),
+            account: cred.email,
+            plan: None,
+            windows: Vec::new(),
+            checked_at,
+            rate_limited_http: false,
+        };
+    };
+
+    let status_code = response.status().as_u16();
+    if status_code == 429 {
+        return AccountQuotaObservation {
+            status: ProviderQuotaStatus::Unavailable,
+            summary: Some("Codex throttled usage checks. Suplex waits before retrying.".into()),
+            account: cred.email,
+            plan: None,
+            windows: Vec::new(),
+            checked_at,
+            rate_limited_http: true,
+        };
+    }
+    if status_code == 401 || status_code == 403 {
+        return AccountQuotaObservation {
+            status: ProviderQuotaStatus::TokenExpired,
+            summary: Some("Codex sign-in expired. Sign in again.".into()),
+            account: cred.email,
+            plan: None,
+            windows: Vec::new(),
+            checked_at,
+            rate_limited_http: false,
+        };
+    }
+    if !response.status().is_success() {
+        return AccountQuotaObservation {
+            status: ProviderQuotaStatus::Unavailable,
+            summary: Some(format!("Codex usage endpoint returned HTTP {status_code}.")),
+            account: cred.email,
+            plan: None,
+            windows: Vec::new(),
+            checked_at,
+            rate_limited_http: false,
+        };
+    }
+
+    let Ok(payload) = response.json::<Value>().await else {
+        return AccountQuotaObservation {
+            status: ProviderQuotaStatus::Unavailable,
+            summary: Some("Codex usage endpoint returned invalid JSON.".into()),
+            account: cred.email,
+            plan: None,
+            windows: Vec::new(),
+            checked_at,
+            rate_limited_http: false,
+        };
+    };
+
+    let (plan, windows) = parse_codex_usage_payload(&payload, Utc::now());
+    if windows.is_empty() {
+        return AccountQuotaObservation {
+            status: ProviderQuotaStatus::Unsupported,
+            summary: Some("This Codex plan does not report subscription windows.".into()),
+            account: cred.email,
+            plan,
+            windows,
+            checked_at,
+            rate_limited_http: false,
+        };
+    }
+
+    AccountQuotaObservation {
+        status: ProviderQuotaStatus::Ready,
+        summary: None,
+        account: cred.email,
+        plan,
+        windows,
+        checked_at,
+        rate_limited_http: false,
+    }
+}
+
+/// Parses `GET https://chatgpt.com/backend-api/wham/usage` response JSON into `(plan, windows)`.
+pub fn parse_codex_usage_payload(
+    payload: &Value,
+    now: DateTime<Utc>,
+) -> (Option<String>, Vec<UsageWindow>) {
+    let plan = payload
+        .get("plan_type")
+        .and_then(Value::as_str)
+        .map(format_plan_label);
+    let mut windows = Vec::new();
+    if let Some(rate_limit) = payload.get("rate_limit") {
+        if let Some(primary) = rate_limit.get("primary_window")
+            && let Some(window) = parse_codex_window(primary, "primary", true, now)
+        {
+            windows.push(window);
+        }
+        if let Some(secondary) = rate_limit.get("secondary_window")
+            && let Some(window) = parse_codex_window(secondary, "secondary", false, now)
+        {
+            windows.push(window);
+        }
+    }
+    // Keep Session before Weekly for consistent display order.
+    windows.sort_by_key(|window| match window.kind {
+        UsageWindowKind::Session => 0,
+        UsageWindowKind::Weekly => 1,
+        UsageWindowKind::Monthly => 2,
+        UsageWindowKind::Model => 3,
+        UsageWindowKind::Other => 4,
+    });
+    (plan, windows)
+}
+
+fn parse_codex_window(
+    value: &Value,
+    id: &str,
+    is_primary: bool,
+    now: DateTime<Utc>,
+) -> Option<UsageWindow> {
+    let object = value.as_object()?;
+    let used_raw = object
+        .get("used_percent")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())?;
+    let used = normalize_percent(used_raw);
+    let duration_secs = object.get("limit_window_seconds").and_then(Value::as_u64);
+    let window_minutes = duration_secs
+        .filter(|secs| *secs > 0)
+        .map(|secs| u32::try_from(secs.div_ceil(60)).unwrap_or(u32::MAX));
+    let (kind, label) = classify_codex_window(window_minutes, is_primary);
+    let resets_at = parse_reset_timestamp(object.get("reset_at")).or_else(|| {
+        object
+            .get("reset_after_seconds")
+            .and_then(Value::as_i64)
+            .filter(|secs| *secs > 0)
+            .map(|secs| rfc3339_millis(now + chrono::Duration::seconds(secs)))
+    });
+    Some(UsageWindow {
+        id: id.into(),
+        kind,
+        label,
+        used_percent: used,
+        remaining_percent: round_one_decimal(100.0 - used),
+        resets_at,
+        window_minutes,
+    })
+}
+
+fn classify_codex_window(
+    window_minutes: Option<u32>,
+    is_primary: bool,
+) -> (UsageWindowKind, String) {
+    match window_minutes {
+        Some(mins) if mins >= 40_000 => (UsageWindowKind::Monthly, "Monthly".into()),
+        Some(mins) if mins >= 6 * 24 * 60 => (UsageWindowKind::Weekly, "Weekly".into()),
+        Some(mins) if mins <= 24 * 60 => {
+            let hours = (mins as f64 / 60.0).round() as u32;
+            let label = if hours == 5 || mins == 299 || mins == 300 {
+                "5-hour".into()
+            } else if hours >= 1 {
+                format!("{hours}-hour")
+            } else {
+                format!("{mins}-min")
+            };
+            (UsageWindowKind::Session, label)
+        }
+        Some(_) => (UsageWindowKind::Other, "Quota".into()),
+        None if is_primary => (UsageWindowKind::Session, "5-hour".into()),
+        None => (UsageWindowKind::Weekly, "Weekly".into()),
+    }
+}
+
+fn normalize_percent(value: f64) -> f64 {
+    round_one_decimal(value.clamp(0.0, 100.0))
+}
+
+fn round_one_decimal(value: f64) -> f64 {
+    (value.clamp(0.0, 100.0) * 10.0).round() / 10.0
+}
+
+fn parse_reset_timestamp(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    if let Some(text) = value.as_str() {
+        return DateTime::parse_from_rfc3339(text.trim())
+            .ok()
+            .map(|dt| rfc3339_millis(dt.with_timezone(&Utc)));
+    }
+    if let Some(epoch) = value.as_i64() {
+        let dt = if epoch > 10_000_000_000 {
+            DateTime::<Utc>::from_timestamp_millis(epoch)
+        } else {
+            DateTime::<Utc>::from_timestamp(epoch, 0)
+        }?;
+        return Some(rfc3339_millis(dt));
+    }
+    if let Some(epoch) = value.as_f64().filter(|v| v.is_finite()) {
+        return DateTime::<Utc>::from_timestamp(epoch as i64, 0).map(rfc3339_millis);
+    }
+    None
+}
+
+fn format_plan_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(first) => format!(
+            "{}{}",
+            first.to_uppercase(),
+            chars.as_str().to_lowercase().replace('_', " ")
+        ),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn parses_claude_oauth_usage_windows() {
+        let payload = json!({
+            "five_hour": {
+                "utilization": 42.5,
+                "resets_at": "2026-12-15T20:00:00+00:00"
+            },
+            "seven_day": {
+                "utilization": 18.0,
+                "resets_at": "2026-12-20T00:00:00+00:00"
+            },
+            "seven_day_sonnet": {
+                "utilization": 5.0,
+                "resets_at": "2026-12-20T00:00:00+00:00"
+            },
+            "limits": [
+                {
+                    "kind": "weekly_scoped",
+                    "percent": 12.0,
+                    "resets_at": "2026-12-20T00:00:00+00:00",
+                    "scope": { "model": { "display_name": "Fable" } }
+                }
+            ]
+        });
+        let windows = parse_claude_usage_payload(&payload);
+        assert_eq!(windows.len(), 4);
+        assert_eq!(windows[0].id, "five_hour");
+        assert_eq!(windows[0].kind, UsageWindowKind::Session);
+        assert_eq!(windows[0].used_percent, 42.5);
+        assert_eq!(windows[0].remaining_percent, 57.5);
+        assert_eq!(windows[1].id, "seven_day");
+        assert_eq!(windows[1].kind, UsageWindowKind::Weekly);
+        assert_eq!(windows[2].label, "Weekly · Sonnet");
+        assert_eq!(windows[3].label, "Weekly · Fable");
+    }
+
+    #[test]
+    fn parses_claude_stream_rate_limit_event() {
+        let event = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "rateLimitType": "five_hour",
+                "utilization": 0.73,
+                "resetsAt": 1_800_000_000
+            }
+        });
+        let windows = parse_claude_rate_limit_event(&event).expect("parsed window");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].used_percent, 73.0);
+        assert_eq!(windows[0].remaining_percent, 27.0);
+        assert!(windows[0].resets_at.is_some());
+    }
+
+    #[test]
+    fn parses_codex_wham_usage_and_classifies_windows() {
+        let now = DateTime::parse_from_rfc3339("2026-12-15T18:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let payload = json!({
+            "plan_type": "plus",
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 65.0,
+                    "limit_window_seconds": 18000,
+                    "reset_at": 1_797_364_800
+                },
+                "secondary_window": {
+                    "used_percent": 22.0,
+                    "limit_window_seconds": 604800,
+                    "reset_after_seconds": 3600
+                }
+            }
+        });
+        let (plan, windows) = parse_codex_usage_payload(&payload, now);
+        assert_eq!(plan.as_deref(), Some("Plus"));
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].kind, UsageWindowKind::Session);
+        assert_eq!(windows[0].label, "5-hour");
+        assert_eq!(windows[0].used_percent, 65.0);
+        assert_eq!(windows[1].kind, UsageWindowKind::Weekly);
+        assert_eq!(windows[1].label, "Weekly");
+        assert_eq!(windows[1].used_percent, 22.0);
+        assert!(windows[1].resets_at.is_some());
+    }
+
+    #[test]
+    fn extracts_email_from_jwt_payload() {
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"email":"person@example.com","sub":"123"}"#);
+        let token = format!("eyJhbGciOiJSUzI1NiJ9.{payload}.sig");
+        assert_eq!(
+            extract_jwt_email(&token).as_deref(),
+            Some("person@example.com")
+        );
+    }
+
+    #[test]
+    fn computes_pooled_multi_account_averages_and_soonest_reset() {
+        let now = DateTime::parse_from_rfc3339("2026-12-15T18:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let acct = |label: &str, status: ProviderQuotaStatus, five_h: f64, reset: &str| {
+            AccountUsageSnapshot {
+                provider: HarnessKind::ClaudeCode,
+                provider_instance_id: None,
+                label: label.into(),
+                account: None,
+                plan: None,
+                sort_order: 0,
+                status,
+                summary: None,
+                windows: vec![UsageWindow {
+                    id: "five_hour".into(),
+                    kind: UsageWindowKind::Session,
+                    label: "5-hour".into(),
+                    used_percent: five_h,
+                    remaining_percent: 100.0 - five_h,
+                    resets_at: Some(reset.into()),
+                    window_minutes: Some(300),
+                }],
+                cooldown_until: None,
+                cooldown_reason: None,
+                checked_at: None,
+                stale: false,
+            }
+        };
+        let accounts = vec![
+            acct("Account 1", ProviderQuotaStatus::RateLimited, 100.0, "2026-12-15T19:00:00.000Z"),
+            acct("Account 2", ProviderQuotaStatus::Ready, 50.0, "2026-12-15T21:00:00.000Z"),
+            acct("Account 3", ProviderQuotaStatus::Ready, 0.0, "2026-12-15T18:30:00.000Z"),
+        ];
+        let pooled = compute_pooled_windows(&accounts, now);
+        assert_eq!(pooled.len(), 1);
+        assert_eq!(pooled[0].used_percent, 50.0);
+        assert_eq!(pooled[0].remaining_percent, 50.0);
+        // Soonest reset among accounts with usage > 0 is Account 1 (19:00), not Account 3 (0% used).
+        assert_eq!(
+            pooled[0].resets_at.as_deref(),
+            Some("2026-12-15T19:00:00.000Z")
+        );
+    }
+
+    #[tokio::test]
+    async fn preserves_last_good_windows_on_transient_failure_and_tracks_cooldowns() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let cache = ProviderUsageCache::new(
+            Duration::from_millis(30),
+            Duration::from_millis(10),
+            Arc::new(move |_| {
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                Box::pin(async move {
+                    if n == 1 {
+                        AccountQuotaObservation {
+                            status: ProviderQuotaStatus::Ready,
+                            summary: None,
+                            account: Some("a@example.com".into()),
+                            plan: Some("Max".into()),
+                            windows: vec![UsageWindow {
+                                id: "five_hour".into(),
+                                kind: UsageWindowKind::Session,
+                                label: "5-hour".into(),
+                                used_percent: 40.0,
+                                remaining_percent: 60.0,
+                                resets_at: None,
+                                window_minutes: Some(300),
+                            }],
+                            checked_at: rfc3339_millis(Utc::now()),
+                            rate_limited_http: false,
+                        }
+                    } else {
+                        AccountQuotaObservation {
+                            status: ProviderQuotaStatus::Unavailable,
+                            summary: Some("Temporary 429".into()),
+                            account: None,
+                            plan: None,
+                            windows: Vec::new(),
+                            checked_at: rfc3339_millis(Utc::now()),
+                            rate_limited_http: true,
+                        }
+                    }
+                })
+            }),
+        );
+        let key = ConnectionKey {
+            provider: HarnessKind::ClaudeCode,
+            home_directory: None,
+        };
+        let now = Utc::now();
+        // Unknown state never marks an account exhausted (no mirror gate).
+        assert!(!cache.is_exhausted(&key, now));
+        assert_eq!(cache.read(&key, now).status, ProviderQuotaStatus::Loading);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let first = cache.read(&key, now);
+        assert_eq!(first.status, ProviderQuotaStatus::Ready);
+        assert_eq!(first.windows.len(), 1);
+        assert!(!first.stale);
+
+        // After TTL, second fetch fails with 429 -> last good windows preserved with stale=true.
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let _ = cache.read(&key, now);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let second = cache.read(&key, now);
+        assert_eq!(second.status, ProviderQuotaStatus::Ready);
+        assert!(second.stale);
+        assert_eq!(second.windows[0].used_percent, 40.0);
+
+        // Runtime cooldown overrides status immediately and clears on success.
+        let future = now + chrono::Duration::minutes(15);
+        cache.record_rate_limit(&key, future, "Hit 5-hour limit".into());
+        assert!(cache.is_rate_limited(&key, now));
+        assert!(cache.is_exhausted(&key, now));
+        assert_eq!(cache.read(&key, now).status, ProviderQuotaStatus::RateLimited);
+        cache.clear_rate_limit(&key);
+        assert!(!cache.is_rate_limited(&key, now));
+    }
+}

@@ -659,6 +659,27 @@ fn profile_connection_key(
     }
 }
 
+/// Passively updates the host quota cache from any `rate_limit_event` lines streamed
+/// during a Claude Code headless turn (zero extra upstream HTTP requests).
+fn ingest_claude_turn_rate_limits(directory: &Path, turn_id: &str, profile: &TaskProfile) {
+    if profile.provider != crate::tasks::control::HarnessKind::ClaudeCode {
+        return;
+    }
+    let path = crate::runtimes::headless::turn_file(directory, turn_id, "jsonl");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let key = profile_connection_key(profile);
+    for line in text.lines() {
+        if !line.contains("\"rate_limit_event\"") {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+            crate::profiles::provider_usage::HOST.record_claude_rate_limit_event(&key, &value);
+        }
+    }
+}
+
 async fn complete_root_if_terminal(
     database: &mut SuplexDatabase,
     database_path: &Path,
@@ -673,6 +694,7 @@ async fn complete_root_if_terminal(
     let rows = root_session_store::root_observation_rows(database, &session.task_id)?;
     let profile = selected_profile(&rows, "root").clone();
     let directory = session_reader::session_directory(database_path, &session.id)?;
+    ingest_claude_turn_rate_limits(&directory, &turn.id, &profile);
     let text = harness.result_text(&directory, &turn.id).await?;
     let native = native_observation(harness, &directory, &rows, "root", turn).await?;
     let terminal_observation =
@@ -687,15 +709,80 @@ async fn complete_root_if_terminal(
         Utc::now(),
     )?;
     if completed && observation.state == PromptState::Completed {
-        crate::profiles::connection_cache::HOST
-            .clear_auth_failure(&profile_connection_key(&profile));
+        let key = profile_connection_key(&profile);
+        crate::profiles::connection_cache::HOST.clear_auth_failure(&key);
+        crate::profiles::provider_usage::HOST.clear_rate_limit(&key);
     }
     if completed && observation.state == PromptState::Error {
+        let now = Utc::now();
+        if let Some(rate_limit) = crate::profiles::provider_quota::detect_rate_limit(
+            profile.provider,
+            &text,
+            &native,
+            now,
+        ) {
+            match super::cascade::handle_root_failure(
+                database,
+                &rows,
+                session,
+                turn,
+                &profile,
+                super::cascade::CascadeFailure::RateLimit {
+                    summary: rate_limit.summary.clone(),
+                    resets_at: rate_limit.resets_at,
+                },
+                now,
+            )? {
+                super::cascade::CascadeOutcome::Cascaded { .. }
+                | super::cascade::CascadeOutcome::ScheduledRetry { .. } => {
+                    return Ok(completed);
+                }
+                super::cascade::CascadeOutcome::Exhausted => {
+                    let label = crate::profiles::provider_auth::login_label(
+                        database,
+                        profile.provider,
+                        profile.provider_instance_id(),
+                    );
+                    let question = format!(
+                        "{label} reached its usage limit ({}). Wait for quota to reset, add another account, or switch the Coordinator agent, then continue.",
+                        rate_limit.summary
+                    );
+                    root_session_store::ask_human_for_root(
+                        database,
+                        &session.task_id,
+                        &session.id,
+                        session.generation,
+                        &question,
+                        &serde_json::json!([]),
+                        now,
+                    )?;
+                    return Ok(completed);
+                }
+            }
+        }
         if let Some(summary) =
             crate::profiles::provider_auth::detect_auth_failure(profile.provider, &text, &native)
         {
             let key = profile_connection_key(&profile);
             crate::profiles::connection_cache::HOST.record_auth_failure(&key, summary.clone());
+            if profile.is_cascading()
+                && matches!(
+                    super::cascade::handle_root_failure(
+                        database,
+                        &rows,
+                        session,
+                        turn,
+                        &profile,
+                        super::cascade::CascadeFailure::AuthFailure {
+                            summary: summary.clone(),
+                        },
+                        now,
+                    )?,
+                    super::cascade::CascadeOutcome::Cascaded { .. }
+                )
+            {
+                return Ok(completed);
+            }
             let label = crate::profiles::provider_auth::login_label(
                 database,
                 profile.provider,
@@ -717,7 +804,7 @@ async fn complete_root_if_terminal(
                 session.generation,
                 &question,
                 &prompt,
-                Utc::now(),
+                now,
             )?;
         } else {
             let reason = if observation.reason.is_empty()
@@ -770,6 +857,7 @@ async fn complete_worker_if_terminal(
     }
     let rows = root_session_store::root_observation_rows(database, &session.task_id)?;
     let directory = session_reader::session_directory(database_path, &session.id)?;
+    ingest_claude_turn_rate_limits(&directory, &turn.id, &launch.profile);
     let text = harness.result_text(&directory, &turn.id).await?;
     let agent = if launch.workflow.advisor.is_some() {
         "suplex-advisor"
@@ -792,6 +880,59 @@ async fn complete_worker_if_terminal(
         .await?;
     let terminal_observation =
         terminal_observation(observation, native.clone(), &text, &directory, turn)?;
+    if observation.state == PromptState::Error {
+        let now = Utc::now();
+        let obs_json = serde_json::to_string(&terminal_observation)?;
+        let worker_ctx = super::cascade::WorkerFailureContext {
+            session,
+            turn,
+            profile: &launch.profile,
+            terminal_observation_json: &obs_json,
+            now,
+        };
+        if let Some(rate_limit) = crate::profiles::provider_quota::detect_rate_limit(
+            launch.profile.provider,
+            &text,
+            &native,
+            now,
+        ) {
+            if matches!(
+                super::cascade::handle_worker_failure(
+                    database,
+                    &rows,
+                    worker_ctx,
+                    super::cascade::CascadeFailure::RateLimit {
+                        summary: rate_limit.summary,
+                        resets_at: rate_limit.resets_at,
+                    },
+                )?,
+                super::cascade::CascadeOutcome::Cascaded { .. }
+                    | super::cascade::CascadeOutcome::ScheduledRetry { .. }
+            ) {
+                return Ok(true);
+            }
+        } else if launch.profile.is_cascading()
+            && let Some(summary) = crate::profiles::provider_auth::detect_auth_failure(
+                launch.profile.provider,
+                &text,
+                &native,
+            )
+        {
+            let key = profile_connection_key(&launch.profile);
+            crate::profiles::connection_cache::HOST.record_auth_failure(&key, summary.clone());
+            if matches!(
+                super::cascade::handle_worker_failure(
+                    database,
+                    &rows,
+                    worker_ctx,
+                    super::cascade::CascadeFailure::AuthFailure { summary },
+                )?,
+                super::cascade::CascadeOutcome::Cascaded { .. }
+            ) {
+                return Ok(true);
+            }
+        }
+    }
     let completed = finish_delegate_turn(
         database,
         database_path,
@@ -807,8 +948,9 @@ async fn complete_worker_if_terminal(
     )
     .await?;
     if completed && observation.state == PromptState::Completed {
-        crate::profiles::connection_cache::HOST
-            .clear_auth_failure(&profile_connection_key(&launch.profile));
+        let key = profile_connection_key(&launch.profile);
+        crate::profiles::connection_cache::HOST.clear_auth_failure(&key);
+        crate::profiles::provider_usage::HOST.clear_rate_limit(&key);
     }
     if completed && observation.state == PromptState::Error {
         if let Some(summary) = crate::profiles::provider_auth::detect_auth_failure(
@@ -1209,12 +1351,22 @@ async fn recover_session(
         return Ok(None);
     };
     let rows = root_session_store::root_observation_rows(database, task_id)?;
-    let delegate = matches!(plan, LaunchPlan::Delegate(_))
+    let mut delegate = matches!(plan, LaunchPlan::Delegate(_))
         .then(|| delegate_launch(&rows, &session.id, &turn.id));
-    let profile = delegate.as_ref().map_or_else(
-        || selected_profile(&rows, "root"),
-        |delegate| &delegate.profile,
-    );
+    let initial_profile = delegate
+        .as_ref()
+        .map_or_else(|| selected_profile(&rows, "root").clone(), |d| d.profile.clone());
+    let resolved_profile = super::cascade::resolve_initial_session_account(
+        database,
+        &rows,
+        &session,
+        &initial_profile,
+        Utc::now(),
+    )?;
+    if let Some(delegate) = &mut delegate {
+        delegate.profile = resolved_profile.clone();
+    }
+    let profile = &resolved_profile;
     let provider = profile.provider.as_str();
     // TypeScript `HarnessRouter.forScope`.
     let harness = task_harness_registry::for_profile(provider)

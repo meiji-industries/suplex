@@ -198,7 +198,7 @@ export function ProjectDetails({ projectId }: { projectId: string }): ReactEleme
   const saveAgents = async (): Promise<void> => {
     if (!agentSettings) return;
     const submitted = agentSettings.draft;
-    const findings = agentsDraftFindings(submitted, agents);
+    const findings = agentsDraftFindings(submitted, agents, providerInstances);
     if (findings.length > 0) {
       setAgentSettings((current) => current ? { ...current, status: { kind: "failed", message: "Select allowed default agents", findings } } : current);
       return;
@@ -308,7 +308,7 @@ export function ProjectDetails({ projectId }: { projectId: string }): ReactEleme
   const credentialLabel = (agent: ApiProfile): string => agent.providerInstanceId ? providerInstances.find((instance) => instance.id === agent.providerInstanceId)?.label ?? "Dedicated login" : `${providerLabel(agent.provider)} system login`;
   const generalDirty = Object.keys(generalProjectPatch(general.saved, general.draft)).length > 0;
   const agentsDirty = Object.keys(agentsProjectPatch(agentSettings.saved, agentSettings.draft)).length > 0;
-  const agentFindings = agentsDraftFindings(agentSettings.draft, agents);
+  const agentFindings = agentsDraftFindings(agentSettings.draft, agents, providerInstances);
   const executionDirty = Object.keys(executionProjectPatch(execution.saved, execution.draft, project.repositorySettings)).length > 0;
   const deliveryDirty = Object.keys(deliveryProjectPatch(delivery.saved, delivery.draft)).length > 0;
   const connectionsDirty = !same(connections.saved, connections.draft);
@@ -344,10 +344,10 @@ export function ProjectDetails({ projectId }: { projectId: string }): ReactEleme
           {(["rootProfileId", "altProfileId", "workerProfileId"] as const).map((key) => {
             const role = key === "workerProfileId" ? "worker" : "root";
             const selected = agents.find((agent) => agent.role === role && agent.id === agentSettings.draft[key]);
-            const options = agents.filter((agent) => agent.role === role && (agent.id === agentSettings.draft[key] || isProfileAllowed(agentSettings.draft.providerPolicy, agent)));
+            const options = agents.filter((agent) => agent.role === role && (agent.id === agentSettings.draft[key] || isProfileAllowed(agentSettings.draft.providerPolicy, agent, providerInstances)));
             const findings = [...fieldFindings(agentSettings.status, key), ...agentFindings.filter((finding) => finding.field === key)];
             const id = `project-${key}`;
-            return <SettingRow key={key} label={`${key === "altProfileId" ? "Alt Coordinator" : role === "root" ? "Coordinator" : "Worker"} default`} htmlFor={id}><div className="w-full sm:w-80"><Select disabled={agentSettings.status.kind === "saving"} value={agentSettings.draft[key] || null} onValueChange={(value) => { if (value) updateAgents(key, value); }}><SelectTrigger id={id} aria-invalid={findings.length > 0}><SelectValue placeholder="None">{selected ? <span className="flex items-center gap-2"><EntityAvatar kind="agent" id={selected.id} name={selected.name} seed={selected.avatarSeed} />{selected.name}</span> : "None"}</SelectValue></SelectTrigger><SelectContent>{options.map((agent) => <SelectItem key={agent.id} value={agent.id} disabled={!isProfileAllowed(agentSettings.draft.providerPolicy, agent)}><span className="flex items-center gap-2"><EntityAvatar kind="agent" id={agent.id} name={agent.name} seed={agent.avatarSeed} />{agent.name}<span className="text-xs text-muted-foreground">{credentialLabel(agent)}</span></span></SelectItem>)}</SelectContent></Select><FieldError errors={findings} /></div></SettingRow>;
+            return <SettingRow key={key} label={`${key === "altProfileId" ? "Alt Coordinator" : role === "root" ? "Coordinator" : "Worker"} default`} htmlFor={id}><div className="w-full sm:w-80"><Select disabled={agentSettings.status.kind === "saving"} value={agentSettings.draft[key] || null} onValueChange={(value) => { if (value) updateAgents(key, value); }}><SelectTrigger id={id} aria-invalid={findings.length > 0}><SelectValue placeholder="None">{selected ? <span className="flex items-center gap-2"><EntityAvatar kind="agent" id={selected.id} name={selected.name} seed={selected.avatarSeed} />{selected.name}</span> : "None"}</SelectValue></SelectTrigger><SelectContent>{options.map((agent) => <SelectItem key={agent.id} value={agent.id} disabled={!isProfileAllowed(agentSettings.draft.providerPolicy, agent, providerInstances)}><span className="flex items-center gap-2"><EntityAvatar kind="agent" id={agent.id} name={agent.name} seed={agent.avatarSeed} />{agent.name}<span className="text-xs text-muted-foreground">{credentialLabel(agent)}</span></span></SelectItem>)}</SelectContent></Select><FieldError errors={findings} /></div></SettingRow>;
           })}
           {agents.length === 0 ? <SettingRow label="Agent profiles" description="No agents are configured."><Button type="button" variant="outline" size="sm" nativeButton={false} render={<a href={withCompany("/admin/agents", project.companyId)} />}>Add an agent</Button></SettingRow> : null}
         </SettingsSection>

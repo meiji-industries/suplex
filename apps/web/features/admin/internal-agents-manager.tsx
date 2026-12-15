@@ -10,6 +10,7 @@ import type { ProfileDefaults } from "../../contracts/generated/ProfileDefaults.
 import { toast } from "sonner";
 import {
   InternalAgentDialog,
+  type AgentAccountOption,
   type AgentProviderOption,
 } from "./internal-agent-editor-dialog.js";
 
@@ -21,6 +22,7 @@ export function InternalAgentsManager({ agents, defaults = null, onSaved, render
   const [agentProvider, setAgentProvider] = useState<string>("codex");
   const [agentReasoning, setAgentReasoning] = useState("medium");
   const [agentPriority, setAgentPriority] = useState("default");
+  const [agentAccountMode, setAgentAccountMode] = useState<"cascade" | "single">("cascade");
   const [agentInstanceId, setAgentInstanceId] = useState<string | null>(null);
   const [providerInstances, setProviderInstances] = useState<z.infer<typeof ProviderInstanceSchema>[]>([]);
   const [agentOpen, setAgentOpen] = useState(false);
@@ -37,18 +39,32 @@ export function InternalAgentsManager({ agents, defaults = null, onSaved, render
           id: `provider:${model.provider}`,
           label: model.providerLabel,
           provider: model.provider,
-          providerInstanceId: null,
           status: model.providerStatus,
         },
       ]),
     ).values(),
-    ...providerInstances.map((instance): AgentProviderOption => ({
-      id: `instance:${instance.id}`,
-      label: instance.label,
-      provider: instance.provider,
-      providerInstanceId: instance.id,
-      status: "configured",
-    })),
+  ];
+  const accountOptions: AgentAccountOption[] = [
+    {
+      id: "cascade",
+      label: "All accounts",
+      accountMode: "cascade",
+      providerInstanceId: null,
+    },
+    {
+      id: "single:system",
+      label: "System login",
+      accountMode: "single",
+      providerInstanceId: null,
+    },
+    ...providerInstances
+      .filter((instance) => instance.provider === agentProvider)
+      .map((instance): AgentAccountOption => ({
+        id: `single:${instance.id}`,
+        label: instance.label,
+        accountMode: "single",
+        providerInstanceId: instance.id,
+      })),
   ];
   useEffect(() => {
     if (!agentOpen) return;
@@ -75,6 +91,7 @@ export function InternalAgentsManager({ agents, defaults = null, onSaved, render
     setAgentModel("gpt-5.6-sol");
     setAgentReasoning("medium");
     setAgentPriority("default");
+    setAgentAccountMode("cascade");
     setAgentInstanceId(null);
     setAgentOpen(true);
   };
@@ -87,6 +104,7 @@ export function InternalAgentsManager({ agents, defaults = null, onSaved, render
     setAgentModel(agent.model);
     setAgentReasoning(agent.reasoningLevel);
     setAgentPriority(agent.serviceTier);
+    setAgentAccountMode(agent.accountMode ?? (agent.providerInstanceId ? "single" : "cascade"));
     setAgentInstanceId(agent.providerInstanceId ?? null);
     setAgentOpen(true);
   };
@@ -107,7 +125,8 @@ export function InternalAgentsManager({ agents, defaults = null, onSaved, render
             model: agentModel,
             reasoningLevel: agentReasoning,
             serviceTier: agentPriority,
-            providerInstanceId: agentInstanceId,
+            accountMode: agentAccountMode,
+            providerInstanceId: agentAccountMode === "cascade" ? null : agentInstanceId,
           }),
         },
       );
@@ -202,9 +221,11 @@ export function InternalAgentsManager({ agents, defaults = null, onSaved, render
       agentProvider={agentProvider}
       agentReasoning={agentReasoning}
       agentPriority={agentPriority}
+      agentAccountMode={agentAccountMode}
       agentInstanceId={agentInstanceId}
       models={models}
       providerOptions={providerOptions}
+      accountOptions={accountOptions}
       onOpenChange={(open) => {
         setAgentOpen(open);
         if (!open) setEditingAgentId(null);
@@ -216,6 +237,7 @@ export function InternalAgentsManager({ agents, defaults = null, onSaved, render
       onAgentProviderChange={setAgentProvider}
       onAgentReasoningChange={setAgentReasoning}
       onAgentPriorityChange={setAgentPriority}
+      onAgentAccountModeChange={setAgentAccountMode}
       onAgentInstanceIdChange={setAgentInstanceId}
       onSave={saveAgent}
     />

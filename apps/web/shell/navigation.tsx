@@ -19,6 +19,7 @@ import { EntityAvatar } from "../components/app/entity-avatar.js";
 import { RecentTasks } from "../features/tasks/recent-tasks.js";
 import { currentTaskId, useCurrentTaskActions, type CurrentTaskTarget } from "../features/tasks/current-task-actions.js";
 import { SystemHealthIndicator } from "../components/app/system-health.js";
+import { ProviderUsageIndicator } from "../components/app/provider-usage.js";
 import { requestNewTask, useHasProjects } from "./global-new-task-dialog.js";
 import { requestShortcutReference, settingsShortcutLabel, useGlobalShortcuts } from "./shortcuts.js";
 import { ShortcutReference } from "./shortcut-reference.js";
@@ -105,7 +106,7 @@ function NavigationSearch({ close }: { close?: () => void }): ReactElement {
 function SecondaryNavigation(): ReactElement {
   const context = useOptionalCompanyContext();
   if (!context?.user) return <></>;
-  return <SidebarGroup className="mt-auto"><SidebarGroupContent><SidebarMenu><SidebarMenuItem><SystemHealthIndicator sidebar /></SidebarMenuItem></SidebarMenu></SidebarGroupContent></SidebarGroup>;
+  return <SidebarGroup className="mt-auto"><SidebarGroupContent><SidebarMenu><SidebarMenuItem><ProviderUsageIndicator /></SidebarMenuItem><SidebarMenuItem><SystemHealthIndicator sidebar /></SidebarMenuItem></SidebarMenu></SidebarGroupContent></SidebarGroup>;
 }
 
 function UserMenu(): ReactElement | null {

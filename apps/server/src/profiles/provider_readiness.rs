@@ -116,6 +116,49 @@ pub fn claude_routing_variable(name: &str) -> bool {
         .any(|suffix| name.starts_with(&format!("CLAUDE_CODE_{suffix}")))
 }
 
+/// Dedicated Codex logins must not inherit a different account or API key.
+pub fn codex_routing_variable(name: &str) -> bool {
+    matches!(
+        name,
+        "CODEX_HOME"
+            | "CODEX_ACCESS_TOKEN"
+            | "OPENAI_API_KEY"
+            | "OPENAI_BASE_URL"
+            | "OPENAI_ORG_ID"
+            | "OPENAI_ORGANIZATION"
+            | "OPENAI_PROJECT"
+    )
+}
+
+/// The environment for a Codex CLI process scoped to a local instance.
+pub fn codex_environment(
+    directory: Option<&str>,
+    inherited: HashMap<String, String>,
+) -> HashMap<String, String> {
+    let Some(directory) = directory else {
+        return inherited;
+    };
+    let mut environment = inherited
+        .into_iter()
+        .filter(|(key, _)| !codex_routing_variable(key))
+        .collect::<HashMap<_, _>>();
+    environment.insert("CODEX_HOME".into(), directory.into());
+    environment
+}
+
+/// The environment for any provider process scoped to a local instance.
+pub fn instance_environment(
+    provider: &str,
+    directory: Option<&str>,
+    inherited: HashMap<String, String>,
+) -> HashMap<String, String> {
+    match provider {
+        "claude-code" => claude_environment(directory, inherited),
+        "codex" => codex_environment(directory, inherited),
+        _ => inherited,
+    }
+}
+
 /// The environment for a Claude Code process scoped to a local instance.
 pub fn claude_environment(
     directory: Option<&str>,

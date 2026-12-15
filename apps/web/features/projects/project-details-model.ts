@@ -75,14 +75,18 @@ export function agentsProjectPatch(saved: AgentsDraft, draft: AgentsDraft): Proj
   };
 }
 
-export function agentsDraftFindings(draft: AgentsDraft, profiles: readonly Pick<AgentProfile, "id" | "role" | "provider" | "providerInstanceId">[]): AgentsDraftFinding[] {
+export function agentsDraftFindings(
+  draft: AgentsDraft,
+  profiles: readonly Pick<AgentProfile, "id" | "role" | "provider" | "providerInstanceId" | "accountMode">[],
+  instances?: readonly { id: string; provider: AgentProfile["provider"] }[],
+): AgentsDraftFinding[] {
   return ([
     ["rootProfileId", "root"],
     ["workerProfileId", "worker"],
     ["altProfileId", "root"],
   ] as const).flatMap(([field, role]) => {
     const profile = profiles.find((candidate) => candidate.id === draft[field] && candidate.role === role);
-    return !draft[field] || (profile !== undefined && !isProfileAllowed(draft.providerPolicy, profile))
+    return !draft[field] || (profile !== undefined && !isProfileAllowed(draft.providerPolicy, profile, instances))
       ? [{ field, message: "Select an agent with a provider and login allowed by this project" }]
       : [];
   });

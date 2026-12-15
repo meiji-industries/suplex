@@ -859,6 +859,7 @@ impl TaskResponse {
                 service_tier: crate::tasks::control::ServiceTier::Default,
                 provider_instance_id: None,
                 instance_home_directory: None,
+                account_mode: None,
             },
             worker_profile: TaskProfile {
                 profile_id: "profile_worker".into(),
@@ -868,6 +869,7 @@ impl TaskResponse {
                 service_tier: crate::tasks::control::ServiceTier::Default,
                 provider_instance_id: Some(None),
                 instance_home_directory: None,
+                account_mode: None,
             },
             workflow: Workflow::Standard,
             advisor_profiles: BTreeMap::from([(
@@ -880,6 +882,7 @@ impl TaskResponse {
                     service_tier: crate::tasks::control::ServiceTier::Default,
                     provider_instance_id: None,
                     instance_home_directory: None,
+                    account_mode: None,
                 },
             )]),
             workflow_state: PublicWorkflowState {

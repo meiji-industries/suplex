@@ -61,6 +61,7 @@ pub mod routes {
     pub mod profiles;
     pub mod projects;
     pub mod provider_login;
+    pub mod provider_usage;
     pub mod pwa;
     pub mod quick_shell;
     pub mod storage;
@@ -265,6 +266,7 @@ pub fn router(state: AppState) -> Router {
         .merge(routes::profiles::router())
         .merge(routes::projects::router())
         .merge(routes::provider_login::router())
+        .merge(routes::provider_usage::router())
         .merge(routes::pwa::router())
         .merge(routes::task_agents::router())
         .merge(routes::task_artifacts::router())

@@ -1468,6 +1468,7 @@ mod tests {
             service_tier: crate::tasks::control::ServiceTier::Default,
             provider_instance_id: None,
             instance_home_directory: None,
+            account_mode: None,
         };
         let fable_profile = TaskProfile {
             profile_id: "profile_fable".into(),
@@ -1477,6 +1478,7 @@ mod tests {
             service_tier: crate::tasks::control::ServiceTier::Default,
             provider_instance_id: None,
             instance_home_directory: None,
+            account_mode: None,
         };
 
         // Explicit Fable rater gets zero calibration and omits promptCalibration.

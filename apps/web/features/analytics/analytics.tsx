@@ -8,6 +8,7 @@ import { CostValue } from "../../components/app/cost-value.js";
 import { DateRangeFilter } from "../../components/app/date-range-filter.js";
 import { dateInputValue, dateRangeIncludes, initialDateRange, resolveDateRange } from "../../components/app/date-range.js";
 import { ProjectSelect } from "../../components/app/project-select.js";
+import { ProviderQuotaOverview } from "../../components/app/provider-usage.js";
 import { TaskStatus } from "../tasks/task-status.js";
 import { taskDeliveryTargetOptions } from "../tasks/task-delivery-target.js";
 import { Alert, AlertDescription } from "../../components/ui/alert.js";
@@ -126,6 +127,7 @@ export function AnalyticsView() {
         <ProjectSelect projects={projects} value={project} onChange={setProject} label="Project" allLabel="All projects" />
         <Filter label="Delivery target" value={delivery} onChange={setDelivery} options={[{ value: "all", label: "All delivery targets" }, ...taskDeliveryTargetOptions]} />
       </div>
+      <ProviderQuotaOverview compact className="border-b px-4 py-4" />
       {error ? <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert> : null}
       {!data && !error ? <p className="p-4 text-sm text-muted-foreground">Load analytics</p> : null}
       {data ? <>

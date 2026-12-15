@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState, type ReactElement } from "react";
 import type { z } from "zod";
-import { Server } from "lucide-react";
+import { ArrowDown, ArrowUp, Server } from "lucide-react";
 import type { CliProviderSummary, EndpointProviderSummary, ProviderConnection, ProviderInstanceListResponseSchema, ProviderListResponse } from "../../contracts/providers.js";
+import type { AccountUsageSnapshot } from "../../contracts/generated/AccountUsageSnapshot.js";
+import type { HarnessKind } from "../../contracts/generated/HarnessKind.js";
 import type { LocalEndpointTestStatus } from "../../contracts/generated/LocalEndpointTestStatus.js";
 import { Button } from "../../components/ui/button.js";
 import { Input } from "../../components/ui/input.js";
@@ -18,25 +20,28 @@ import { readJsonUnchecked, withCompany } from "../../lib/api.js";
 import { ProviderLoginTerminal, useProviderLogin } from "./provider-login.js";
 import { ProviderInstallCommand } from "../../components/app/provider-installation.js";
 import { ProviderIcon } from "../../components/app/provider-icons.js";
+import { InlineQuotaBars, ProviderQuotaOverview, useProviderUsage } from "../../components/app/provider-usage.js";
 import { CHECK_STATUS_LABELS, LOCAL_ENDPOINT_TITLE, useLocalEndpointForm } from "./local-endpoint-form.js";
 import { deleteLocalEndpoint } from "./lib/local-endpoint-api.js";
+import { reorderProviderInstances } from "./lib/provider-usage-api.js";
 
 // The groups show the scope, so there is no Scope column. Configuration takes the remaining width.
 const columns: SettingsTableColumn[] = [
-  { key: "provider", label: "Provider", width: 190 },
+  { key: "provider", label: "Provider", width: 150 },
   { key: "configuration", label: "Configuration" },
-  { key: "models", label: "Models", width: 80, align: "center" },
-  { key: "status", label: "Status", width: 140 },
-  { key: "actions", width: 150 },
+  { key: "usage", label: "Usage", width: 195 },
+  { key: "models", label: "Models", width: 64, align: "center" },
+  { key: "status", label: "Status", width: 105 },
+  { key: "actions", width: 140 },
 ];
 
 // One height for every row: a 32px button plus the cell padding and the divider.
-const rowHeight = "h-[53px]";
+const rowHeight = "min-h-[53px]";
 
 type ProviderView = { status: "loading" } | { status: "failed"; message: string } | { status: "loaded"; data: ProviderListResponse };
 type ProviderInstance = z.infer<typeof ProviderInstanceListResponseSchema>["instances"][number];
 type DeleteTarget = { kind: "instance"; id: string; label: string } | { kind: "endpoint"; id: string; label: string };
-type AddKind = "instance" | "endpoint";
+type AddKind = "claude-code" | "codex" | "endpoint";
 
 const CHECK_BADGES: Record<LocalEndpointTestStatus, "secondary" | "outline" | "destructive"> = { "model-listed": "secondary", reachable: "outline", error: "destructive" };
 
@@ -52,11 +57,22 @@ export function ProviderSettingsView(): ReactElement {
   const [view, setView] = useState<ProviderView>({ status: "loading" });
   const [instances, setInstances] = useState<ProviderInstance[]>([]);
   const [addOpen, setAddOpen] = useState(false);
-  const [addKind, setAddKind] = useState<AddKind>("instance");
+  const [addKind, setAddKind] = useState<AddKind>("claude-code");
   const [label, setLabel] = useState("");
   const [busy, setBusy] = useState(false);
+  const [reordering, setReordering] = useState(false);
   const [error, setError] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
+  const usage = useProviderUsage();
+  const accountUsageMap = new Map<string, AccountUsageSnapshot>();
+  for (const pool of usage?.data?.providers ?? []) {
+    for (const account of pool.accounts) {
+      accountUsageMap.set(
+        account.providerInstanceId ? `instance:${account.providerInstanceId}` : `provider:${account.provider}`,
+        account,
+      );
+    }
+  }
   const load = useCallback(async (silent = false): Promise<void> => {
     if (!silent) setView({ status: "loading" });
     try {
@@ -75,7 +91,7 @@ export function ProviderSettingsView(): ReactElement {
   const providers = rows.filter((row): row is CliProviderSummary => row.kind !== "local-endpoint");
   const endpoints = rows.filter((row): row is EndpointProviderSummary => row.kind === "local-endpoint");
   const busyAdding = busy || endpointForm.busy !== null;
-  const closeAdd = (): void => { setAddOpen(false); setLabel(""); setAddKind("instance"); endpointForm.reset(); };
+  const closeAdd = (): void => { setAddOpen(false); setLabel(""); setAddKind("claude-code"); endpointForm.reset(); };
   const create = async (): Promise<void> => {
     if (addKind === "endpoint") {
       if (await endpointForm.add()) closeAdd();
@@ -85,13 +101,35 @@ export function ProviderSettingsView(): ReactElement {
     setBusy(true);
     setError("");
     try {
-      await readJsonUnchecked("/api/admin/provider-instances", { method: "POST", body: JSON.stringify({ provider: "claude-code", label }) });
+      await readJsonUnchecked("/api/admin/provider-instances", { method: "POST", body: JSON.stringify({ provider: addKind, label }) });
       closeAdd();
       await load(true);
+      await usage?.refresh();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Suplex could not add the provider.");
     } finally {
       setBusy(false);
+    }
+  };
+  const moveInstance = async (provider: HarnessKind, instanceId: string, direction: -1 | 1): Promise<void> => {
+    const group = instances.filter((item) => item.provider === provider);
+    const index = group.findIndex((item) => item.id === instanceId);
+    const target = index + direction;
+    if (index < 0 || target < 0 || target >= group.length) return;
+    const reordered = [...group];
+    const [moved] = reordered.splice(index, 1);
+    if (!moved) return;
+    reordered.splice(target, 0, moved);
+    setReordering(true);
+    setError("");
+    try {
+      await reorderProviderInstances(provider, reordered.map((item) => item.id));
+      await load(true);
+      await usage?.refresh();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Suplex could not reorder the accounts.");
+    } finally {
+      setReordering(false);
     }
   };
   const remove = async (target: DeleteTarget): Promise<void> => {
@@ -113,12 +151,13 @@ export function ProviderSettingsView(): ReactElement {
     return <Button size="sm" aria-label={`Install ${provider.label}`} disabled={loginPending !== null} onClick={() => void startInstall(key, provider.label, `/api/admin/providers/${encodeURIComponent(provider.id)}/install`).catch(reason => setError(reason instanceof Error ? reason.message : "Suplex could not open an install pane."))}>{loginPending === key ? "Opening" : "Install"}</Button>;
   };
   return <SettingsLayout title="Providers" companyId={companyId} backHref={withCompany("/", companyId)} activeHref={withCompany("/admin/providers", companyId)}>
-    <SettingsContent width="wide" title="Providers" description="Suplex runs agents with these provider logins. Add a named login to give a project its own account." actions={<>
-      <Button size="sm" variant="outline" disabled={view.status === "loading"} onClick={() => void load()}>Refresh</Button>
+    <SettingsContent width="wide" title="Providers" description="Suplex runs agents with these provider logins. Add multiple Claude Code or Codex accounts to cascade across quotas automatically." actions={<>
+      <Button size="sm" variant="outline" disabled={view.status === "loading" || Boolean(usage?.refreshing)} onClick={() => { void load(); void usage?.refresh(); }}>Refresh</Button>
       <NewButton onClick={() => { setError(""); setAddOpen(true); }}>Add Provider</NewButton>
      </>}>
      {error ? <p role="alert" className="mb-3 text-xs text-destructive">{error}</p> : null}
      {providers.some(provider => provider.status !== "configured") ? <p className="mb-3 text-xs text-muted-foreground">Suplex can install a missing provider on the machine that runs Suplex. After that, sign in to the provider.</p> : null}
+     <ProviderQuotaOverview compact className="mb-6" />
     <SettingsDataTable label="Providers" columns={columns}>
       {view.status === "loading" ? <SettingsTableLoading columnCount={columns.length} /> : <SettingsTableGroup label="System" count={providers.length} columnCount={columns.length}>
         {providers.map((provider) => <SettingsTableRow key={`provider:${provider.id}`} className={rowHeight}>
@@ -126,27 +165,38 @@ export function ProviderSettingsView(): ReactElement {
           <SettingsTableCell>{provider.status === "configured"
             ? <Badge variant="secondary">Configured</Badge>
             : <div className="flex min-w-0 items-center gap-2"><Badge variant="destructive">Not installed</Badge><ProviderInstallCommand provider={provider.id} /></div>}</SettingsTableCell>
+          <SettingsTableCell>{provider.id === "claude-code" || provider.id === "codex" ? <InlineQuotaBars account={accountUsageMap.get(`provider:${provider.id}`)} /> : <span className="text-xs text-muted-foreground">None</span>}</SettingsTableCell>
           <SettingsTableCell className="text-center tabular-nums">{provider.modelCount}</SettingsTableCell>
           <SettingsTableCell><ConnectionBadge connection={provider.connection} /></SettingsTableCell>
           <SettingsTableCell>{provider.status !== "configured" ? installButton(provider) : provider.connection.status !== "connected" ? loginButton(`provider:${provider.id}`, provider.label, `/api/admin/providers/${encodeURIComponent(provider.id)}/login`) : null}</SettingsTableCell>
         </SettingsTableRow>)}
       </SettingsTableGroup>}
       {instances.length ? <SettingsTableGroup label="Company" count={instances.length} columnCount={columns.length}>
-        {instances.map((instance) => <SettingsTableRow key={`instance:${instance.id}`} className={rowHeight}>
+        {instances.map((instance) => {
+          const sameProvider = instances.filter((item) => item.provider === instance.provider);
+          const pos = sameProvider.findIndex((item) => item.id === instance.id);
+          return <SettingsTableRow key={`instance:${instance.id}`} className={rowHeight}>
           <SettingsTableCell><span className="flex min-w-0 items-center gap-2"><ProviderIcon provider={instance.provider} tone="mono" /><span className="truncate font-medium">{instance.label}</span></span></SettingsTableCell>
-          <SettingsTableCell className="truncate text-muted-foreground" title={instance.homeDirectory}>{providers.find(provider => provider.id === instance.provider)?.label ?? instance.provider}</SettingsTableCell>
+          <SettingsTableCell className="truncate text-muted-foreground" title={instance.homeDirectory}>{providers.find(provider => provider.id === instance.provider)?.label ?? instance.provider}{sameProvider.length > 1 ? ` · Cascade #${pos + 2}` : ""}</SettingsTableCell>
+          <SettingsTableCell><InlineQuotaBars account={accountUsageMap.get(`instance:${instance.id}`)} /></SettingsTableCell>
           <SettingsTableCell className="text-center tabular-nums">{providers.find(provider => provider.id === instance.provider)?.modelCount ?? 0}</SettingsTableCell>
           <SettingsTableCell><ConnectionBadge connection={instance.connection} /></SettingsTableCell>
-          <SettingsTableCell><div className="flex gap-1">
+          <SettingsTableCell><div className="flex items-center gap-1">
+            {sameProvider.length > 1 ? <>
+              <Button size="icon-xs" variant="ghost" aria-label={`Move ${instance.label} up`} title="Move up in cascade order" disabled={reordering || pos <= 0} onClick={() => void moveInstance(instance.provider, instance.id, -1)}><ArrowUp aria-hidden="true" /></Button>
+              <Button size="icon-xs" variant="ghost" aria-label={`Move ${instance.label} down`} title="Move down in cascade order" disabled={reordering || pos >= sameProvider.length - 1} onClick={() => void moveInstance(instance.provider, instance.id, 1)}><ArrowDown aria-hidden="true" /></Button>
+            </> : null}
             {instance.connection.status !== "connected" ? loginButton(`instance:${instance.id}`, instance.label, `/api/admin/provider-instances/${encodeURIComponent(instance.id)}/login`) : null}
             <Button size="sm" variant="outline" onClick={() => { setError(""); setDeleteTarget({ kind: "instance", id: instance.id, label: instance.label }); }}>Delete</Button>
           </div></SettingsTableCell>
-        </SettingsTableRow>)}
+        </SettingsTableRow>;
+        })}
       </SettingsTableGroup> : null}
       {endpoints.length ? <SettingsTableGroup label="Endpoints" count={endpoints.length} columnCount={columns.length}>
         {endpoints.map((endpoint) => <SettingsTableRow key={`endpoint:${endpoint.id}`} className={rowHeight}>
           <SettingsTableCell><span className="flex min-w-0 items-center gap-2"><Server className="size-4 shrink-0" aria-hidden="true" /><span className="truncate font-medium">{endpoint.label}</span></span></SettingsTableCell>
           <SettingsTableCell className="truncate text-muted-foreground" title={endpoint.endpoint.baseUrl}>{endpoint.endpoint.modelId} · {endpoint.endpoint.baseUrl}</SettingsTableCell>
+          <SettingsTableCell><span className="text-xs text-muted-foreground">None</span></SettingsTableCell>
           <SettingsTableCell className="text-center tabular-nums">{endpoint.modelCount}</SettingsTableCell>
           <SettingsTableCell><ConnectionBadge connection={endpoint.connection} /></SettingsTableCell>
           <SettingsTableCell><Button size="sm" variant="outline" aria-label={`Delete ${endpoint.label}`} onClick={() => { setError(""); setDeleteTarget({ kind: "endpoint", id: endpoint.id, label: endpoint.label }); }}>Delete</Button></SettingsTableCell>
@@ -157,18 +207,19 @@ export function ProviderSettingsView(): ReactElement {
      <AlertDialog open={deleteTarget !== null} onOpenChange={open => { if (!open) setDeleteTarget(null); }}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>Delete {deleteTarget?.label}?</AlertDialogTitle><AlertDialogDescription>{deleteTarget?.kind === "endpoint" ? "Suplex deletes the endpoint and its API key. Agents cannot use its model after that." : "This deletes the local provider configuration. Change agent profiles and project provider restrictions that use it first."}</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>Cancel</AlertDialogCancel><AlertDialogAction onClick={() => { if (deleteTarget) void remove(deleteTarget); }}>{deleteTarget?.kind === "endpoint" ? "Delete the endpoint" : "Delete instance"}</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
      <Dialog open={addOpen} onOpenChange={open => { if (busyAdding) return; if (open) setAddOpen(true); else closeAdd(); }}>
       <DialogContent showCloseButton={!busyAdding}>
-       <DialogHeader><DialogTitle>Add Provider</DialogTitle><DialogDescription>{addKind === "endpoint" ? "Suplex runs the model of an OpenAI-compatible server with OpenCode, Pi, or OMP." : "Suplex creates a local Claude Code instance with its own sign-in."}</DialogDescription></DialogHeader>
+       <DialogHeader><DialogTitle>Add Provider</DialogTitle><DialogDescription>{addKind === "endpoint" ? "Suplex runs the model of an OpenAI-compatible server with OpenCode, Pi, or OMP." : addKind === "codex" ? "Suplex creates a local Codex CLI account with its own sign-in." : "Suplex creates a local Claude Code account with its own sign-in."}</DialogDescription></DialogHeader>
        <form onSubmit={event => { event.preventDefault(); void create(); }}>
         <FieldGroup>
          <FieldSet disabled={busyAdding}>
           <FieldLegend variant="label">Provider</FieldLegend>
-          <RadioGroup value={addKind} onValueChange={value => { setAddKind(value === "endpoint" ? "endpoint" : "instance"); setError(""); }}>
-           <Field orientation="horizontal"><RadioGroupItem id="provider-kind-instance" value="instance" /><FieldLabel htmlFor="provider-kind-instance">Claude Code instance</FieldLabel></Field>
+          <RadioGroup value={addKind} onValueChange={value => { setAddKind(value === "endpoint" ? "endpoint" : value === "codex" ? "codex" : "claude-code"); setError(""); }}>
+           <Field orientation="horizontal"><RadioGroupItem id="provider-kind-claude" value="claude-code" /><FieldLabel htmlFor="provider-kind-claude">Claude Code account</FieldLabel></Field>
+           <Field orientation="horizontal"><RadioGroupItem id="provider-kind-codex" value="codex" /><FieldLabel htmlFor="provider-kind-codex">Codex CLI account</FieldLabel></Field>
            <Field orientation="horizontal"><RadioGroupItem id="provider-kind-endpoint" value="endpoint" /><FieldLabel htmlFor="provider-kind-endpoint">{LOCAL_ENDPOINT_TITLE}</FieldLabel></Field>
           </RadioGroup>
          </FieldSet>
-         {addKind === "instance"
-          ? <Field><FieldLabel htmlFor="provider-instance-label">Name</FieldLabel><Input id="provider-instance-label" autoFocus disabled={busy} value={label} onChange={event => setLabel(event.target.value)} placeholder="Work laptop" required /></Field>
+         {addKind !== "endpoint"
+          ? <Field><FieldLabel htmlFor="provider-instance-label">Name</FieldLabel><Input id="provider-instance-label" autoFocus disabled={busy} value={label} onChange={event => setLabel(event.target.value)} placeholder="Work account" required /></Field>
           : <>
            <Field><FieldLabel htmlFor="provider-endpoint-url">Base URL</FieldLabel><Input id="provider-endpoint-url" autoComplete="off" disabled={busyAdding} value={endpointForm.fields.baseUrl} onChange={event => endpointForm.change({ baseUrl: event.target.value })} placeholder="http://127.0.0.1:8080/v1" required /></Field>
            <Field><FieldLabel htmlFor="provider-endpoint-key">API key (optional)</FieldLabel><Input id="provider-endpoint-key" type="password" autoComplete="off" disabled={busyAdding} value={endpointForm.fields.apiKey} onChange={event => endpointForm.change({ apiKey: event.target.value })} /></Field>

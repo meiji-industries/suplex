@@ -48,9 +48,17 @@ export type AgentProviderOption = {
   id: string;
   label: string;
   provider: string;
-  providerInstanceId: string | null;
   status: ApiModel["providerStatus"];
 };
+
+export type AgentAccountOption = {
+  id: string;
+  label: string;
+  accountMode: "cascade" | "single";
+  providerInstanceId: string | null;
+};
+
+const MULTI_ACCOUNT_PROVIDERS = new Set(["claude-code", "codex"]);
 
 const serviceTierLabel = (_provider: string, priority: string): string =>
   priority === "priority" ? "Priority" : "Default";
@@ -65,9 +73,11 @@ export function InternalAgentDialog({
   agentProvider,
   agentReasoning,
   agentPriority,
+  agentAccountMode,
   agentInstanceId,
   models,
   providerOptions,
+  accountOptions,
   onOpenChange,
   onAgentNameChange,
   onAgentRoleChange,
@@ -76,6 +86,7 @@ export function InternalAgentDialog({
   onAgentProviderChange,
   onAgentReasoningChange,
   onAgentPriorityChange,
+  onAgentAccountModeChange,
   onAgentInstanceIdChange,
   onSave,
 }: {
@@ -88,9 +99,11 @@ export function InternalAgentDialog({
   agentProvider: string;
   agentReasoning: string;
   agentPriority: string;
+  agentAccountMode: "cascade" | "single";
   agentInstanceId: string | null;
   models: ApiModel[];
   providerOptions: AgentProviderOption[];
+  accountOptions: AgentAccountOption[];
   onOpenChange: (open: boolean) => void;
   onAgentNameChange: (value: string) => void;
   onAgentRoleChange: (value: "root" | "worker") => void;
@@ -99,15 +112,20 @@ export function InternalAgentDialog({
   onAgentProviderChange: (value: string) => void;
   onAgentReasoningChange: (value: string) => void;
   onAgentPriorityChange: (value: string) => void;
+  onAgentAccountModeChange: (value: "cascade" | "single") => void;
   onAgentInstanceIdChange: (value: string | null) => void;
   onSave: () => Promise<void>;
 }): ReactElement {
   const providerModels = models.filter(
     (model) => model.provider === agentProvider,
   );
+  const supportsMultiAccount = MULTI_ACCOUNT_PROVIDERS.has(agentProvider);
   const selectedProviderOption = providerOptions.find(
+    (option) => option.provider === agentProvider,
+  );
+  const selectedAccountOption = accountOptions.find(
     (option) =>
-      option.provider === agentProvider &&
+      option.accountMode === agentAccountMode &&
       option.providerInstanceId === agentInstanceId,
   );
   return (
@@ -200,7 +218,10 @@ export function InternalAgentDialog({
                     const option = providerOptions.find((item) => item.id === value);
                     if (!option) return;
                     onAgentProviderChange(option.provider);
-                    onAgentInstanceIdChange(option.providerInstanceId);
+                    onAgentAccountModeChange(
+                      MULTI_ACCOUNT_PROVIDERS.has(option.provider) ? "cascade" : "single",
+                    );
+                    onAgentInstanceIdChange(null);
                     if (
                       !models.some(
                         (model) =>
@@ -222,6 +243,31 @@ export function InternalAgentDialog({
                   </SelectContent>
                 </Select>
               </Field>
+              {supportsMultiAccount ? (
+                <Field>
+                  <FieldLabel htmlFor="agent-account">Account</FieldLabel>
+                  <Select
+                    value={selectedAccountOption?.id ?? "cascade"}
+                    onValueChange={(value) => {
+                      const option = accountOptions.find((item) => item.id === value);
+                      if (!option) return;
+                      onAgentAccountModeChange(option.accountMode);
+                      onAgentInstanceIdChange(option.providerInstanceId);
+                    }}
+                  >
+                    <SelectTrigger id="agent-account">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {accountOptions.map(({ id, label }) => (
+                        <SelectItem key={id} value={id}>
+                          {label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </Field>
+              ) : null}
               <Field>
                 <FieldLabel htmlFor="agent-model">Model</FieldLabel>
                 {/* Free text: the provider CLI accepts models that Suplex does not list yet. */}

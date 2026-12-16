@@ -30,10 +30,11 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ),
     // Pi assistant message stopReason protocol.
     ("runtimes/pi/", &["error"]),
-    // ACP tool call status and kind, and the Antigravity default model.
+    // ACP tool call status, permission outcome, and kind, and the Antigravity default model.
     (
         "runtimes/antigravity/",
         &[
+            "cancelled",
             "completed",
             "error",
             "failed",

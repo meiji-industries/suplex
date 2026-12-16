@@ -33,27 +33,27 @@ test("signed-out user sees only System with Host health", () => {
   expect(items(groups, "System")).toEqual(["Host health"]);
 });
 
-test("items keep their existing hrefs", () => {
+test("items use clean hrefs without company query parameters", () => {
   expect(hrefs(buildSettingsGroups("company-1", admin))).toEqual({
-    Onboarding: "/admin/onboarding?company=company-1",
-    Profile: "/profile?company=company-1",
-    Projects: "/projects?company=company-1",
-    Billing: "/billing?company=company-1",
-    Templates: "/templates?company=company-1",
-    Workspace: "/companies/company-1/settings?company=company-1",
-    Workflows: "/admin/workflows?company=company-1",
-    Triggers: "/admin/triggers?company=company-1",
-    Agents: "/admin/agents?company=company-1",
-    Providers: "/admin/providers?company=company-1",
-    Terminal: "/admin/terminal?company=company-1",
-    "API & MCP": "/admin/api-mcp?company=company-1",
-    Users: "/admin?company=company-1",
-    Companies: "/admin/companies?company=company-1",
-    "Remote Access": "/admin/access?company=company-1",
-    Environment: "/admin/environment?company=company-1",
-    Experiments: "/admin/experiments?company=company-1",
-    Backups: "/admin/backups?company=company-1",
-    "Host health": "/health?company=company-1",
-    Licenses: "/licenses?company=company-1",
+    Onboarding: "/admin/onboarding",
+    Profile: "/profile",
+    Projects: "/projects",
+    Billing: "/billing",
+    Templates: "/templates",
+    Workspace: "/companies/company-1/settings",
+    Workflows: "/admin/workflows",
+    Triggers: "/admin/triggers",
+    Agents: "/admin/agents",
+    Providers: "/admin/providers",
+    Terminal: "/admin/terminal",
+    "API & MCP": "/admin/api-mcp",
+    Users: "/admin",
+    Companies: "/admin/companies",
+    "Remote Access": "/admin/access",
+    Environment: "/admin/environment",
+    Experiments: "/admin/experiments",
+    Backups: "/admin/backups",
+    "Host health": "/health",
+    Licenses: "/licenses",
   });
 });

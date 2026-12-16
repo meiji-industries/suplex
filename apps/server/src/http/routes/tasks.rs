@@ -436,16 +436,30 @@ async fn list_company(
 
 async fn get_one(
     State(state): State<AppState>,
-    ValidPath(TaskIdParams { task_id: id }): TaskPath,
+    ValidPath(TaskIdParams { task_id: reference }): TaskPath,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
     let (user_id, cookies) = match authorize(&state, &headers) {
         Ok(value) => value,
         Err(response) => return *response,
     };
+    let preferred_company = uri
+        .query()
+        .and_then(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .find(|(key, _)| key == "company")
+                .map(|(_, value)| value.into_owned())
+        })
+        .filter(|value| !value.is_empty());
     let result = state.with_database(|database| -> Result<_, Box<dyn Error + Send + Sync>> {
-        crate::tasks::authorize_task(database, &user_id, &id)?;
-        task_response::get(database, &id)?.ok_or_else(|| TaskError::not_found().into())
+        let (task_id, _) = crate::tasks::resolve_task_reference(
+            database,
+            &user_id,
+            &reference,
+            preferred_company.as_deref(),
+        )?;
+        task_response::get(database, &task_id)?.ok_or_else(|| TaskError::not_found().into())
     });
     let mut response = match result {
         Ok(task) => Json(task).into_response(),

@@ -76,7 +76,7 @@ test("task rows render sibling task and pull request links", () => {
   expect(html).toContain("data-task-row");
   expect(html).not.toContain("Blocked by");
   expect(links.flatMap(match => match[1] ?? [])).toEqual([
-    "/tasks/task-1?company=company-1",
+    "/tasks/FOR-1",
     "https://github.com/meiji-industries/suplex/pull/164",
   ]);
 });

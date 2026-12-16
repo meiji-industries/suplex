@@ -7,6 +7,7 @@ import { Button } from "../../components/ui/button.js";
 import { Input } from "../../components/ui/input.js";
 import { Spinner } from "../../components/ui/spinner.js";
 import { ApiError } from "../../lib/api.js";
+import { markAuthenticated } from "../../lib/auth-session.js";
 import { inAppStoreShell } from "../../shell/app-store.js";
 import { getAccount, pollAccountLogin, startAccountLogin, type AccountProvider } from "./lib/account-api.js";
 
@@ -66,7 +67,10 @@ export function AccountLoginView({ preview = false, previewState }: { preview?: 
     if (preview) { setCanManage(true); return; }
     if (recovery) { setCanManage(true); return; }
     void getAccount().then((account) => {
-      if (account.account) window.location.assign(completedLoginPath());
+      if (account.account) {
+        markAuthenticated();
+        window.location.assign(completedLoginPath());
+      }
       else if (!account.configured) { setCanManage(false); setError("Suplex login is not configured on this host."); }
       else { setCanManage(account.canManage); setUnclaimed(account.unclaimed); }
     }).catch(() => setCanManage(true));
@@ -84,7 +88,7 @@ export function AccountLoginView({ preview = false, previewState }: { preview?: 
       try {
         const { status } = await pollAccountLogin(waiting.attemptId);
         failures = 0;
-        if (status === "complete") { closeLoginWindow(loginWindow); window.location.assign(recovery ? "/" : completedLoginPath()); return; }
+        if (status === "complete") { markAuthenticated(); closeLoginWindow(loginWindow); window.location.assign(recovery ? "/" : completedLoginPath()); return; }
         if (status === "expired") { setWaiting(undefined); setError("The login expired. Retry."); return; }
       } catch (failure) {
         if (failure instanceof ApiError && failure.statusCode === 403) { setWaiting(undefined); setError(failure.message); return; }

@@ -3,6 +3,7 @@ import { skipToken, useQuery, useQueryClient, type UseQueryResult } from "@tanst
 import type { MoveResponse } from "../../../contracts/generated/MoveResponse.js";
 import type { MoveRunResponse } from "../../../contracts/generated/MoveRunResponse.js";
 import type { MoveRunner } from "../../../contracts/generated/MoveRunner.js";
+import { isAuthSuspended } from "../../../lib/auth-session.js";
 import { useOptionalCompanyContext } from "../../../shell/company-context.js";
 import { syncedPolling, useSyncLive } from "../../../shell/sync.js";
 import { archiveMove, archiveMoveRun, endMoveRun, listMoveRuns, listMoves, unarchiveMove } from "./move-api.js";
@@ -63,7 +64,7 @@ export function useMoveRuns(move: MoveResponse | undefined): UseQueryResult<Move
     placeholderData: (previous, previousQuery) => previousQuery?.queryKey[2] === moveId ? previous : undefined,
     ...timing,
     // The push reports only the last run. Another live run ends without a push.
-    refetchInterval: query => query.state.data?.some(run => run.live && run.id !== lastRun?.id) ? 3000 : timing.refetchInterval,
+    refetchInterval: query => isAuthSuspended() ? false : query.state.data?.some(run => run.live && run.id !== lastRun?.id) ? 3000 : timing.refetchInterval(),
   });
 }
 

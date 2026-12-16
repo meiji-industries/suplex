@@ -32,12 +32,17 @@ use crate::{
         connection_cache::{self, ConnectionKey},
         provider_auth::provider_label,
         provider_instances::ProviderInstanceRecord,
+        provider_quota::RateLimitFailure,
         provider_readiness,
     },
     runtimes::antigravity::cli as agy,
     shared::time::rfc3339_millis,
     tasks::control::HarnessKind,
 };
+
+#[cfg(test)]
+pub use crate::profiles::provider_quota::MAX_RATE_LIMIT_COOLDOWN_DAYS;
+pub use crate::profiles::provider_quota::bound_rate_limit_cooldown;
 
 crate::shared::wire_enum! {
     /// Classification of one provider quota window.
@@ -439,13 +444,34 @@ impl ProviderUsageCache {
 
     /// Records a runtime-observed rate limit / quota exhaustion on an account so
     /// cascading immediately shifts traffic to another eligible account.
+    #[cfg(test)]
     pub fn record_rate_limit(&self, key: &ConnectionKey, until: DateTime<Utc>, reason: String) {
+        self.record_rate_limit_at(key, until, reason, Utc::now());
+    }
+
+    /// Records a bounded runtime-observed rate limit relative to `now`, preserving any
+    /// longer active cooldown already latched on this account.
+    pub fn record_rate_limit_at(
+        &self,
+        key: &ConnectionKey,
+        until: DateTime<Utc>,
+        reason: String,
+        now: DateTime<Utc>,
+    ) {
+        let bounded = bound_rate_limit_cooldown(Some(until), now);
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = entries.entry(key.clone()).or_default();
-        entry.cooldown = Some(RuntimeCooldown { until, reason });
+        let effective_until = match &entry.cooldown {
+            Some(existing) if existing.until > now => existing.until.max(bounded),
+            _ => bounded,
+        };
+        entry.cooldown = Some(RuntimeCooldown {
+            until: effective_until,
+            reason,
+        });
     }
 
     /// Clears any runtime rate-limit cooldown after a turn succeeds on this account.
@@ -577,19 +603,31 @@ impl ProviderUsageCache {
     }
 
     /// Passively ingests a live Claude Code stream-json `rate_limit_event` with zero HTTP calls.
+    #[cfg(test)]
     pub fn record_claude_rate_limit_event(&self, key: &ConnectionKey, event: &Value) {
-        let Some(updated_windows) = parse_claude_rate_limit_event(event) else {
-            return;
-        };
+        let _ = self.record_claude_rate_limit_event_at(key, event, Utc::now(), true);
+    }
+
+    /// Passively ingests a Claude Code stream-json `rate_limit_event`, updating observed windows
+    /// and (when `rejected && latch_rejected`) immediately latching a bounded host-wide runtime
+    /// cooldown on `key`.
+    pub fn record_claude_rate_limit_event_at(
+        &self,
+        key: &ConnectionKey,
+        event: &Value,
+        now: DateTime<Utc>,
+        latch_rejected: bool,
+    ) -> Option<RateLimitFailure> {
+        let parsed = parse_claude_rate_limit_details(event)?;
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = entries.entry(key.clone()).or_default();
-        let now_iso = rfc3339_millis(Utc::now());
-        let mut merged = entry.last_good_windows.clone();
-        let seen = Instant::now();
-        for window in updated_windows {
+        if let Some(window) = parsed.window {
+            let now_iso = rfc3339_millis(now);
+            let mut merged = entry.last_good_windows.clone();
+            let seen = Instant::now();
             // Only the windows this event reports are observed now; merged older windows
             // keep the time they were last read.
             entry.window_seen.insert(window.id.clone(), seen);
@@ -598,22 +636,39 @@ impl ProviderUsageCache {
             } else {
                 merged.push(window);
             }
+            entry.last_good_windows = merged.clone();
+            let existing_account = entry.last_good_account.clone();
+            let existing_plan = entry.last_good_plan.clone();
+            entry.observed = Some((
+                seen,
+                AccountQuotaObservation {
+                    status: ProviderQuotaStatus::Ready,
+                    summary: None,
+                    account: existing_account,
+                    plan: existing_plan,
+                    windows: merged,
+                    checked_at: now_iso,
+                    rate_limited_http: false,
+                },
+            ));
         }
-        entry.last_good_windows = merged.clone();
-        let existing_account = entry.last_good_account.clone();
-        let existing_plan = entry.last_good_plan.clone();
-        entry.observed = Some((
-            Instant::now(),
-            AccountQuotaObservation {
-                status: ProviderQuotaStatus::Ready,
-                summary: None,
-                account: existing_account,
-                plan: existing_plan,
-                windows: merged,
-                checked_at: now_iso,
-                rate_limited_http: false,
-            },
-        ));
+        if parsed.rejected && latch_rejected {
+            let until = bound_rate_limit_cooldown(parsed.resets_at, now);
+            let reason = claude_rate_limit_reason(parsed.rate_limit_type.as_deref());
+            let effective_until = match &entry.cooldown {
+                Some(existing) if existing.until > now => existing.until.max(until),
+                _ => until,
+            };
+            entry.cooldown = Some(RuntimeCooldown {
+                until: effective_until,
+                reason: reason.clone(),
+            });
+            return Some(RateLimitFailure {
+                summary: reason,
+                resets_at: Some(until),
+            });
+        }
+        None
     }
 
     /// A login may have changed. Retain runtime cooldowns and probe backoff.
@@ -1672,52 +1727,99 @@ fn parse_claude_window(
     })
 }
 
-/// Parses a Claude Code headless stream-json `rate_limit_event` line into `UsageWindow`s.
-pub fn parse_claude_rate_limit_event(event: &Value) -> Option<Vec<UsageWindow>> {
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClaudeRateLimitEvent {
+    pub rejected: bool,
+    pub rate_limit_type: Option<String>,
+    pub resets_at: Option<DateTime<Utc>>,
+    pub window: Option<UsageWindow>,
+}
+
+pub fn claude_rate_limit_reason(rate_limit_type: Option<&str>) -> String {
+    match rate_limit_type {
+        Some("five_hour") => "5-hour limit reached".into(),
+        Some("seven_day" | "seven_day_overage_included") => "Weekly limit reached".into(),
+        Some("seven_day_sonnet") => "Weekly Sonnet limit reached".into(),
+        Some("seven_day_opus") => "Weekly Opus limit reached".into(),
+        _ => "Rate limit reached".into(),
+    }
+}
+
+/// Parses a Claude Code headless stream-json `rate_limit_event` line, preserving rejection
+/// status and `resetsAt` even when `utilization` is omitted.
+pub fn parse_claude_rate_limit_details(event: &Value) -> Option<ClaudeRateLimitEvent> {
     if event.get("type").and_then(Value::as_str) != Some("rate_limit_event") {
         return None;
     }
     let info = event.get("rate_limit_info").unwrap_or(event);
-    let rate_limit_type = info.get("rateLimitType").and_then(Value::as_str)?;
+    let rejected = info.get("status").and_then(Value::as_str) == Some("rejected");
+    let rate_limit_type = info
+        .get("rateLimitType")
+        .or_else(|| info.get("rate_limit_type"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let resets_at = parse_reset_datetime(info.get("resetsAt").or_else(|| info.get("resets_at")));
     let utilization = info
         .get("utilization")
         .and_then(Value::as_f64)
-        .filter(|v| v.is_finite())?;
-    // Claude stream rate_limit_event reports 0..=1 fraction (or 0..=100 if > 1).
-    let used = if utilization <= 1.0 {
-        round_one_decimal((utilization * 100.0).clamp(0.0, 100.0))
-    } else {
-        normalize_percent(utilization)
-    };
-    let resets_at = parse_reset_timestamp(info.get("resetsAt").or_else(|| info.get("resets_at")));
-    let (id, kind, label, mins) = match rate_limit_type {
-        "five_hour" => ("five_hour", UsageWindowKind::Session, "5-hour", 300),
-        "seven_day" | "seven_day_overage_included" => {
-            ("seven_day", UsageWindowKind::Weekly, "Weekly", 10_080)
+        .filter(|v| v.is_finite());
+
+    let window_spec = match rate_limit_type.as_deref() {
+        Some("five_hour") => Some(("five_hour", UsageWindowKind::Session, "5-hour", 300)),
+        Some("seven_day" | "seven_day_overage_included") => {
+            Some(("seven_day", UsageWindowKind::Weekly, "Weekly", 10_080))
         }
-        "seven_day_sonnet" => (
+        Some("seven_day_sonnet") => Some((
             "seven_day_sonnet",
             UsageWindowKind::Model,
             "Weekly · Sonnet",
             10_080,
-        ),
-        "seven_day_opus" => (
+        )),
+        Some("seven_day_opus") => Some((
             "seven_day_opus",
             UsageWindowKind::Model,
             "Weekly · Opus",
             10_080,
-        ),
-        _ => return None,
+        )),
+        _ => None,
     };
-    Some(vec![UsageWindow {
-        id: id.into(),
-        kind,
-        label: label.into(),
-        used_percent: used,
-        remaining_percent: round_one_decimal(100.0 - used),
+
+    let window = window_spec.and_then(|(id, kind, label, mins)| {
+        let used = match utilization {
+            Some(raw) if raw <= 1.0 => round_one_decimal((raw * 100.0).clamp(0.0, 100.0)),
+            Some(raw) => normalize_percent(raw),
+            None if rejected => 100.0,
+            None => return None,
+        };
+        Some(UsageWindow {
+            id: id.into(),
+            kind,
+            label: label.into(),
+            used_percent: used,
+            remaining_percent: round_one_decimal(100.0 - used),
+            resets_at: resets_at.map(rfc3339_millis),
+            window_minutes: Some(mins),
+        })
+    });
+
+    if !rejected && window.is_none() {
+        return None;
+    }
+
+    Some(ClaudeRateLimitEvent {
+        rejected,
+        rate_limit_type,
         resets_at,
-        window_minutes: Some(mins),
-    }])
+        window,
+    })
+}
+
+/// Parses a Claude Code headless stream-json `rate_limit_event` line into `UsageWindow`s.
+#[cfg(test)]
+pub fn parse_claude_rate_limit_event(event: &Value) -> Option<Vec<UsageWindow>> {
+    parse_claude_rate_limit_details(event)?
+        .window
+        .map(|window| vec![window])
 }
 
 // ---------------------------------------------------------------------------
@@ -2060,25 +2162,32 @@ fn round_one_decimal(value: f64) -> f64 {
     (value.clamp(0.0, 100.0) * 10.0).round() / 10.0
 }
 
-fn parse_reset_timestamp(value: Option<&Value>) -> Option<String> {
+pub fn parse_reset_datetime(value: Option<&Value>) -> Option<DateTime<Utc>> {
     let value = value?;
     if let Some(text) = value.as_str() {
         return DateTime::parse_from_rfc3339(text.trim())
             .ok()
-            .map(|dt| rfc3339_millis(dt.with_timezone(&Utc)));
+            .map(|dt| dt.with_timezone(&Utc));
     }
     if let Some(epoch) = value.as_i64() {
-        let dt = if epoch > 10_000_000_000 {
+        return if epoch > 10_000_000_000 {
             DateTime::<Utc>::from_timestamp_millis(epoch)
         } else {
             DateTime::<Utc>::from_timestamp(epoch, 0)
-        }?;
-        return Some(rfc3339_millis(dt));
+        };
     }
     if let Some(epoch) = value.as_f64().filter(|v| v.is_finite()) {
-        return DateTime::<Utc>::from_timestamp(epoch as i64, 0).map(rfc3339_millis);
+        return if epoch > 10_000_000_000.0 {
+            DateTime::<Utc>::from_timestamp_millis(epoch.trunc() as i64)
+        } else {
+            DateTime::<Utc>::from_timestamp(epoch.trunc() as i64, 0)
+        };
     }
     None
+}
+
+fn parse_reset_timestamp(value: Option<&Value>) -> Option<String> {
+    parse_reset_datetime(value).map(rfc3339_millis)
 }
 
 fn format_plan_label(raw: &str) -> String {
@@ -2430,6 +2539,134 @@ mod tests {
         assert_eq!(windows[0].used_percent, 73.0);
         assert_eq!(windows[0].remaining_percent, 27.0);
         assert!(windows[0].resets_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn rejected_claude_rate_limit_event_latches_bounded_cooldown_with_or_without_utilization()
+    {
+        let now = DateTime::parse_from_rfc3339("2026-12-16T06:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let weekly_reset = now + chrono::Duration::days(4);
+        let five_hour_reset = now + chrono::Duration::hours(3);
+
+        // 1. Rejected seven_day without utilization synthesizes 100% window and latches cooldown.
+        let key = ConnectionKey {
+            provider: HarnessKind::ClaudeCode,
+            home_directory: Some(format!(
+                "/tmp/suplex-usage-rejected-{}",
+                uuid::Uuid::new_v4()
+            )),
+        };
+        let cache = scripted(
+            Duration::from_secs(300),
+            vec![observation(
+                ProviderQuotaStatus::Unavailable,
+                None,
+                None,
+                Vec::new(),
+            )],
+        );
+        let seven_day_event = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "rateLimitType": "seven_day",
+                "resetsAt": weekly_reset.timestamp()
+            }
+        });
+        let failure = cache
+            .record_claude_rate_limit_event_at(&key, &seven_day_event, now, true)
+            .expect("rejected seven_day should latch cooldown");
+        assert_eq!(failure.summary, "Weekly limit reached");
+        assert_eq!(failure.resets_at, Some(weekly_reset));
+        assert_eq!(cache.cooldown_until(&key, now), Some(weekly_reset));
+        let snap = cache.read(&key, now);
+        assert_eq!(snap.status, ProviderQuotaStatus::RateLimited);
+        assert_eq!(snap.windows.len(), 1);
+        assert_eq!(snap.windows[0].id, "seven_day");
+        assert_eq!(snap.windows[0].used_percent, 100.0);
+        assert_eq!(snap.windows[0].remaining_percent, 0.0);
+
+        // 2. Shorter rejected five_hour preserves longer active weekly cooldown.
+        let five_hour_event = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "rate_limit_type": "five_hour",
+                "utilization": 1.0,
+                "resets_at": five_hour_reset.timestamp_millis()
+            }
+        });
+        let failure_5h = cache
+            .record_claude_rate_limit_event_at(&key, &five_hour_event, now, true)
+            .expect("rejected five_hour failure");
+        assert_eq!(failure_5h.summary, "5-hour limit reached");
+        assert_eq!(failure_5h.resets_at, Some(five_hour_reset));
+        assert_eq!(
+            cache.cooldown_until(&key, now),
+            Some(weekly_reset),
+            "longer active cooldown must be preserved"
+        );
+
+        // 3. Far-future resetsAt is defensively capped at MAX_RATE_LIMIT_COOLDOWN_DAYS.
+        let key_far = ConnectionKey {
+            provider: HarnessKind::ClaudeCode,
+            home_directory: Some(format!("/tmp/suplex-usage-far-{}", uuid::Uuid::new_v4())),
+        };
+        let far_event = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "rateLimitType": "seven_day",
+                "resetsAt": "2099-01-01T00:00:00Z"
+            }
+        });
+        let far_failure = cache
+            .record_claude_rate_limit_event_at(&key_far, &far_event, now, true)
+            .expect("far-future rejected event");
+        let max_until = now + chrono::Duration::days(MAX_RATE_LIMIT_COOLDOWN_DAYS);
+        assert_eq!(far_failure.resets_at, Some(max_until));
+        assert_eq!(cache.cooldown_until(&key_far, now), Some(max_until));
+
+        // 4. Missing or past resetsAt falls back to DEFAULT_COOLDOWN_MINUTES.
+        let key_missing = ConnectionKey {
+            provider: HarnessKind::ClaudeCode,
+            home_directory: Some(format!(
+                "/tmp/suplex-usage-missing-{}",
+                uuid::Uuid::new_v4()
+            )),
+        };
+        let missing_event = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "rateLimitType": "five_hour",
+                "resetsAt": (now - chrono::Duration::minutes(5)).timestamp()
+            }
+        });
+        let missing_failure = cache
+            .record_claude_rate_limit_event_at(&key_missing, &missing_event, now, true)
+            .expect("past resetsAt fallback");
+        let default_until = now
+            + chrono::Duration::minutes(crate::profiles::provider_quota::DEFAULT_COOLDOWN_MINUTES);
+        assert_eq!(missing_failure.resets_at, Some(default_until));
+        assert_eq!(cache.cooldown_until(&key_missing, now), Some(default_until));
+
+        // 5. Completed turns (latch_rejected = false) never latch a runtime cooldown.
+        let key_no_latch = ConnectionKey {
+            provider: HarnessKind::ClaudeCode,
+            home_directory: Some(format!(
+                "/tmp/suplex-usage-nolatch-{}",
+                uuid::Uuid::new_v4()
+            )),
+        };
+        assert!(
+            cache
+                .record_claude_rate_limit_event_at(&key_no_latch, &seven_day_event, now, false)
+                .is_none()
+        );
+        assert_eq!(cache.cooldown_until(&key_no_latch, now), None);
     }
 
     #[test]

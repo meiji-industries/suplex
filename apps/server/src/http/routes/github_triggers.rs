@@ -143,6 +143,7 @@ async fn check(
     let result = async {
         let github = github(&company_id).await?;
         let activity = triggers::check(&state, &github, &user_id, &company_id, &rule_id).await?;
+        state.read_cache.invalidate_company(&company_id);
         Ok(json!({"activity": activity}))
     }
     .await;

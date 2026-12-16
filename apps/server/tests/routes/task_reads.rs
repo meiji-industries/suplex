@@ -1317,4 +1317,591 @@ mod tests {
         );
         assert_eq!(legacy_worker_assignment("Continue with the fix."), None);
     }
+
+    #[tokio::test]
+    async fn checks_cache_coalesces_shares_with_agent_api_and_refreshes_after_invalidation() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::Notify;
+
+        let root = std::env::temp_dir().join(format!(
+            "suplex-checks-cache-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir(&root).unwrap();
+        let mut database =
+            SuplexDatabase::open(&root.join("suplex.sqlite"), OpenMode::Migrate).unwrap();
+        let now = Utc::now();
+        let admin = crate::http::routes::auth::tests::verified_sign_in(&mut database, now).unwrap();
+        let stamp = now.to_rfc3339();
+        database
+            .connection()
+            .execute(
+                "INSERT INTO suplex_companies (id,name,status,created_at) VALUES ('cache_co','Cache','active',?1)",
+                [&stamp],
+            )
+            .unwrap();
+        database
+            .connection()
+            .execute(
+                "INSERT INTO suplex_projects (id,company_id,name,repository_path,worktree_root,repository_identity,base_branch,setup_command,verification_command,root_profile_id,worker_profile_id,created_at,updated_at) VALUES ('cache_proj','cache_co','Cache','/tmp/repo','/tmp/worktrees','acme/demo','main','','','profile_root','profile_worker',?1,?1)",
+                [&stamp],
+            )
+            .unwrap();
+        let task = repository::create(
+            &mut database,
+            &PreparedTask {
+                id: repository::new_task_id(),
+                company_id: "cache_co".into(),
+                project_id: "cache_proj".into(),
+                title: "Cached checks".into(),
+                description: "Verify checks cache".into(),
+                configuration: json!({
+                    "branch": "task-checks-cache",
+                    "baseBranch": "main",
+                    "repository": "acme/demo",
+                    "repositoryPath": "/tmp/repo",
+                    "worktreeRoot": "/tmp/worktrees",
+                    "baselineSha": "a".repeat(40),
+                    "startingSha": "a".repeat(40),
+                    "capturedAt": stamp,
+                }),
+                idempotency_key: "checks-cache-1".into(),
+                request_hash: "checks-cache-hash".into(),
+                creator: TaskCreator::User(admin.user.id.clone()),
+                delivery_target: "pull_request_ready".into(),
+                delivery_intent: serde_json::from_value(json!({"repository":"acme/demo","headBranch":"task-checks-cache","baseBranch":"main","baselineSha":"head","pullRequestNumber":7})).unwrap(),
+                root_profile: serde_json::from_value(json!({"profileId":"profile_root","provider":"codex","model":"gpt-6-sol","reasoningLevel":"medium","serviceTier":"default"})).unwrap(),
+                worker_profile: serde_json::from_value(json!({"profileId":"profile_worker","provider":"codex","model":"gpt-6-sol","reasoningLevel":"medium","serviceTier":"default"})).unwrap(),
+                advisor_profiles: serde_json::from_value(json!({})).unwrap(),
+                issue: None,
+                start_queued: true,
+                copied_from_task_id: None,
+                depends_on: vec![],
+                pull_request_dependencies: vec![],
+                workflow: crate::coordination::workflows::Workflow::Standard,
+            },
+            now,
+        )
+        .unwrap()
+        .task;
+        database
+            .connection()
+            .execute(
+                "UPDATE suplex_task_controls SET pull_request_json = ?1 WHERE task_id = ?2",
+                rusqlite::params![
+                    json!({
+                        "repository": "acme/demo",
+                        "number": 7,
+                        "url": "https://github.com/acme/demo/pull/7",
+                        "headSha": "a".repeat(40),
+                        "state": "open",
+                        "mergedAt": null,
+                    })
+                    .to_string(),
+                    task.id
+                ],
+            )
+            .unwrap();
+        let projects = vec!["cache_proj".to_owned()];
+        let issued = crate::identity::external_agents::create(
+            &mut database,
+            &admin.user.id,
+            crate::identity::external_agents::CreateInput {
+                name: "Cache Agent",
+                company_id: "cache_co",
+                project_ids: &projects,
+                avatar_seed: None,
+            },
+            now,
+        )
+        .unwrap();
+        let paired = crate::identity::external_agents::exchange_from_client(
+            &mut database,
+            &issued.pairing_code,
+            Some("profile-cache"),
+            None,
+            now,
+        )
+        .unwrap();
+        let principal =
+            crate::identity::external_agents::authenticate(&mut database, &paired.credential, now)
+                .unwrap();
+
+        let state = AppState::new(
+            database,
+            session::SessionConfig {
+                port: 4113,
+                reachable_address: "https://suplex.example.test:4113".into(),
+                tailscale_exposure: "serve".into(),
+            },
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            crate::http::session::VERIFIED_HTTPS_HEADER,
+            "1".parse().unwrap(),
+        );
+        headers.insert("host", HeaderValue::from_static("suplex.example.test:4113"));
+        headers.insert(
+            "origin",
+            HeaderValue::from_static("https://suplex.example.test:4113"),
+        );
+        headers.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("sid_v1={}", admin.session_token)).unwrap(),
+        );
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let second_run = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(Notify::new());
+        let first_entered = Arc::new(Notify::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let api_task = {
+            let calls = Arc::clone(&calls);
+            let second_run = Arc::clone(&second_run);
+            let gate = Arc::clone(&gate);
+            let first_entered = Arc::clone(&first_entered);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let calls = Arc::clone(&calls);
+                    let second_run = Arc::clone(&second_run);
+                    let gate = Arc::clone(&gate);
+                    let first_entered = Arc::clone(&first_entered);
+                    tokio::spawn(async move {
+                        let mut request = Vec::new();
+                        let mut chunk = [0_u8; 8192];
+                        loop {
+                            let read = socket.read(&mut chunk).await.unwrap_or(0);
+                            request.extend_from_slice(&chunk[..read]);
+                            let text = String::from_utf8_lossy(&request);
+                            let complete = text.find("\r\n\r\n").is_some_and(|end| {
+                                let length = text[..end]
+                                    .lines()
+                                    .find_map(|line| {
+                                        line.to_ascii_lowercase()
+                                            .strip_prefix("content-length:")
+                                            .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                                    })
+                                    .unwrap_or(0);
+                                request.len() >= end + 4 + length
+                            });
+                            if read == 0 || complete {
+                                break;
+                            }
+                        }
+                        let call_num = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        if call_num == 1 {
+                            first_entered.notify_one();
+                            gate.notified().await;
+                        }
+                        let mut runs = vec![json!({
+                            "name": "unit",
+                            "status": "COMPLETED",
+                            "conclusion": "SUCCESS",
+                            "completedAt": "2026-09-02T00:00:00Z"
+                        })];
+                        if second_run.load(Ordering::SeqCst) {
+                            runs.push(json!({
+                                "name": "lint",
+                                "status": "COMPLETED",
+                                "conclusion": "SUCCESS",
+                                "completedAt": "2026-09-02T00:01:00Z"
+                            }));
+                        }
+                        let body = json!({"data":{"repository":{"pullRequest":{
+                            "number": 7, "url": "https://github.com/acme/demo/pull/7", "state": "OPEN", "isDraft": false,
+                            "headRefOid": "a".repeat(40), "baseRefOid": "b".repeat(40), "mergeable": null,
+                            "autoMergeRequest": null, "reviewDecision": null, "author": {"login": "octo"},
+                            "changedFiles": 1, "additions": 1, "deletions": 0,
+                            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": runs}}}}]}
+                        }}}})
+                        .to_string();
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    });
+                }
+            })
+        };
+        let github = || {
+            let mut client = Github::new(Access::for_api(&api_url, None).unwrap());
+            client.retry_pauses.clear();
+            client
+        };
+
+        // 4 concurrent polls coalesce into 1 upstream GitHub request.
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let state = state.clone();
+            let task_id = task.id.clone();
+            let headers = headers.clone();
+            let client = github();
+            handles.push(tokio::spawn(async move {
+                let response =
+                    checks_with_github(state, task_id, headers, Some(Ok(client))).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers()[CACHE_CONTROL], "private, no-store");
+                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                serde_json::from_slice::<Value>(&bytes).unwrap()
+            }));
+        }
+        first_entered.notified().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        gate.notify_waiters();
+        for handle in handles {
+            let body = handle.await.unwrap();
+            assert_eq!(body["available"], true);
+            assert_eq!(body["runs"].as_array().unwrap().len(), 1);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Sequential poll and Agent API read both hit the shared cache (still 1 upstream call).
+        let cached_checks = checks_with_github(
+            state.clone(),
+            task.id.clone(),
+            headers.clone(),
+            Some(Ok(github())),
+        )
+        .await;
+        assert_eq!(cached_checks.status(), StatusCode::OK);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let agent_read = crate::tasks::agent_api::read_with_github(
+            &state,
+            &principal,
+            &task.id,
+            Some(Ok(github())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(agent_read["integration"]["pullRequest"]["checks"]["total"], 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // POST /api/tasks/:id/refresh hard-evicts the cache so the next poll observes fresh checks.
+        second_run.store(true, Ordering::SeqCst);
+        let refresh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refresh_addr = refresh_listener.local_addr().unwrap();
+        let refresh_router = crate::http::routes::tasks::router().with_state(state.clone());
+        let refresh_server = tokio::spawn(async move {
+            let _ = axum::serve(refresh_listener, refresh_router).await;
+        });
+        let refresh_response = reqwest::Client::new()
+            .post(format!("http://{refresh_addr}/api/tasks/{}/refresh", task.id))
+            .header(crate::http::session::VERIFIED_HTTPS_HEADER, "1")
+            .header("host", "suplex.example.test:4113")
+            .header("origin", "https://suplex.example.test:4113")
+            .header("cookie", format!("sid_v1={}", admin.session_token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refresh_response.status(), reqwest::StatusCode::OK);
+        refresh_server.abort();
+
+        let refreshed = checks_with_github(
+            state.clone(),
+            task.id.clone(),
+            headers.clone(),
+            Some(Ok(github())),
+        )
+        .await;
+        assert_eq!(refreshed.status(), StatusCode::OK);
+        let refreshed_body: Value =
+            serde_json::from_slice(&to_bytes(refreshed.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(refreshed_body["runs"].as_array().unwrap().len(), 2);
+
+        api_task.abort();
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn diff_summary_caches_and_coalesces_base_and_count_while_reacting_to_git_changes() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::Notify;
+
+        let root = std::env::temp_dir().join(format!(
+            "suplex-diff-cache-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir(&root).unwrap();
+        let mut database =
+            SuplexDatabase::open(&root.join("suplex.sqlite"), OpenMode::Migrate).unwrap();
+        let now = Utc::now();
+        let admin = crate::http::routes::auth::tests::verified_sign_in(&mut database, now).unwrap();
+        let stamp = now.to_rfc3339();
+        database
+            .connection()
+            .execute(
+                "INSERT INTO suplex_companies (id,name,status,created_at) VALUES ('diff_cache_co','DiffCache','active',?1)",
+                [&stamp],
+            )
+            .unwrap();
+        database
+            .connection()
+            .execute(
+                "INSERT INTO suplex_projects (id,company_id,name,repository_path,worktree_root,repository_identity,base_branch,setup_command,verification_command,root_profile_id,worker_profile_id,created_at,updated_at) VALUES ('diff_cache_proj','diff_cache_co','DiffCache','/tmp/repo','/tmp/worktrees','acme/demo','main','','','profile_root','profile_worker',?1,?1)",
+                [&stamp],
+            )
+            .unwrap();
+        let task = repository::create(
+            &mut database,
+            &PreparedTask {
+                id: repository::new_task_id(),
+                company_id: "diff_cache_co".into(),
+                project_id: "diff_cache_proj".into(),
+                title: "Cached diff".into(),
+                description: "Verify diff summary cache".into(),
+                configuration: json!({"branch":"task-diff-cache","baseBranch":"main","repository":"acme/demo"}),
+                idempotency_key: "diff-cache-1".into(),
+                request_hash: "diff-cache-hash".into(),
+                creator: TaskCreator::User(admin.user.id.clone()),
+                delivery_target: "pull_request_ready".into(),
+                delivery_intent: serde_json::from_value(json!({"repository":"acme/demo","headBranch":"task-diff-cache","baseBranch":"main","baselineSha":"head","pullRequestNumber":42})).unwrap(),
+                root_profile: serde_json::from_value(json!({"profileId":"profile_root","provider":"codex","model":"gpt-6-sol","reasoningLevel":"medium","serviceTier":"default"})).unwrap(),
+                worker_profile: serde_json::from_value(json!({"profileId":"profile_worker","provider":"codex","model":"gpt-6-sol","reasoningLevel":"medium","serviceTier":"default"})).unwrap(),
+                advisor_profiles: serde_json::from_value(json!({})).unwrap(),
+                issue: None,
+                start_queued: true,
+                copied_from_task_id: None,
+                depends_on: vec![],
+                pull_request_dependencies: vec![],
+                workflow: crate::coordination::workflows::Workflow::Standard,
+            },
+            now,
+        )
+        .unwrap()
+        .task;
+
+        // Build a real local Git repository.
+        let bare = root.join("origin.git");
+        let worktree = root.join("worktree");
+        git(
+            &["init", "--quiet", "--bare", "--initial-branch=main", bare.to_str().unwrap()],
+            &root,
+        );
+        git(
+            &["init", "--quiet", "--initial-branch=main", worktree.to_str().unwrap()],
+            &root,
+        );
+        git(&["config", "user.name", "Probe"], &worktree);
+        git(&["config", "user.email", "probe@example.invalid"], &worktree);
+        fs::write(worktree.join("README.md"), "Base\n").unwrap();
+        git(&["add", "README.md"], &worktree);
+        git(&["commit", "--quiet", "-m", "Base"], &worktree);
+        let base_sha = git(&["rev-parse", "HEAD"], &worktree);
+        git(&["remote", "add", "origin", bare.to_str().unwrap()], &worktree);
+        git(&["push", "--quiet", "origin", "main"], &worktree);
+        git(&["checkout", "--quiet", "-b", "task-diff-cache"], &worktree);
+        fs::write(worktree.join("one.txt"), "First change\n").unwrap();
+        git(&["add", "one.txt"], &worktree);
+        git(&["commit", "--quiet", "-m", "Add one"], &worktree);
+
+        database
+            .connection()
+            .execute(
+                "UPDATE suplex_task_controls SET worktree_json = ?1, pull_request_json = ?2 WHERE task_id = ?3",
+                rusqlite::params![
+                    json!({
+                        "path": worktree,
+                        "branch": "task-diff-cache",
+                        "baseSha": base_sha,
+                        "headSha": base_sha,
+                        "dirty": false,
+                    })
+                    .to_string(),
+                    json!({
+                        "repository": "acme/demo",
+                        "number": 42,
+                        "url": "https://github.com/acme/demo/pull/42",
+                        "headSha": base_sha,
+                        "state": "open",
+                        "mergedAt": null,
+                    })
+                    .to_string(),
+                    task.id
+                ],
+            )
+            .unwrap();
+
+        let state = AppState::new(
+            database,
+            session::SessionConfig {
+                port: 4113,
+                reachable_address: "https://suplex.example.test:4113".into(),
+                tailscale_exposure: "serve".into(),
+            },
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            crate::http::session::VERIFIED_HTTPS_HEADER,
+            "1".parse().unwrap(),
+        );
+        headers.insert("host", HeaderValue::from_static("suplex.example.test:4113"));
+        headers.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("sid_v1={}", admin.session_token)).unwrap(),
+        );
+
+        let pr_calls = Arc::new(AtomicUsize::new(0));
+        let branch_calls = Arc::new(AtomicUsize::new(0));
+        let current_sha = Arc::new(Mutex::new(base_sha.clone()));
+        let gate = Arc::new(Notify::new());
+        let first_entered = Arc::new(Notify::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let api_task = {
+            let pr_calls = Arc::clone(&pr_calls);
+            let branch_calls = Arc::clone(&branch_calls);
+            let current_sha = Arc::clone(&current_sha);
+            let gate = Arc::clone(&gate);
+            let first_entered = Arc::clone(&first_entered);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let pr_calls = Arc::clone(&pr_calls);
+                    let branch_calls = Arc::clone(&branch_calls);
+                    let current_sha = Arc::clone(&current_sha);
+                    let gate = Arc::clone(&gate);
+                    let first_entered = Arc::clone(&first_entered);
+                    tokio::spawn(async move {
+                        let mut request = [0_u8; 8192];
+                        let bytes = socket.read(&mut request).await.unwrap_or(0);
+                        let request = String::from_utf8_lossy(&request[..bytes]);
+                        let sha = current_sha.lock().unwrap().clone();
+                        let (status, body) = if request.starts_with("GET /repos/acme/demo/pulls/42 ")
+                        {
+                            let n = pr_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                            if n == 1 {
+                                first_entered.notify_one();
+                                gate.notified().await;
+                            }
+                            (
+                                "200 OK",
+                                json!({
+                                    "number": 42,
+                                    "html_url": "https://github.com/acme/demo/pull/42",
+                                    "state": "open",
+                                    "draft": false,
+                                    "merged_at": null,
+                                    "head": {"ref": "task-diff-cache", "sha": sha, "repo": {"full_name": "acme/demo"}},
+                                    "base": {"ref": "main", "sha": sha, "repo": {"full_name": "acme/demo"}},
+                                })
+                                .to_string(),
+                            )
+                        } else if request.starts_with("GET /repos/acme/demo/branches/main ") {
+                            branch_calls.fetch_add(1, Ordering::SeqCst);
+                            ("200 OK", format!("{{\"commit\":{{\"sha\":\"{sha}\"}}}}"))
+                        } else {
+                            ("404 Not Found", "{\"message\":\"Not Found\"}".to_owned())
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    });
+                }
+            })
+        };
+
+        let access = || Access::for_api(&api_url, None).unwrap();
+        let read_summary = || async {
+            let response = diff_summary_with_access(
+                state.clone(),
+                task.id.clone(),
+                headers.clone(),
+                Some(access()),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[CACHE_CONTROL], "private, no-store");
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+
+        // 1. Concurrent polls coalesce to 1 PR lookup and 1 branch SHA lookup.
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let state = state.clone();
+            let task_id = task.id.clone();
+            let headers = headers.clone();
+            let acc = access();
+            handles.push(tokio::spawn(async move {
+                let response =
+                    diff_summary_with_access(state, task_id, headers, Some(acc)).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                serde_json::from_slice::<Value>(&bytes).unwrap()
+            }));
+        }
+        first_entered.notified().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        gate.notify_waiters();
+        for handle in handles {
+            assert_eq!(handle.await.unwrap(), json!({"available": true, "files": 1}));
+        }
+        assert_eq!(pr_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(branch_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Repeated poll reuses cached base and summary (0 new GitHub calls).
+        assert_eq!(read_summary().await, json!({"available": true, "files": 1}));
+        assert_eq!(pr_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(branch_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Staging a new file changes index stamp -> immediately reflects 2 files without refetching GitHub.
+        fs::write(worktree.join("two.txt"), "Staged\n").unwrap();
+        git(&["add", "two.txt"], &worktree);
+        assert_eq!(read_summary().await, json!({"available": true, "files": 2}));
+        assert_eq!(pr_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(branch_calls.load(Ordering::SeqCst), 1);
+
+        // 4. Committing changes HEAD -> immediately reflects new commit without refetching GitHub.
+        git(&["commit", "--quiet", "-m", "Add two"], &worktree);
+        fs::write(worktree.join("three.txt"), "Third\n").unwrap();
+        git(&["add", "three.txt"], &worktree);
+        git(&["commit", "--quiet", "-m", "Add three"], &worktree);
+        assert_eq!(read_summary().await, json!({"available": true, "files": 3}));
+        assert_eq!(pr_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(branch_calls.load(Ordering::SeqCst), 1);
+
+        // 5. Renaming README.md and changing git config diff.renames immediately updates file count.
+        git(&["mv", "README.md", "MOVED.md"], &worktree);
+        git(&["config", "diff.renames", "true"], &worktree);
+        assert_eq!(read_summary().await, json!({"available": true, "files": 4}));
+        git(&["config", "diff.renames", "false"], &worktree);
+        assert_eq!(read_summary().await, json!({"available": true, "files": 5}));
+        assert_eq!(pr_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(branch_calls.load(Ordering::SeqCst), 1);
+
+        // 6. Hard invalidation forces fresh GitHub base resolution.
+        state.read_cache.invalidate_task(&state, &task.id);
+        assert_eq!(read_summary().await, json!({"available": true, "files": 5}));
+        assert_eq!(pr_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(branch_calls.load(Ordering::SeqCst), 2);
+
+        // 7. Worktree removal fails fast via the O(1) fingerprint.
+        fs::remove_dir_all(&worktree).unwrap();
+        assert_eq!(read_summary().await, json!({"available": false, "files": 0}));
+
+        api_task.abort();
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -542,12 +542,7 @@ mod tests {
         );
         let mut revalidate = HeaderMap::new();
         revalidate.insert(header::IF_NONE_MATCH, etag);
-        let unchanged = asset(
-            State(state.clone()),
-            Path(first_name.clone()),
-            revalidate,
-        )
-        .await;
+        let unchanged = asset(State(state.clone()), Path(first_name.clone()), revalidate).await;
         assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
 
         // Rebuilding replaces the hashed entry file on disk; the old hash returns 404 (no-store).

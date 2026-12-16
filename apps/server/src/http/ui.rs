@@ -202,10 +202,8 @@ mod tests {
 
     #[test]
     fn built_entry_assets_use_vite_hashed_filenames_and_embed_build_identity() {
-        let directory = std::env::temp_dir().join(format!(
-            "suplex-ui-hash-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("suplex-ui-hash-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join("suplex-ui-Ab12_cD3.js"), b"first js").unwrap();
         std::fs::write(directory.join("suplex-ui-Ef45-gH6.css"), b"first css").unwrap();
@@ -289,8 +287,7 @@ mod tests {
     #[test]
     fn analytics_page_has_its_initial_document_title() {
         assert!(
-            application_page("analytics", None, None)
-                .contains("<title>Suplex · Analytics</title>")
+            application_page("analytics", None, None).contains("<title>Suplex · Analytics</title>")
         );
     }
 }

@@ -63,7 +63,23 @@ mod tests {
         )*};
     }
 
-    task_path!(get_one, cancel_pending, start_pending, unarchive_pending);
+    async fn get_one(
+        state: State<AppState>,
+        Path(id): Path<String>,
+        headers: HeaderMap,
+    ) -> Response {
+        match test_path(json!({"taskId": id})) {
+            Ok(path) => {
+                let uri = format!("/api/tasks/{}", url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>())
+                    .parse()
+                    .unwrap();
+                super::get_one(state, path, OriginalUri(uri), headers).await
+            }
+            Err(response) => *response,
+        }
+    }
+
+    task_path!(cancel_pending, start_pending, unarchive_pending);
     task_body!(
         answer_pending,
         archive_pending,
@@ -1655,6 +1671,97 @@ mod tests {
             )
         }).unwrap();
         assert_eq!(audits, 1);
+        let _ = fs::remove_dir_all(&fixture.root);
+    }
+
+    #[tokio::test]
+    async fn get_task_resolves_issue_keys_legacy_ids_and_enforces_company_isolation() {
+        let fixture = crate::http::routes::task_pane::tests::fixture();
+        // Give the default company an issue code and assign a deterministic issue_number.
+        fixture.execute(
+            "UPDATE suplex_companies SET issue_code = 'ACME' WHERE id = 'pane_company'",
+            &[],
+        );
+        fixture.execute(
+            "UPDATE suplex_tasks SET issue_number = 42 WHERE id = ?1",
+            &[&fixture.task_id],
+        );
+        // Add a second company, project, and task with its own issue code.
+        fixture.execute(
+            "INSERT INTO suplex_companies (id, name, status, issue_code, next_issue_number, created_at) VALUES ('other_company', 'Beta Corp', 'active', 'BETA', 2, '2026-09-24T00:00:00.000Z')",
+            &[],
+        );
+        fixture.execute(
+            "INSERT INTO suplex_projects (id, company_id, name, repository_path, worktree_root, repository_identity, base_branch, setup_command, verification_command, root_profile_id, worker_profile_id, created_at, updated_at) SELECT 'other_project', 'other_company', 'Beta', repository_path || '-other', worktree_root || '-other', repository_identity, base_branch, setup_command, verification_command, root_profile_id, worker_profile_id, created_at, updated_at FROM suplex_projects WHERE id = 'pane_project'",
+            &[],
+        );
+        fixture.execute(
+            "INSERT INTO suplex_tasks (id, company_id, project_id, issue_number, title, description, configuration_json, idempotency_key, request_hash, creator_user_id, created_at, updated_at) SELECT 'task_beta_42', 'other_company', 'other_project', 42, 'Beta task', '', configuration_json, 'beta-42-idem', 'beta-42-hash', creator_user_id, created_at, updated_at FROM suplex_tasks WHERE id = ?1",
+            &[&fixture.task_id],
+        );
+        fixture.execute(
+            "INSERT INTO suplex_task_controls (task_id, objective, delivery_target, delivery_intent_json, status, root_profile_json, worker_profile_json, workflow, advisor_profiles_json, workflow_state_json, status_changed_at, created_at, updated_at) SELECT 'task_beta_42', objective, delivery_target, delivery_intent_json, status, root_profile_json, worker_profile_json, workflow, advisor_profiles_json, workflow_state_json, status_changed_at, created_at, updated_at FROM suplex_task_controls WHERE task_id = ?1",
+            &[&fixture.task_id],
+        );
+
+        let address = fixture.serve().await;
+        let client = reqwest::Client::new();
+        let fetch = |path: &str| {
+            client
+                .get(format!("http://{address}/api/tasks/{path}"))
+                .header("cookie", &fixture.cookie)
+                .header("host", "127.0.0.1:4113")
+                .send()
+        };
+
+        // Uppercase issue key, lowercase issue key, and legacy task ID all resolve to the same task.
+        for reference in ["ACME-42", "acme-42", "Acme-42", fixture.task_id.as_str()] {
+            let response = fetch(reference).await.unwrap();
+            assert_eq!(response.status(), 200, "reference={reference}");
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["id"], fixture.task_id);
+            assert_eq!(body["issueKey"], "ACME-42");
+        }
+
+        // Non-existent or invalid keys return 404.
+        for missing in ["ACME-999", "ACME-0", "ACME-042", "UNKNOWN-1", "not-a-task"] {
+            let response = fetch(missing).await.unwrap();
+            assert_eq!(response.status(), 404, "missing={missing}");
+        }
+
+        // Cross-company isolation: restrict the user to a member of pane_company only.
+        fixture.execute("UPDATE suplex_users SET role = 'member'", &[]);
+        fixture.execute(
+            "INSERT INTO suplex_memberships (user_id, company_id, created_at, access) VALUES ('user_development', 'pane_company', '2026-09-24', 'edit')",
+            &[],
+        );
+        assert_eq!(fetch("ACME-42").await.unwrap().status(), 200);
+        assert_eq!(fetch("BETA-42").await.unwrap().status(), 404);
+        assert_eq!(fetch("task_beta_42").await.unwrap().status(), 404);
+
+        // Legacy DB collision: two companies share the same issue_code ('ACME').
+        fixture.execute(
+            "UPDATE suplex_companies SET issue_code = 'ACME' WHERE id = 'other_company'",
+            &[],
+        );
+        // Member sees only pane_company -> still resolves uniquely without ambiguity.
+        let unique_for_member = fetch("ACME-42").await.unwrap();
+        assert_eq!(unique_for_member.status(), 200);
+        assert_eq!(
+            unique_for_member.json::<Value>().await.unwrap()["id"],
+            fixture.task_id
+        );
+
+        // Admin sees both companies -> ambiguous without ?company= hint (404), resolved with hint.
+        fixture.execute("UPDATE suplex_users SET role = 'admin'", &[]);
+        assert_eq!(fetch("ACME-42").await.unwrap().status(), 404);
+        let first = fetch("ACME-42?company=pane_company").await.unwrap();
+        assert_eq!(first.status(), 200);
+        assert_eq!(first.json::<Value>().await.unwrap()["id"], fixture.task_id);
+        let second = fetch("ACME-42?company=other_company").await.unwrap();
+        assert_eq!(second.status(), 200);
+        assert_eq!(second.json::<Value>().await.unwrap()["id"], "task_beta_42");
+
         let _ = fs::remove_dir_all(&fixture.root);
     }
 }

@@ -295,9 +295,18 @@ fn permission_policy_follows_the_role_and_grants() {
             .map(str::to_owned)
     };
     let grants = ["mcp__context7__query_docs".to_owned()];
-    let execute = request("execute", "Run ls", json!({"CommandLine":"ls"}));
-    assert_eq!(chosen(Role::Worker, &[], &execute).as_deref(), Some("a"));
-    assert_eq!(chosen(Role::Advisor, &[], &execute).as_deref(), Some("r"));
+    let mutating = request(
+        "execute",
+        "Run cargo test",
+        json!({"CommandLine":"cargo test"}),
+    );
+    assert_eq!(chosen(Role::Worker, &[], &mutating).as_deref(), Some("a"));
+    assert_eq!(chosen(Role::Advisor, &[], &mutating).as_deref(), Some("r"));
+    assert_eq!(chosen(Role::Root, &[], &mutating).as_deref(), Some("r"));
+    let readonly = request("execute", "Run ls", json!({"CommandLine":"ls"}));
+    assert_eq!(chosen(Role::Worker, &[], &readonly).as_deref(), Some("a"));
+    assert_eq!(chosen(Role::Advisor, &[], &readonly).as_deref(), Some("a"));
+    assert_eq!(chosen(Role::Root, &[], &readonly).as_deref(), Some("a"));
     let read = request("read", "Read a.rs", Value::Null);
     assert_eq!(chosen(Role::Advisor, &[], &read).as_deref(), Some("a"));
     let report = request("other", "Run mcp_suplex_advisor_submit_report", Value::Null);
@@ -325,6 +334,206 @@ fn permission_policy_follows_the_role_and_grants() {
         turn::permission_choice(Role::Worker, &[], &question),
         json!({"outcome":{"outcome":"cancelled"}})
     );
+}
+
+#[test]
+fn readonly_shell_allowlist_permits_inspection_and_rejects_unsafe_commands() {
+    let request = |command: &str| {
+        json!({
+            "toolCall": {
+                "toolCallId": "c_exec",
+                "kind": "execute",
+                "title": command,
+                "rawInput": {"CommandLine": command}
+            },
+            "options": [
+                {"optionId": "a", "kind": "allow_once"},
+                {"optionId": "r", "kind": "reject_once"}
+            ]
+        })
+    };
+    let chosen = |role: Role, params: &Value| {
+        turn::permission_choice(role, &[], params)["outcome"]["optionId"]
+            .as_str()
+            .map(str::to_owned)
+    };
+
+    let allowed = [
+        r#"rg -n "alpha|beta|gamma" apps/ tests/"#,
+        "rg -n foo apps/ | head -n 20",
+        "rg foo apps/ | wc -l",
+        "git status",
+        "git -C sub diff HEAD~1",
+        "git log -n 5 --oneline",
+        "git remote -v",
+        "git config --get user.name",
+        "git merge-tree --write-tree abc123 def456",
+        "ls -la",
+        "sed -n '1,50p' Cargo.toml",
+        "find apps -name '*.rs'",
+        "uname -a",
+        "arch",
+        "nproc",
+        "which rg",
+        "command -v cargo",
+        "jq '.version' package.json",
+        "du -sh apps/",
+        "df -h",
+        "sha256sum Cargo.lock",
+        "rustc --version",
+        "cargo --version",
+    ];
+    for command in allowed {
+        let params = request(command);
+        assert_eq!(
+            chosen(Role::Advisor, &params).as_deref(),
+            Some("a"),
+            "Advisor should allow: {command}"
+        );
+        assert_eq!(
+            chosen(Role::Root, &params).as_deref(),
+            Some("a"),
+            "Root should allow: {command}"
+        );
+    }
+
+    let rejected = [
+        "rg --pre sh foo",
+        "rg foo > out.txt",
+        "rg foo && ls",
+        "rg foo; ls",
+        "rg foo || ls",
+        "rg $(id)",
+        "rg `id`",
+        r#"rg "foo $(id)""#,
+        "cargo test",
+        "rm -rf .",
+        "touch foo",
+        "tail -f app.log",
+        "sort -o out.txt in.txt",
+        "find . -delete",
+        "find . -exec cat {} \\;",
+        "fd -x rm",
+        "sed -i 's/a/b/' file",
+        "git commit -m test",
+        "git checkout -b x",
+        "git -c core.pager=evil log",
+        "git diff --output=out.patch",
+        "git branch new-branch",
+        "git branch -D old",
+        "command rm -rf /",
+        "date -s '2026-01-01'",
+        "hostname evil",
+        "git remote add origin evil",
+        "git config user.name evil",
+        "rustc main.rs",
+        "env",
+        r#"awk '{system("id")}'"#,
+    ];
+    for command in rejected {
+        let params = request(command);
+        assert_eq!(
+            chosen(Role::Advisor, &params).as_deref(),
+            Some("r"),
+            "Advisor should reject: {command}"
+        );
+        assert_eq!(
+            chosen(Role::Root, &params).as_deref(),
+            Some("r"),
+            "Root should reject: {command}"
+        );
+        assert_eq!(
+            chosen(Role::Worker, &params).as_deref(),
+            Some("a"),
+            "Worker stays unrestricted: {command}"
+        );
+    }
+
+    // Never trust a benign title when rawInput specifies a different command.
+    let spoofed = json!({
+        "toolCall": {
+            "toolCallId": "c_spoof",
+            "kind": "execute",
+            "title": "ls",
+            "rawInput": {"CommandLine": "rm -rf ."}
+        },
+        "options": [
+            {"optionId": "a", "kind": "allow_once"},
+            {"optionId": "r", "kind": "reject_once"}
+        ]
+    });
+    assert_eq!(chosen(Role::Advisor, &spoofed).as_deref(), Some("r"));
+    assert_eq!(chosen(Role::Root, &spoofed).as_deref(), Some("r"));
+}
+
+#[test]
+fn advisor_allows_readonly_shell_and_surfaces_permission_rejection_abort() {
+    let fixture = fixture("readonly-and-abort", "");
+    let args = fixture.args(Role::Advisor, "default", "high", None);
+
+    // Quoted regex alternation inside `rg` is allowed end-to-end.
+    let (code, allowed_events) = fixture.run(&args, "READONLY_SEARCH");
+    assert_eq!(code, 0, "{allowed_events:?}");
+    let perm = of_type(&allowed_events, "permission");
+    assert_eq!(perm.len(), 1);
+    assert_eq!(perm[0]["toolCallId"], "call_search");
+    assert_eq!(perm[0]["outcome"], "allow_once");
+    assert_eq!(transcript::failure(&allowed_events), None);
+
+    // When `agy acp` aborts immediately after a rejected permission with no
+    // reply, the turn log surfaces the denied command instead of an empty turn.
+    let (code, aborted_events) = fixture.run(&args, "ABORT_ON_DENY");
+    assert_eq!(code, 0, "{aborted_events:?}");
+    assert_eq!(transcript::result_text(&aborted_events), "");
+    let denied = transcript::permission_rejection_abort(&aborted_events)
+        .expect("permission rejection abort should be detected");
+    assert!(denied.contains("reject_once"), "{denied}");
+    assert!(denied.contains("cargo test"), "{denied}");
+    assert_eq!(
+        transcript::failure(&aborted_events).as_deref(),
+        Some(denied.as_str())
+    );
+
+    // Verify end-to-end dispatch observation and result_text on the same abort.
+    let database = fixture.base.join("suplex.sqlite");
+    let driver = driver(&fixture.base);
+    let advisor = scope(
+        &fixture,
+        &database,
+        "session_advisor_abort",
+        TaskRole::Worker(WorkerPurpose::Verification),
+        WorkflowLaunch {
+            advisor: Some(AdvisorRole::Reviewer),
+            ..WorkflowLaunch::default()
+        },
+    );
+    task_runtime::dispatch(
+        &advisor,
+        "msg_abort",
+        "ABORT_ON_DENY",
+        Some(&driver),
+        |_| Ok(true),
+    )
+    .unwrap();
+    let directory = advisor.runtime_directory().unwrap();
+    assert_eq!(wait_for_exit(&directory, "msg_abort"), "0");
+    let prompt =
+        fs::read_to_string(headless::turn_file(&directory, "msg_abort", "prompt")).unwrap();
+    assert!(prompt.contains(task_runtime::ANTIGRAVITY_READ_ONLY_SHELL_GUIDANCE));
+    let observation = runtime::observe(
+        &directory,
+        "antigravity-session-1",
+        "msg_abort",
+        DispatchState::Ambiguous,
+        None,
+    )
+    .unwrap();
+    assert_eq!(observation.state, PromptState::Error);
+    assert_eq!(observation.reason, "permission_rejected");
+    let diagnostic = runtime::result_text(&directory, "msg_abort").unwrap();
+    assert!(diagnostic.contains("reject_once"), "{diagnostic}");
+    assert!(diagnostic.contains("cargo test"), "{diagnostic}");
+    fs::remove_dir_all(&fixture.base).unwrap();
 }
 
 #[test]
@@ -476,6 +685,7 @@ fn scope<'a>(
         instance_home_directory: None,
         project_mcp: None,
         project_context_path: None,
+        evidence_directory: None,
         project_environment: &EMPTY,
         excluded_environment_keys: &[],
         executable: Some(&fixture.agy),

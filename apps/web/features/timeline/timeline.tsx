@@ -26,6 +26,7 @@ import {
   type TimelineRange,
 } from "./timeline-model.js";
 import { readJsonUnchecked } from "../../lib/api.js";
+import { isAuthSuspended, useAuthSuspended } from "../../lib/auth-session.js";
 import { TaskTimelineResponseSchema, type TimelineTask } from "../../contracts/timeline.js";
 import type { ApiProject } from "../../shell/view-shared.js";
 import { formatDuration } from "./timeline-format.js";
@@ -89,14 +90,17 @@ export function TimelineView(): ReactElement {
     }
   }, [companyId, loading, reloadCompanies]);
 
+  const authSuspended = useAuthSuspended();
+
   useEffect(() => {
+    if (authSuspended) return;
     void reload();
-  }, [reload]);
+  }, [authSuspended, reload]);
   useEffect(() => {
-    if (!companyId) return;
-    const timer = window.setInterval(() => void reload(), 60_000);
+    if (!companyId || authSuspended) return;
+    const timer = window.setInterval(() => { if (!isAuthSuspended()) void reload(); }, 60_000);
     return () => window.clearInterval(timer);
-  }, [companyId, reload]);
+  }, [authSuspended, companyId, reload]);
 
   const today = dateInputValue(new Date(now));
   const sourceRange = useMemo(

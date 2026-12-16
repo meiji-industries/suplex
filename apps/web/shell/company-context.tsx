@@ -4,6 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { flushSync } from "react-dom";
 
 import { companySettingsPath, readJsonUnchecked, withCompany, type ApiCompany, type ApiUser, type CompanyStatus } from "../lib/api.js";
+import { isAuthSuspended, subscribeAuthState } from "../lib/auth-session.js";
 import type { AvatarRecord, AvatarUpdateBody } from "../contracts/avatars.js";
 import type { BillingSummary } from "../contracts/billing.js";
 import { navigate } from "./navigation-state.js";
@@ -24,6 +25,8 @@ export type CompanyContextValue = {
   loading: boolean;
   error?: string;
   selectCompany: (companyId: string) => void;
+  /** Switches the active company to a visible company without leaving the current detail route. Returns false if not visible. */
+  syncCompany: (companyId: string) => boolean;
   createCompany: (name: string) => Promise<ApiCompany>;
   renameCompany: (companyId: string, name: string) => Promise<ApiCompany>;
   setCompanyIssueCode: (companyId: string, issueCode: string | null) => Promise<ApiCompany>;
@@ -46,18 +49,18 @@ function sortCompanies(companies: ApiCompany[]): ApiCompany[] {
   return [...companies].sort((left, right) => order[left.status] - order[right.status] || left.name.localeCompare(right.name));
 }
 
-function replaceCompanyLocation(companyId?: string, detailRoot?: string): void {
+function stripCompanyParam(): void {
   const url = new URL(window.location.href);
-  if (detailRoot) url.pathname = detailRoot;
-  if (companyId && url.pathname !== "/today") url.searchParams.set("company", companyId);
-  else url.searchParams.delete("company");
-  window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+  if (!url.searchParams.has("company")) return;
+  url.searchParams.delete("company");
+  window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
 }
 
 function isScopedDetailPath(pathname: string, companyId: string): string | undefined {
   if (/^\/tasks\/[^/]+$/.test(pathname)) return "/tasks";
+  if (/^\/board\/[^/]+$/.test(pathname)) return "/board";
   if (/^\/projects\/[^/]+(?:\/templates)?$/.test(pathname)) return "/projects";
-  if (/^\/companies\/[^/]+\/settings$/.test(pathname)) return `/companies/${encodeURIComponent(companyId)}/settings`;
+  if (/^\/companies\/[^/]+\/settings$/.test(pathname)) return companySettingsPath(companyId);
   return undefined;
 }
 
@@ -82,11 +85,10 @@ export function CompanyProvider({ children }: { children: ReactNode }): ReactEle
     setCurrentCompany(selected);
     if (selected) {
       window.localStorage.setItem(activeCompanyStorageKey, selected.id);
-      if (urlSelection !== selected.id) replaceCompanyLocation(selected.id);
     } else {
       window.localStorage.removeItem(activeCompanyStorageKey);
-      if (urlSelection) replaceCompanyLocation();
     }
+    if (params.has("company")) stripCompanyParam();
   }, []);
 
   const reloadCompanies = useCallback(async (): Promise<void> => {
@@ -105,18 +107,30 @@ export function CompanyProvider({ children }: { children: ReactNode }): ReactEle
       setCompanies([]);
       setCurrentCompany(undefined);
       window.localStorage.removeItem(activeCompanyStorageKey);
-      if (new URLSearchParams(window.location.search).has("company")) replaceCompanyLocation();
+      if (new URLSearchParams(window.location.search).has("company")) stripCompanyParam();
       setError(reason instanceof Error && reason.message === "Authentication required" ? "Unable to load companies" : "Unable to load companies");
     } finally {
       setLoading(false);
     }
   }, [resolveSelection]);
 
+  useEffect(() => subscribeAuthState(() => {
+    if (!isAuthSuspended()) return;
+    setUser(undefined);
+    setCompanies([]);
+    setCurrentCompany(undefined);
+    window.localStorage.removeItem(activeCompanyStorageKey);
+  }), []);
+
   useEffect(() => {
     // These caches were written before company data was scoped to the active
     // authenticated session. Do not render or retain their tenant metadata.
     window.localStorage.removeItem(companiesStorageKey);
     window.localStorage.removeItem(userStorageKey);
+    if (isAuthSuspended()) {
+      setLoading(false);
+      return;
+    }
     let cancelled = false;
     void Promise.all([
       readJsonUnchecked<{ user: ApiUser }>("/api/auth/me"),
@@ -147,13 +161,25 @@ export function CompanyProvider({ children }: { children: ReactNode }): ReactEle
     if (selected.id === currentCompany?.id) return;
     const detailRoot = isScopedDetailPath(window.location.pathname, selected.id);
     window.localStorage.setItem(activeCompanyStorageKey, selected.id);
-    if (detailRoot?.startsWith("/companies/")) {
-      navigate(withCompany(detailRoot, selected.id));
-      return;
-    }
     flushSync(() => setCurrentCompany(selected));
-    replaceCompanyLocation(selected.id, detailRoot);
+    if (detailRoot && detailRoot !== window.location.pathname) {
+      navigate(detailRoot);
+    } else {
+      stripCompanyParam();
+    }
     window.dispatchEvent(new Event("suplex:company-change"));
+  }, [companies, currentCompany?.id]);
+
+  const syncCompany = useCallback((companyId: string): boolean => {
+    const selected = companies.find((company) => company.id === companyId);
+    if (!selected) return false;
+    if (selected.id !== currentCompany?.id) {
+      window.localStorage.setItem(activeCompanyStorageKey, selected.id);
+      setCurrentCompany(selected);
+      stripCompanyParam();
+      window.dispatchEvent(new Event("suplex:company-change"));
+    }
+    return true;
   }, [companies, currentCompany?.id]);
 
   const createCompany = useCallback(async (name: string): Promise<ApiCompany> => {
@@ -211,7 +237,7 @@ export function CompanyProvider({ children }: { children: ReactNode }): ReactEle
   // without a visit to Settings > Billing.
   const planReading = useRef(false);
   const readPlan = useCallback((): void => {
-    if (planReading.current) return;
+    if (planReading.current || isAuthSuspended()) return;
     planReading.current = true;
     void getBillingSummary().then(applyBillingSummary, () => undefined).finally(() => { planReading.current = false; });
   }, [applyBillingSummary]);
@@ -242,6 +268,7 @@ export function CompanyProvider({ children }: { children: ReactNode }): ReactEle
     loading,
     ...(error ? { error } : {}),
     selectCompany,
+    syncCompany,
     createCompany,
     renameCompany,
     setCompanyIssueCode,
@@ -251,7 +278,7 @@ export function CompanyProvider({ children }: { children: ReactNode }): ReactEle
     avatars,
     saveAvatar,
     reloadCompanies,
-  }), [avatars, companies, createCompany, currentCompany, error, loading, reloadCompanies, renameCompany, saveAvatar, selectCompany, setCompanyIssueCode, applyBillingSummary, setCompanyStatus, updateProfile, user]);
+  }), [avatars, companies, createCompany, currentCompany, error, loading, reloadCompanies, renameCompany, saveAvatar, selectCompany, syncCompany, setCompanyIssueCode, applyBillingSummary, setCompanyStatus, updateProfile, user]);
   return <CompanyContext.Provider value={value}>{children}</CompanyContext.Provider>;
 }
 

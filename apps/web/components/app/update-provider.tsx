@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 
 import { UpdateRestartResponseSchema, UpdateResponseSchema, type UpdateResponse } from "../../contracts/updates.js";
 import { readJsonUnchecked } from "../../lib/api.js";
+import { useAuthSuspended } from "../../lib/auth-session.js";
 import { useOptionalCompanyContext } from "../../shell/company-context.js";
 import { observeRestart, selectUpdateNotice, type RestartAttempt, type UpdateNoticeState } from "./update-notice-state.js";
 
@@ -20,6 +21,8 @@ const UpdateContext = createContext<UpdateContextValue | undefined>(undefined);
 
 export function UpdateProvider({ children }: { children: ReactNode }): ReactElement {
   const userId = useOptionalCompanyContext()?.user?.id;
+  const authSuspended = useAuthSuspended();
+  const enabled = Boolean(userId) && !authSuspended;
   const loadedBuild = typeof window !== "undefined" ? window.__SUPLEX_BUILD__ : undefined;
   const [update, setUpdate] = useState<UpdateResponse>();
   const [requesting, setRequesting] = useState(false);
@@ -29,7 +32,7 @@ export function UpdateProvider({ children }: { children: ReactNode }): ReactElem
   activeUserId.current = userId;
 
   const refresh = useCallback((check = false): Promise<void> => {
-    if (!userId) return Promise.resolve();
+    if (!userId || authSuspended) return Promise.resolve();
     if (refreshInFlight.current?.userId === userId) return refreshInFlight.current.promise;
     const request = readJsonUnchecked<UpdateResponse>(`/api/update${check ? "?check=1" : ""}`, { signal: AbortSignal.timeout(check ? 35_000 : 2_000) })
       .then((body) => {
@@ -49,23 +52,23 @@ export function UpdateProvider({ children }: { children: ReactNode }): ReactElem
       .finally(() => { if (refreshInFlight.current?.promise === request) refreshInFlight.current = undefined; });
     refreshInFlight.current = { userId, promise: request };
     return request;
-  }, [userId]);
+  }, [authSuspended, userId]);
 
   useEffect(() => {
     setUpdate(undefined);
     setRequesting(false);
     restartAttempt.current = undefined;
-    if (!userId) return;
+    if (!enabled) return;
     void refresh(true);
     const timer = window.setInterval(() => void refresh(true), UPDATE_POLL_INTERVAL_MS);
     return () => window.clearInterval(timer);
-  }, [refresh, userId]);
+  }, [enabled, refresh, userId]);
 
   useEffect(() => {
-    if (!restartAttempt.current && update?.status.kind !== "applying") return;
+    if (!enabled || (!restartAttempt.current && update?.status.kind !== "applying")) return;
     const timer = window.setInterval(() => void refresh(false), RESTART_POLL_INTERVAL_MS);
     return () => window.clearInterval(timer);
-  }, [refresh, update?.status.kind]);
+  }, [enabled, refresh, update?.status.kind]);
 
   const restart = useCallback(async (): Promise<void> => {
     if (!update?.canRestart || requesting || update.status.kind === "applying") return;

@@ -430,6 +430,8 @@ mod agent_selection_tests {
             brief: None,
             prior_findings: None,
             repair_evidence: None,
+            review_round: None,
+            prior_ratings: None,
         });
         assert!(astra_prompt.contains("Model calibration"));
         let astra_input = json!({"kind":"advisor","role":"rater","range":range,"evidenceDirectory":"/tmp/evidence","evidenceSha256":"a","verificationTurnIds":[],"promptCalibration":"astra-review-v1"});
@@ -596,7 +598,7 @@ mod agent_selection_tests {
         let prompt = root_prompts::compose_advisor_assignment(&root_prompts::AdvisorAssignment {
             role: "rater", target_model: Some("gpt-6.3-astra"), objective: "Rate the pull request", configuration: &json!({"runProjectTests":true}),
             visual_evidence: "off", repository: "owner/repo", head_branch: "feature", base_branch: "main", pull_request_number: Some(12), range: &range,
-            evidence_directory: "/tmp/evidence", attachments: &[], brief: None, prior_findings: None, repair_evidence: None,
+            evidence_directory: "/tmp/evidence", attachments: &[], brief: None, prior_findings: None, repair_evidence: None, review_round: None, prior_ratings: None,
         });
         assert!(prompt.contains("Model calibration"));
         let input = json!({"kind":"advisor","role":"rater","range":range,"evidenceDirectory":"/tmp/evidence","evidenceSha256":"a","verificationTurnIds":[],"promptCalibration":"astra-review-v1"});

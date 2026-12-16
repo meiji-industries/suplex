@@ -283,6 +283,7 @@ impl TaskHarness for CodexTaskRuntime {
                         instance_home_directory: scope.instance_home_directory,
                         direct: scope.workflow.direct,
                         advisor: scope.workflow.advisor,
+                        evidence_directory: scope.evidence_directory,
                     },
                     claim,
                 ),

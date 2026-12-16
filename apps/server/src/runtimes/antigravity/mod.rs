@@ -8,6 +8,7 @@ pub mod cli;
 pub mod display;
 pub mod harness;
 pub mod probe;
+mod readonly_shell;
 pub mod runtime;
 pub mod session_reader;
 pub mod task_runtime;

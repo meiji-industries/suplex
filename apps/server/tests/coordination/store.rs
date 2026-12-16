@@ -1896,4 +1896,81 @@ mod tests {
         let _ = std::fs::remove_file(filename.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(filename.with_extension("sqlite-shm"));
     }
+
+    #[test]
+    fn assert_current_root_returns_actionable_root_identity_mismatch_message() {
+        let filename =
+            std::env::temp_dir().join(format!("suplex_root_mismatch_{}.sqlite", Uuid::new_v4()));
+        let now = Utc::now();
+        let mut database = SuplexDatabase::open(&filename, OpenMode::Migrate).unwrap();
+        let user = auth::development_sign_in(&mut database, now).unwrap().user;
+        let stamp = rfc3339_millis(now);
+        database.connection().execute(
+            "INSERT INTO suplex_companies (id,name,status,created_at) VALUES ('mismatch_co','Mismatch','active',?1)",
+            [&stamp],
+        ).unwrap();
+        database.connection().execute(
+            "INSERT INTO suplex_projects (id,company_id,name,repository_path,worktree_root,repository_identity,base_branch,setup_command,verification_command,root_profile_id,worker_profile_id,created_at,updated_at) VALUES ('mismatch_proj','mismatch_co','Mismatch','/tmp/repo','/tmp/worktrees',NULL,'main','','','root','worker',?1,?1)",
+            [&stamp],
+        ).unwrap();
+        let task = repository::create(
+            &mut database,
+            &PreparedTask {
+                id: repository::new_task_id(),
+                company_id: "mismatch_co".into(),
+                project_id: "mismatch_proj".into(),
+                title: "Mismatch test".into(),
+                description: String::new(),
+                configuration: serde_json::json!({"branch":"task-mismatch","baseBranch":"main"}),
+                idempotency_key: "mismatch-1".into(),
+                request_hash: "mismatch-hash".into(),
+                creator: TaskCreator::User(user.id),
+                delivery_target: "local_worktree".into(),
+                delivery_intent: serde_json::from_value(serde_json::json!({"repository":"owner/repo","headBranch":"task-mismatch","baseBranch":"main","baselineSha":"head","pullRequestNumber":null})).unwrap(),
+                root_profile: serde_json::from_value(serde_json::json!({"profileId":"root","provider":"codex","model":"test","reasoningLevel":"medium","serviceTier":"default"})).unwrap(),
+                worker_profile: serde_json::from_value(serde_json::json!({"profileId":"worker","provider":"codex","model":"test","reasoningLevel":"medium","serviceTier":"default"})).unwrap(),
+                advisor_profiles: serde_json::from_value(serde_json::json!({})).unwrap(),
+                issue: None,
+                start_queued: true,
+                copied_from_task_id: None,
+                depends_on: vec![],
+                pull_request_dependencies: vec![],
+                workflow: crate::coordination::workflows::Workflow::Standard,
+            },
+            now,
+        )
+        .unwrap()
+        .task;
+        let root = reserve_root(&mut database, &task.id, now).unwrap();
+        assert!(assert_current_root(&database, &task.id, &root.id, root.generation).is_ok());
+
+        // Stale generation / superseded session.
+        let stale_err =
+            assert_current_root(&database, &task.id, &root.id, root.generation + 1)
+                .unwrap_err()
+                .to_string();
+        assert!(stale_err.contains("root_identity_mismatch"), "{stale_err}");
+        assert!(
+            stale_err.contains("superseded") && stale_err.contains("Stop making tool calls") && stale_err.contains("exit cleanly"),
+            "{stale_err}"
+        );
+
+        // Inactive (cancelled) task.
+        assert!(cancel_task(&mut database, &task.id, now).unwrap());
+        let inactive_err =
+            assert_current_root(&database, &task.id, &root.id, root.generation)
+                .unwrap_err()
+                .to_string();
+        assert_eq!(inactive_err, ROOT_IDENTITY_MISMATCH_MESSAGE);
+        assert!(inactive_err.contains("root_identity_mismatch"), "{inactive_err}");
+        assert!(
+            inactive_err.contains("no longer active") && inactive_err.contains("Stop making tool calls") && inactive_err.contains("exit cleanly"),
+            "{inactive_err}"
+        );
+
+        drop(database);
+        let _ = std::fs::remove_file(&filename);
+        let _ = std::fs::remove_file(filename.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(filename.with_extension("sqlite-shm"));
+    }
 }

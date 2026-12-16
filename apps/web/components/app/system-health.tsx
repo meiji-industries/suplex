@@ -1,10 +1,12 @@
 import { copyToClipboard } from "../../lib/clipboard.js";
 import { Activity, Binary, Bot, Check, CheckCircle2, ChevronRight, CircleAlert, Copy, Database, GitBranch, HardDrive, LayoutGrid, Network, Orbit, Package, Pi, RefreshCw, ShieldCheck, SquarePi, SquareTerminal, Terminal, XCircle, type LucideIcon } from "lucide-react";
-import { createContext, useContext, useEffect, useId, useState, type ReactElement, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useRef, useState, type ReactElement, type ReactNode } from "react";
 
 import type { HealthCheck, HealthSnapshot } from "../../contracts/health.js";
 import { isOwnedHealthCheck, isRequiredHealthCheck, type HealthCheckId } from "../../contracts/health-checks.js";
 import { HealthSnapshotSchema } from "../../contracts/health-schema.js";
+import { ApiError } from "../../lib/api.js";
+import { isAuthSuspended, markAuthExpired, useAuthSuspended } from "../../lib/auth-session.js";
 import { createHealthRefresher, healthContextQuery, type HealthContextSelector } from "../../lib/health-refresh.js";
 import { useCompanyContext } from "../../shell/company-context.js";
 import { relativeTime } from "../../shell/view-shared.js";
@@ -102,23 +104,40 @@ export function healthFreshnessLabel(freshness: HealthFreshness, lastSuccessfulC
 }
 
 export function SystemHealthProvider({ initialSnapshot, children }: { initialSnapshot: HealthSnapshot | undefined; children: ReactNode }): ReactElement {
+  const authSuspended = useAuthSuspended();
+  const isAuthView = typeof window !== "undefined" && (window.__SUPLEX_VIEW__ === "auth" || window.__SUPLEX_VIEW__ === "account-login");
+  const suspended = authSuspended || isAuthView;
   const [refresher] = useState(() => createHealthRefresher({
     initialSnapshot,
     read: async (context, force) => {
+      if (isAuthSuspended()) throw new ApiError("Authentication required", 401);
       const query = healthContextQuery(context);
       const response = await fetch(`/api/health${query ? `?${query}` : ""}`, { headers: force ? { Accept: "application/json", "Cache-Control": "no-cache" } : { Accept: "application/json" } });
+      if (response.status === 401) {
+        markAuthExpired();
+        throw new ApiError("Authentication required", 401);
+      }
       if (!response.ok) throw new Error("Health request failed");
       return HealthSnapshotSchema.parse(await response.json());
     },
     onChange: (next) => setHealth(next),
   }));
   const [health, setHealth] = useState(refresher.state);
+  const wasSuspended = useRef(suspended);
 
   useEffect(() => {
-    if (!initialSnapshot) void refresher.refresh();
-  }, [initialSnapshot, refresher]);
+    if (suspended) {
+      wasSuspended.current = true;
+      return;
+    }
+    if (!initialSnapshot || wasSuspended.current) {
+      wasSuspended.current = false;
+      void refresher.refresh();
+    }
+  }, [initialSnapshot, refresher, suspended]);
 
   useEffect(() => {
+    if (suspended) return;
     const onVisibility = (): void => { if (document.visibilityState === "visible") refresher.notifyVisible(); };
     const onFocus = (): void => refresher.notifyVisible();
     document.addEventListener("visibilitychange", onVisibility);
@@ -127,9 +146,12 @@ export function SystemHealthProvider({ initialSnapshot, children }: { initialSna
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("focus", onFocus);
     };
-  }, [refresher]);
+  }, [refresher, suspended]);
 
-  useEffect(() => refresher.startPolling(() => document.visibilityState === "visible"), [refresher]);
+  useEffect(() => {
+    if (suspended) return;
+    return refresher.startPolling(() => document.visibilityState === "visible");
+  }, [refresher, suspended]);
 
   return <SystemHealthContext.Provider value={{ ...health, refresh: refresher.refresh, watch: refresher.watch }}>{children}</SystemHealthContext.Provider>;
 }

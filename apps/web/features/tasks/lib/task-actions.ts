@@ -1,6 +1,6 @@
 import { Archive, ArchiveRestore, ArrowUpToLine, Copy, ExternalLink, FastForward, GitMerge, GitPullRequest, Inbox, Link, ListPlus, Pencil, Play, RefreshCw, Square, SquarePen, Wrench, type LucideIcon } from "lucide-react";
 import type { Task } from "../../../contracts/tasks.js";
-import { withCompany } from "../../../lib/api.js";
+import { taskPath } from "../../../lib/api.js";
 import { copyToClipboard } from "../../../lib/clipboard.js";
 import { supportsDeliveryTarget } from "./delivery-target-capabilities.js";
 import { checkRunStatus, useTaskChecks, type TaskChecks } from "./task-checks.js";
@@ -163,8 +163,8 @@ export function taskActionFailure(id: TaskActionId): string {
   return "The action failed";
 }
 
-export function copyTaskUrl(task: Pick<Task, "id" | "companyId">): Promise<boolean> {
-  return copyToClipboard(window.location.origin + withCompany(`/tasks/${task.id}`, task.companyId), "Copied the task URL to clipboard");
+export function copyTaskUrl(task: Pick<Task, "id" | "issueKey" | "companyId">): Promise<boolean> {
+  return copyToClipboard(window.location.origin + taskPath(task), "Copied the task URL to clipboard");
 }
 
 export function openPullRequest(task: Pick<Task, "pullRequest">): void {
@@ -172,7 +172,16 @@ export function openPullRequest(task: Pick<Task, "pullRequest">): void {
 }
 
 /** The task list for the archived task page; null for any other page. The archive can finish after you leave the task. */
-export function archivedTaskListPath(task: Pick<Task, "id">): "/board" | "/tasks" | null {
+export function archivedTaskListPath(task: Pick<Task, "id" | "issueKey">): "/board" | "/tasks" | null {
   const path = window.location.pathname;
-  return path === `/board/${task.id}` ? "/board" : path === `/tasks/${task.id}` ? "/tasks" : null;
+  const matches = (base: "/board" | "/tasks"): boolean => {
+    const prefix = `${base}/`;
+    if (!path.startsWith(prefix)) return false;
+    const segment = path.slice(prefix.length);
+    if (!segment || segment.includes("/")) return false;
+    let decoded = segment;
+    try { decoded = decodeURIComponent(segment); } catch { /* compare raw */ }
+    return decoded === task.id || Boolean(task.issueKey && decoded.toUpperCase() === task.issueKey.toUpperCase());
+  };
+  return matches("/board") ? "/board" : matches("/tasks") ? "/tasks" : null;
 }

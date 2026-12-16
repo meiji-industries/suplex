@@ -1325,11 +1325,11 @@ async fn delivery_refresh(
 ) -> Response {
     let (delivery, principal, id) = attempt!(delivery_task(&state, &headers, &id));
     detached(move || async move {
-        respond(
-            delivery.refresh(&principal, &id).await,
-            StatusCode::OK,
-            false,
-        )
+        let result = delivery.refresh(&principal, &id).await;
+        if result.is_ok() {
+            state.read_cache.invalidate_task(&state, &id);
+        }
+        respond(result, StatusCode::OK, false)
     })
     .await
 }
@@ -1340,11 +1340,11 @@ async fn delivery_repair(
     headers: HeaderMap,
 ) -> Response {
     let (delivery, principal, id) = attempt!(delivery_task(&state, &headers, &id));
-    respond(
-        delivery.request_reconciliation(&principal, &id).await,
-        StatusCode::ACCEPTED,
-        false,
-    )
+    let result = delivery.request_reconciliation(&principal, &id).await;
+    if result.is_ok() {
+        state.read_cache.invalidate_task(&state, &id);
+    }
+    respond(result, StatusCode::ACCEPTED, false)
 }
 
 async fn delivery_decision(
@@ -1359,11 +1359,11 @@ async fn delivery_decision(
         false
     ));
     let (delivery, principal, id) = attempt!(delivery_task(&state, &headers, &id));
-    respond(
-        delivery.decide(&principal, &id, &request.decision),
-        StatusCode::OK,
-        false,
-    )
+    let result = delivery.decide(&principal, &id, &request.decision);
+    if result.is_ok() {
+        state.read_cache.invalidate_task(&state, &id);
+    }
+    respond(result, StatusCode::OK, false)
 }
 
 async fn delivery_approval(
@@ -1378,18 +1378,18 @@ async fn delivery_approval(
         false
     ));
     let (delivery, principal, id) = attempt!(delivery_task(&state, &headers, &id));
-    respond(
-        delivery
-            .issue_approval(
-                &principal,
-                &id,
-                request.pull_request_number,
-                &request.head_sha,
-            )
-            .await,
-        StatusCode::CREATED,
-        false,
-    )
+    let result = delivery
+        .issue_approval(
+            &principal,
+            &id,
+            request.pull_request_number,
+            &request.head_sha,
+        )
+        .await;
+    if result.is_ok() {
+        state.read_cache.invalidate_task(&state, &id);
+    }
+    respond(result, StatusCode::CREATED, false)
 }
 
 async fn delivery_merge(
@@ -1412,6 +1412,18 @@ async fn delivery_merge(
                 &request.approval_receipt,
             )
             .await;
+        if result.is_ok()
+            && let Some(target) = crate::http::read_cache::ReadCache::task_target(&state, &id)
+        {
+            if !target.repository.is_empty() {
+                state
+                    .read_cache
+                    .invalidate_repository(&target.company_id, &target.repository);
+            }
+            if let Some(path) = &target.worktree_path {
+                state.read_cache.invalidate_worktree_diff(path);
+            }
+        }
         respond(result, StatusCode::OK, false)
     })
     .await

@@ -157,7 +157,12 @@ pub async fn ensure_session(scope: &TaskScope<'_>) -> Result<String, BoxError> {
                 let suplex = crate::shared::fs::executable()?
                     .to_string_lossy()
                     .into_owned();
-                let binding = advisor_bridge::write_binding(&runtime, advisor, &suplex)?;
+                let binding = advisor_bridge::write_binding(
+                    &runtime,
+                    advisor,
+                    &suplex,
+                    scope.evidence_directory,
+                )?;
                 Some(BridgeServer {
                     command: suplex,
                     args: vec!["mcp".into(), "advisor".into()],
@@ -1101,6 +1106,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
             instance_home_directory: None,
             project_mcp: None,
             project_context_path: None,
+            evidence_directory: None,
             project_environment: &empty,
             excluded_environment_keys: &[],
             executable: Some(&executable),
@@ -1217,6 +1223,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
             instance_home_directory: None,
             project_mcp: None,
             project_context_path: None,
+            evidence_directory: None,
             project_environment: &empty,
             excluded_environment_keys: &[],
             executable: Some(&executable),

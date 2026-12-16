@@ -10,6 +10,7 @@ import { Badge } from "../../components/ui/badge.js";
 import { Button } from "../../components/ui/button.js";
 import type { MoveResponse } from "../../contracts/generated/MoveResponse.js";
 import type { MoveRunResponse } from "../../contracts/generated/MoveRunResponse.js";
+import { isAuthSuspended, useAuthSuspended } from "../../lib/auth-session.js";
 import { useSyncLive } from "../../shell/sync.js";
 import { relativeTime, type ApiProject } from "../../shell/view-shared.js";
 import { endMoveRun, getMoveRun, moveRunTerminalPath } from "./lib/move-api.js";
@@ -28,6 +29,7 @@ export function MoveRunView({ move, runId, project, onClose, onStartAgain }: {
   /** Absent for an archived move, which cannot start. */
   onStartAgain?: ((run: MoveRunResponse) => void) | undefined;
 }): ReactElement {
+  const authSuspended = useAuthSuspended();
   const [run, setRun] = useState<MoveRunResponse | null>(null);
   const [error, setError] = useState("");
   const [fullscreen, setFullscreen] = useState(false);
@@ -37,9 +39,10 @@ export function MoveRunView({ move, runId, project, onClose, onStartAgain }: {
   const pushed = useShellRuns(useSyncLive() ? move.companyId : undefined).find(entry => entry.run.id === runId)?.run;
   const followed = Boolean(pushed);
   useEffect(() => {
-    if (followed) return;
+    if (followed || authSuspended) return;
     let current = true;
     const read = (): void => {
+      if (isAuthSuspended()) return;
       getMoveRun(runId)
         .then(next => { if (current) { setRun(next); setError(""); } })
         .catch((cause: unknown) => { if (current) setError(cause instanceof Error ? cause.message : "The run is not available"); });
@@ -47,7 +50,7 @@ export function MoveRunView({ move, runId, project, onClose, onStartAgain }: {
     read();
     const timer = window.setInterval(() => { if (document.visibilityState !== "hidden") read(); }, 3000);
     return () => { current = false; window.clearInterval(timer); };
-  }, [runId, followed]);
+  }, [authSuspended, runId, followed]);
   // Stop shows the run as ended at once, before the next frame or read.
   const shown = run && !run.live ? run : pushed ?? run;
   const readError = pushed ? "" : error;

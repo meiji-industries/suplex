@@ -18,9 +18,14 @@ use std::sync::{Mutex, PoisonError};
 use uuid::Uuid;
 
 use crate::coordination::advisor_bridge::AdvisorRole;
-use crate::coordination::root_prompts::{self, STANDARD_WORKER_RESULT_WAKE};
+use crate::coordination::root_prompts::{
+    self, ACCEPT_CURRENT_DESCRIPTION, ACCEPT_CURRENT_LABEL, CANCEL_TASK_DESCRIPTION,
+    CANCEL_TASK_LABEL, ONE_MORE_ROUND_DESCRIPTION, ONE_MORE_ROUND_LABEL,
+    STANDARD_WORKER_RESULT_WAKE,
+};
 use crate::coordination::workflows::{
-    self, AgentSelection, Completion, DeliveryWait, ReviewRecord, Workflow, WorkflowState,
+    self, AgentSelection, Completion, DeliveryWait, RefineLoopDecision, ReviewRecord, Workflow,
+    WorkflowState,
 };
 use crate::identity::auth::js_trim;
 use crate::platform::database::{DatabaseResult, SuplexDatabase};
@@ -53,6 +58,8 @@ pub fn current_delegate(
     ).optional()?)
 }
 
+pub const ROOT_IDENTITY_MISMATCH_MESSAGE: &str = "root_identity_mismatch: This Coordinator session has been superseded or this task is no longer active. Stop making tool calls and exit cleanly.";
+
 pub fn assert_current_root(
     database: &SuplexDatabase,
     task_id: &str,
@@ -72,7 +79,7 @@ pub fn assert_current_root(
                 && root.lifecycle != SessionLifecycle::Cancelled
         })
     {
-        return Err(CoordinationError::refused("root_identity_mismatch").into());
+        return Err(CoordinationError::refused(ROOT_IDENTITY_MISMATCH_MESSAGE).into());
     }
     Ok(())
 }
@@ -537,6 +544,18 @@ pub fn answer_human(
         if let Some(approval) = record_plan_answer(database, task_id, question_id, answer)? {
             prompt["planApproval"] = approval.into();
         }
+        if let Some(refine_answer) =
+            record_refine_loop_answer(database, task_id, question_id, answer, now)?
+        {
+            prompt["refineLoopDecision"] = refine_answer.decision.into();
+            prompt["instruction"] = refine_answer.instruction.into();
+            if let Some(turn_id) = refine_answer.latest_advisor_turn_id {
+                prompt["latestAdvisorTurnId"] = turn_id.into();
+            }
+            if let Some(findings) = refine_answer.remaining_findings {
+                prompt["remainingFindings"] = serde_json::to_value(findings)?;
+            }
+        }
         let prompt = js_json::stringify(&prompt);
         let id = new_turn_id(now)?;
         let time = rfc3339_millis(now);
@@ -576,6 +595,95 @@ fn record_plan_answer(
         [task_id],
     )?;
     Ok(Some("approved"))
+}
+
+struct RefineLoopAnswerContext {
+    decision: &'static str,
+    instruction: String,
+    latest_advisor_turn_id: Option<String>,
+    remaining_findings: Option<Vec<String>>,
+}
+
+fn matches_question_option(answer: &str, label: &str, description: &str) -> bool {
+    answer == label || answer == format!("{label}: {description}")
+}
+
+/// An answer to a `refine_pull_request` plateau or oscillation pause question.
+/// Updates durable loop bookkeeping in the same transaction as `answer_human`.
+fn record_refine_loop_answer(
+    database: &SuplexDatabase,
+    task_id: &str,
+    question_id: &str,
+    answer: &str,
+    now: DateTime<Utc>,
+) -> DatabaseResult<Option<RefineLoopAnswerContext>> {
+    let mut state = workflow_state(database, task_id)?;
+    let matches_pending = state
+        .refine_loop
+        .as_ref()
+        .and_then(|refine_loop| refine_loop.pending_question_id.as_deref())
+        == Some(question_id);
+    if !matches_pending {
+        return Ok(None);
+    }
+    let latest_valid = workflows::latest_review(&state.reviews, AdvisorRole::Rater)
+        .filter(|review| review.result.is_some())
+        .cloned();
+    let refine_loop = state
+        .refine_loop
+        .as_mut()
+        .expect("pending_question_id matched");
+    refine_loop.pending_question_id = None;
+    let context = if matches_question_option(
+        answer,
+        ACCEPT_CURRENT_LABEL,
+        ACCEPT_CURRENT_DESCRIPTION,
+    ) {
+        refine_loop.accepted_override = latest_valid.as_ref().map(|review| review.range.clone());
+        refine_loop.remaining_guided_rounds = None;
+        RefineLoopAnswerContext {
+            decision: "accept_current",
+            instruction: "The user chose to accept the current reviewed pull request without another repair round. Suplex recorded a delivery override strictly for this exact reviewed range. Complete delivery-integrity inspection and proceed with delivery toward the task's delivery target. GitHub checks, branch protection, and worktree cleanliness checks still apply. If new commits change the range, obtain a fresh Rater assessment.".into(),
+            latest_advisor_turn_id: latest_valid.map(|review| review.turn_id),
+            remaining_findings: None,
+        }
+    } else if matches_question_option(answer, CANCEL_TASK_LABEL, CANCEL_TASK_DESCRIPTION) {
+        refine_loop.accepted_override = None;
+        refine_loop.remaining_guided_rounds = None;
+        RefineLoopAnswerContext {
+            decision: "cancel_task",
+            instruction: "The user chose to cancel this task. Tell the user what stays unpublished and that the worktree and pull request remain as they are, then call suplex_root stop_task.".into(),
+            latest_advisor_turn_id: None,
+            remaining_findings: None,
+        }
+    } else {
+        let _ = matches_question_option(answer, ONE_MORE_ROUND_LABEL, ONE_MORE_ROUND_DESCRIPTION);
+        refine_loop.accepted_override = None;
+        refine_loop.reset_after_round = refine_loop.rounds.len();
+        refine_loop.remaining_guided_rounds = Some(1);
+        let latest_advisor_turn_id = latest_valid
+            .map(|review| review.turn_id)
+            .or_else(|| refine_loop.rounds.last().map(|round| round.turn_id.clone()));
+        let remaining_findings = refine_loop
+            .rounds
+            .last()
+            .map(|round| round.blocking_findings.clone())
+            .unwrap_or_default();
+        let instruction = match &latest_advisor_turn_id {
+            Some(turn_id) => format!(
+                "The user authorized one additional repair and rating round. Use advisorTurnId {turn_id} when delegating planned Worker implementation, apply any guidance from the user's answer to address the remaining blocking findings, and request a fresh Rater assessment after Worker finishes."
+            ),
+            None => "The user authorized one additional repair and rating round. Apply any guidance from the user's answer and request a fresh Rater assessment.".into(),
+        };
+        RefineLoopAnswerContext {
+            decision: "one_more_round",
+            instruction,
+            latest_advisor_turn_id,
+            remaining_findings: Some(remaining_findings),
+        }
+    };
+    write_workflow_state(database, task_id, &state, now)?;
+    Ok(Some(context))
 }
 
 /// Reserve the next Worker turn atomically with Root identity and
@@ -1266,11 +1374,22 @@ fn insert_root_wake(
     )?)
 }
 
+/// Outcome of recording a terminal delegate turn.
+#[derive(Debug)]
+pub enum DelegateResultOutcome {
+    Woke(Box<TurnRow>),
+    PausedForHuman,
+    NoWake,
+}
+
 /// TypeScript `recordWorkerResultAndWake`: completes the delegate turn, appends
 /// a Reviewer or Rater record from its immutable turn input, and wakes
-/// Coordinator once. A planner pair wakes Coordinator only when both settle.
+/// Coordinator once (or pauses atomically on a `refine_pull_request` plateau/
+/// oscillation). A planner pair wakes Coordinator only when both settle.
 /// Record a Reviewer or Rater outcome in the workflow state; a missing or
-/// mismatched result is kept with its invalid reason.
+/// mismatched result is kept with its invalid reason. Returns `true` when a
+/// `refine_pull_request` stagnation or oscillation guard atomically paused the
+/// task in `waiting_human`.
 fn record_advisor_review(
     database: &SuplexDatabase,
     input: &StandardWorkerResult<'_>,
@@ -1278,7 +1397,7 @@ fn record_advisor_review(
     role: AdvisorRole,
     workflow_input: &Value,
     now: DateTime<Utc>,
-) -> DatabaseResult<()> {
+) -> DatabaseResult<bool> {
     let incomplete = json!({"result":null,"invalidReason":"The Advisor turn did not complete"});
     let review = input.review.unwrap_or(&incomplete);
     let result = Some(review["result"].clone()).filter(|result| result["role"] == role.as_str());
@@ -1288,8 +1407,7 @@ fn record_advisor_review(
             .unwrap_or("The Advisor result does not match its role")
             .to_owned()
     });
-    let mut state = workflow_state(database, input.task_id)?;
-    state.reviews.push(ReviewRecord {
+    let record = ReviewRecord {
         session_id: input.session_id.to_owned(),
         turn_id: worker_turn_id.to_owned(),
         role,
@@ -1297,8 +1415,78 @@ fn record_advisor_review(
         result,
         invalid_reason,
         recorded_at: rfc3339_millis(now),
-    });
-    write_workflow_state(database, input.task_id, &state, now)
+    };
+    let (workflow, status): (Workflow, TaskStatus) = database.connection().query_row(
+        "SELECT workflow, status FROM suplex_task_controls WHERE task_id = ?1",
+        [input.task_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let mut state = workflow_state(database, input.task_id)?;
+    if workflow != Workflow::RefinePullRequest || role != AdvisorRole::Rater {
+        state.reviews.push(record);
+        write_workflow_state(database, input.task_id, &state, now)?;
+        return Ok(false);
+    }
+
+    if state.refine_loop.is_none() && record.result.is_some() {
+        state.refine_loop = Some(workflows::hydrate_refine_loop(&state));
+    }
+    if let Some(refine_loop) = state.refine_loop.as_mut() {
+        refine_loop.accepted_override = None;
+    }
+    state.reviews.push(record);
+
+    let last_review = state.reviews.last().expect("review just pushed");
+    if last_review.result.is_some() {
+        let refine_loop = state.refine_loop.get_or_insert_with(Default::default);
+        if !refine_loop
+            .rounds
+            .iter()
+            .any(|existing| existing.turn_id == last_review.turn_id)
+        {
+            let round_number = (refine_loop.rounds.len() + 1) as u32;
+            let round = workflows::refine_round_from_review(last_review, round_number)
+                .expect("valid Rater review produces a round record");
+            let passed = workflows::round_passes(&round);
+            refine_loop.rounds.push(round);
+            if passed {
+                refine_loop.remaining_guided_rounds = None;
+            } else if let Some(remaining) = refine_loop.remaining_guided_rounds {
+                refine_loop.remaining_guided_rounds = Some(remaining.saturating_sub(1));
+            }
+            if let RefineLoopDecision::Pause(reason) = workflows::evaluate_refine_loop(refine_loop)
+                && status == TaskStatus::Active
+            {
+                let question_id = Uuid::new_v4().to_string();
+                let question =
+                    root_prompts::refine_loop_pause_question(reason, &refine_loop.rounds);
+                let options = root_prompts::refine_loop_pause_options();
+                refine_loop.pending_question_id = Some(question_id.clone());
+                state.delivery_wait = None;
+                state.provider_auth = None;
+                let changed = database.connection().execute(
+                    "UPDATE suplex_task_controls SET status = 'waiting_human', human_question = ?1, human_question_options_json = ?2, human_question_id = ?3, limit_pause_json = NULL, wake_at = NULL, workflow_state_json = ?4, updated_at = ?5 WHERE task_id = ?6 AND status = 'active'",
+                    params![
+                        question,
+                        options.to_string(),
+                        question_id,
+                        serde_json::to_string(&state)?,
+                        rfc3339_millis(now),
+                        input.task_id,
+                    ],
+                )?;
+                if changed == 1 {
+                    return Ok(true);
+                }
+                if let Some(refine_loop) = state.refine_loop.as_mut() {
+                    refine_loop.pending_question_id = None;
+                }
+            }
+        }
+    }
+
+    write_workflow_state(database, input.task_id, &state, now)?;
+    Ok(false)
 }
 
 /// Stop this planner session. When both planners of the pair completed,
@@ -1392,11 +1580,11 @@ fn result_target(
     })
 }
 
-pub fn record_standard_worker_result_and_wake(
+pub fn record_delegate_result(
     database: &mut SuplexDatabase,
     input: &StandardWorkerResult<'_>,
     now: DateTime<Utc>,
-) -> DatabaseResult<Option<TurnRow>> {
+) -> DatabaseResult<DelegateResultOutcome> {
     let StandardWorkerResult {
         task_id,
         receipt_id,
@@ -1405,11 +1593,11 @@ pub fn record_standard_worker_result_and_wake(
         wake_prompt,
         ..
     } = *input;
-    database.transaction(false, |database| {
+    let outcome = database.transaction(true, |database| {
         let target = result_target(database, input)?;
         if target.status == TurnStatus::Completed {
             if target.prior_receipt.as_deref() == Some(receipt_id) {
-                return Ok(None);
+                return Ok(DelegateResultOutcome::NoWake);
             }
             return Err(CoordinationError::refused("stale_receipt").into());
         }
@@ -1427,17 +1615,35 @@ pub fn record_standard_worker_result_and_wake(
             .unwrap_or(Value::Null);
         if let Some(role @ (AdvisorRole::Reviewer | AdvisorRole::Rater)) = target.advisor_role
             && workflow_input["kind"] == "advisor"
+            && record_advisor_review(database, input, &target.turn_id, role, &workflow_input, now)?
         {
-            record_advisor_review(database, input, &target.turn_id, role, &workflow_input, now)?;
+            return Ok(DelegateResultOutcome::PausedForHuman);
         }
         let Some(pair_id) = workflow_input["plannerPairId"].as_str() else {
-            return insert_root_wake(database, task_id, &root, wake_prompt, now).map(Some);
+            return insert_root_wake(database, task_id, &root, wake_prompt, now)
+                .map(|turn| DelegateResultOutcome::Woke(Box::new(turn)));
         };
         match planner_pair_prompt(database, input, pair_id, &time)? {
-            Some(prompt) => insert_root_wake(database, task_id, &root, &prompt, now).map(Some),
-            None => Ok(None),
+            Some(prompt) => insert_root_wake(database, task_id, &root, &prompt, now)
+                .map(|turn| DelegateResultOutcome::Woke(Box::new(turn))),
+            None => Ok(DelegateResultOutcome::NoWake),
         }
-    })
+    })?;
+    if matches!(outcome, DelegateResultOutcome::PausedForHuman) {
+        observe_lifecycle(database, task_id)?;
+    }
+    Ok(outcome)
+}
+
+pub fn record_standard_worker_result_and_wake(
+    database: &mut SuplexDatabase,
+    input: &StandardWorkerResult<'_>,
+    now: DateTime<Utc>,
+) -> DatabaseResult<Option<TurnRow>> {
+    match record_delegate_result(database, input, now)? {
+        DelegateResultOutcome::Woke(turn) => Ok(Some(*turn)),
+        DelegateResultOutcome::PausedForHuman | DelegateResultOutcome::NoWake => Ok(None),
+    }
 }
 
 /// TypeScript `recordWorkflowOutcome`: records a terminal outcome that carries
@@ -2576,6 +2782,16 @@ pub fn reopen_delivered(
     };
     state.delivery_wait = None;
     state.follow_up = Some(true);
+    if let Some(refine_loop) = state.refine_loop.as_mut() {
+        refine_loop.reset_after_round = refine_loop.rounds.len();
+        refine_loop.remaining_guided_rounds = None;
+        refine_loop.accepted_override = None;
+        refine_loop.pending_question_id = None;
+    } else if workflows::completed_rater_rounds(&state) > 0 {
+        let mut refine_loop = workflows::hydrate_refine_loop(&state);
+        refine_loop.reset_after_round = refine_loop.rounds.len();
+        state.refine_loop = Some(refine_loop);
+    }
     state.delivery_history.get_or_insert_default().push(resumed);
     database.connection().execute(
         "UPDATE suplex_task_controls SET workflow_state_json = ?1,status = 'active',wake_at = ?2,updated_at = ?2 WHERE task_id = ?3 AND status = 'delivered'",
@@ -2610,3 +2826,5 @@ pub(crate) use crate::tasks::limits::{
 include!("../../tests/coordination/store.rs");
 #[cfg(test)]
 include!("../../tests/coordination/agent_selection.rs");
+#[cfg(test)]
+include!("../../tests/coordination/refine_loop.rs");

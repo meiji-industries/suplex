@@ -522,6 +522,68 @@ pub(crate) fn reconcile_dependency_release(
     Ok(false)
 }
 
+/// When an active task has no in-flight turns, no retired sessions awaiting stop, and only
+/// deferred `pending_prompt` turns with `not_before > default_wake`, preserves the earliest
+/// durable `not_before` deadline instead of resetting `wake_at` back to 15 seconds.
+fn deferred_pending_wake(
+    database: &SuplexDatabase,
+    task_id: &str,
+    default_wake: &str,
+) -> DatabaseResult<Option<String>> {
+    let eligible: bool = database.connection().query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM suplex_task_controls c
+            WHERE c.task_id = ?1
+              AND c.status = 'active'
+              AND json_extract(c.workflow_state_json, '$.deliveryWait') IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM suplex_task_turns u
+                  WHERE u.task_id = c.task_id
+                    AND u.status IN ('prompted', 'unknown')
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM suplex_task_sessions s
+                  WHERE s.task_id = c.task_id
+                    AND s.stop_requested_at IS NOT NULL
+                    AND s.stopped_at IS NULL
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM suplex_task_turns u
+                  JOIN suplex_task_sessions s ON s.id = u.session_id
+                  WHERE u.task_id = c.task_id
+                    AND s.is_current = 1
+                    AND s.lifecycle <> 'cancelled'
+                    AND s.stop_requested_at IS NULL
+                    AND u.status = 'pending_prompt'
+                    AND (u.not_before IS NULL OR u.not_before <= ?2)
+              )
+        )",
+        params![task_id, default_wake],
+        |row| row.get(0),
+    )?;
+    if !eligible {
+        return Ok(None);
+    }
+    let next: Option<String> = database
+        .connection()
+        .query_row(
+            "SELECT MIN(u.not_before)
+             FROM suplex_task_turns u
+             JOIN suplex_task_sessions s ON s.id = u.session_id
+             WHERE u.task_id = ?1
+               AND s.is_current = 1
+               AND s.lifecycle <> 'cancelled'
+               AND s.stop_requested_at IS NULL
+               AND u.status = 'pending_prompt'
+               AND u.not_before > ?2",
+            params![task_id, default_wake],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(next)
+}
+
 /// Observe an active or waiting task again in 15 seconds (30 during a delivery
 /// wait), and a finished task with a pending session stop in 15 seconds
 /// without touching its user-visible `updated_at`.
@@ -531,9 +593,12 @@ pub(crate) fn schedule_next_sweep(
     now: DateTime<Utc>,
 ) -> DatabaseResult<()> {
     let time = |seconds| rfc3339_millis(now + chrono::Duration::seconds(seconds));
+    let default_active_wake = time(15);
+    let active_wake = deferred_pending_wake(database, task_id, &default_active_wake)?
+        .unwrap_or(default_active_wake);
     database.connection().execute(
         "UPDATE suplex_task_controls SET wake_at = CASE WHEN json_extract(workflow_state_json,'$.deliveryWait') IS NULL THEN ?1 ELSE ?2 END,updated_at = ?3 WHERE task_id = ?4 AND status IN ('active','waiting_human')",
-        params![time(15), time(30), time(0), task_id],
+        params![active_wake, time(30), time(0), task_id],
     )?;
     database.connection().execute(
         "UPDATE suplex_task_controls SET wake_at = ?1 WHERE task_id = ?2 AND status NOT IN ('active','waiting_human') AND EXISTS (SELECT 1 FROM suplex_task_sessions s WHERE s.task_id = ?2 AND s.stopped_at IS NULL AND (s.stop_requested_at IS NOT NULL OR suplex_task_controls.status = 'delivered'))",
@@ -710,7 +775,7 @@ pub fn task_response(
 /// Only the columns of `TaskListItem`. The full select spends most of its time
 /// on columns a list drops.
 const TASK_LIST_SELECT: &str = concat!(
-    r#"SELECT t.id AS id, t.company_id AS company_id, t.project_id AS project_id, t.issue_number, cpy.issue_code, t.title, c.status AS status, c.queue_priority, json_extract(t.configuration_json, '$.repository') AS repository, json_extract(t.configuration_json, '$.branch') AS branch, c.pull_request_json, CASE WHEN c.human_question_id IS NOT NULL THEN c.human_question END AS question_text, t.created_at, CASE WHEN julianday(t.updated_at) >= julianday(COALESCE(c.updated_at, t.updated_at)) THEN t.updated_at ELSE c.updated_at END AS updated_at, c.status_changed_at, t.archived_at,
+    r#"SELECT t.id AS id, t.company_id AS company_id, t.project_id AS project_id, t.issue_number, cpy.issue_code, t.title, c.status AS status, c.queue_priority, c.workflow, c.workflow_state_json, json_extract(t.configuration_json, '$.repository') AS repository, json_extract(t.configuration_json, '$.branch') AS branch, c.pull_request_json, CASE WHEN c.human_question_id IS NOT NULL THEN c.human_question END AS question_text, t.created_at, CASE WHEN julianday(t.updated_at) >= julianday(COALESCE(c.updated_at, t.updated_at)) THEN t.updated_at ELSE c.updated_at END AS updated_at, c.status_changed_at, t.archived_at,
     "#,
     "EXISTS(SELECT 1 FROM suplex_projects p WHERE p.id = t.project_id AND p.task_concurrency IS NOT NULL AND p.task_concurrency <= (SELECT COUNT(*) FROM suplex_tasks s JOIN suplex_task_controls sc ON sc.task_id = s.id WHERE s.project_id = t.project_id AND s.archived_at IS NULL AND sc.status IN ('active', 'waiting_human'))) AS project_concurrency_limited, ",
     crate::running_limited_sql!(),
@@ -909,6 +974,118 @@ mod list_tests {
             database.connection().execute("UPDATE suplex_tasks SET archived_at = '2026-09-25T00:00:00.000Z' WHERE id = ?1", [&fixture.task_id]).unwrap();
             assert!(list_visible(database, "user_development", None, false).unwrap().is_empty());
             assert_eq!(list_visible(database, "user_development", None, true).unwrap().len(), 1);
+        });
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn list_snapshots_project_latest_rater_rating_without_exposing_workflow_state() {
+        let fixture = crate::http::routes::task_pane::tests::fixture();
+        let sha = "a".repeat(40);
+        let review = |turn_id: &str, result: Value| {
+            json!({
+                "sessionId": "session_rater",
+                "turnId": turn_id,
+                "role": "rater",
+                "range": { "baseSha": sha, "headSha": sha, "files": ["src/a.ts"], "commits": [sha] },
+                "result": result,
+                "invalidReason": if result.is_null() { json!("malformed") } else { Value::Null },
+                "recordedAt": "2026-09-25T00:00:00.000Z"
+            })
+        };
+        let state_json = |reviews: Vec<Value>| {
+            json!({
+                "version": 1,
+                "reviews": reviews,
+                "acceptedDelivery": null,
+                "deliveryWait": null,
+                "completion": null,
+                "toolOwner": null
+            })
+            .to_string()
+        };
+        let rater_result = |rating: u8, findings: Vec<&str>| {
+            json!({
+                "role": "rater",
+                "rating": rating,
+                "blockingFindings": findings,
+                "verification": "passed",
+                "verificationSummary": "Focused checks passed.",
+                "summary": "Reviewed."
+            })
+        };
+
+        fixture.state.with_database(|database| {
+            let round_one = review("turn_1", rater_result(6, vec!["Fix edge case"]));
+            let round_two = review("turn_2", rater_result(9, vec![]));
+
+            // Non-rated workflow omits latestRating even if reviews contain a Rater record.
+            database
+                .connection()
+                .execute(
+                    "UPDATE suplex_task_controls SET workflow = 'standard', workflow_state_json = ?1 WHERE task_id = ?2",
+                    params![state_json(vec![round_one.clone()]), fixture.task_id],
+                )
+                .unwrap();
+            let listed = list_visible(database, "user_development", Some("pane_company"), false).unwrap();
+            let full = task_response(database, &fixture.task_id).unwrap().unwrap();
+            assert_eq!(listed[0], super::super::response::TaskListItem::from(full));
+            let value = serde_json::to_value(&listed[0]).unwrap();
+            assert!(value.get("latestRating").is_none());
+            assert!(value.get("workflowState").is_none());
+
+            // Rated workflow without reviews omits latestRating.
+            database
+                .connection()
+                .execute(
+                    "UPDATE suplex_task_controls SET workflow = 'refine_pull_request', workflow_state_json = ?1 WHERE task_id = ?2",
+                    params![state_json(vec![]), fixture.task_id],
+                )
+                .unwrap();
+            let listed = list_visible(database, "user_development", Some("pane_company"), false).unwrap();
+            assert!(serde_json::to_value(&listed[0]).unwrap().get("latestRating").is_none());
+
+            // Single valid round projects latestRating = 6.
+            database
+                .connection()
+                .execute(
+                    "UPDATE suplex_task_controls SET workflow_state_json = ?1 WHERE task_id = ?2",
+                    params![state_json(vec![round_one.clone()]), fixture.task_id],
+                )
+                .unwrap();
+            let listed = list_visible(database, "user_development", Some("pane_company"), false).unwrap();
+            let full = task_response(database, &fixture.task_id).unwrap().unwrap();
+            assert_eq!(listed[0], super::super::response::TaskListItem::from(full));
+            let value = serde_json::to_value(&listed[0]).unwrap();
+            assert_eq!(value["latestRating"], 6);
+            assert!(value.get("workflowState").is_none());
+
+            // Multiple rounds project the latest valid score (9).
+            database
+                .connection()
+                .execute(
+                    "UPDATE suplex_task_controls SET workflow_state_json = ?1 WHERE task_id = ?2",
+                    params![state_json(vec![round_one.clone(), round_two.clone()]), fixture.task_id],
+                )
+                .unwrap();
+            let listed = list_visible(database, "user_development", Some("pane_company"), false).unwrap();
+            let full = task_response(database, &fixture.task_id).unwrap().unwrap();
+            assert_eq!(listed[0], super::super::response::TaskListItem::from(full));
+            assert_eq!(serde_json::to_value(&listed[0]).unwrap()["latestRating"], 9);
+
+            // An invalid latest Rater report clears latestRating.
+            let invalid = review("turn_3", Value::Null);
+            database
+                .connection()
+                .execute(
+                    "UPDATE suplex_task_controls SET workflow_state_json = ?1 WHERE task_id = ?2",
+                    params![state_json(vec![round_one, round_two, invalid]), fixture.task_id],
+                )
+                .unwrap();
+            let listed = list_visible(database, "user_development", Some("pane_company"), false).unwrap();
+            let full = task_response(database, &fixture.task_id).unwrap().unwrap();
+            assert_eq!(listed[0], super::super::response::TaskListItem::from(full));
+            assert!(serde_json::to_value(&listed[0]).unwrap().get("latestRating").is_none());
         });
         let _ = std::fs::remove_dir_all(&fixture.root);
     }

@@ -286,7 +286,7 @@ test("J and K do nothing in a view without rows", async () => {
   expect(key(document.body, { key: "ArrowDown" }).defaultPrevented).toBe(false);
 });
 
-const companySettings = "/companies/company-a/settings?company=company-a";
+const companySettings = "/companies/company-a/settings";
 
 test("⌘, and Ctrl+, open the same Settings as the sidebar icon", async () => {
   await mount(<AppSidebar />);
@@ -304,8 +304,8 @@ test("⌘, opens the profile for a member", async () => {
   sidebar.role = "member";
   await mount(<AppSidebar />);
   press(document.body, { key: ",", metaKey: true });
-  expect(sidebar.navigate).toHaveBeenLastCalledWith("/profile?company=company-a");
-  expect(document.querySelector('[aria-label="Settings"]')?.getAttribute("href")).toBe("/profile?company=company-a");
+  expect(sidebar.navigate).toHaveBeenLastCalledWith("/profile");
+  expect(document.querySelector('[aria-label="Settings"]')?.getAttribute("href")).toBe("/profile");
 });
 
 test("⌘, typed in a field or a dialog keeps its normal behavior", async () => {
@@ -330,7 +330,7 @@ test("the other global shortcuts keep their behavior", async () => {
   await mount(<AppSidebar />);
   press(document.body, { key: "g" });
   press(document.body, { key: "b" });
-  expect(sidebar.navigate).toHaveBeenLastCalledWith("/board?company=company-a");
+  expect(sidebar.navigate).toHaveBeenLastCalledWith("/board");
   let menus = 0;
   const count = (): void => { menus += 1; };
   window.addEventListener("suplex:command-menu", count);
@@ -398,5 +398,5 @@ test("the user menu lists Support first and links it to the support email", asyn
   const items = Array.from(document.querySelectorAll<HTMLElement>("[role=menuitem]"));
   expect(items.map(item => item.textContent)).toEqual(["Support", "Profile", "Sign out"]);
   expect(items[0]?.getAttribute("href")).toBe("mailto:support@getsuplex.ai");
-  expect(items[1]?.getAttribute("href")).toBe("/profile?company=company-a");
+  expect(items[1]?.getAttribute("href")).toBe("/profile");
 });

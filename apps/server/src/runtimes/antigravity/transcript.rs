@@ -19,7 +19,8 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 
-use crate::runtimes::native::NativeTool;
+use super::readonly_shell;
+use crate::{coordination::advisor_bridge::SUBMIT_REPORT_TOOL_NAMES, runtimes::native::NativeTool};
 
 pub fn parse_events(text: &str) -> Vec<Value> {
     text.lines()
@@ -66,8 +67,8 @@ pub fn aborted(events: &[Value]) -> bool {
     stop_reason(events) == Some("cancelled")
 }
 
-/// The failure the turn reported, if any.
-pub fn failure(events: &[Value]) -> Option<String> {
+/// An explicit error or refusal reported by the turn client or agent.
+pub(crate) fn explicit_failure(events: &[Value]) -> Option<String> {
     if let Some(error) = events.iter().rev().find(|event| kind(event) == "error") {
         return Some(
             error["message"]
@@ -77,6 +78,130 @@ pub fn failure(events: &[Value]) -> Option<String> {
         );
     }
     (stop_reason(events) == Some("refusal")).then(|| "Antigravity refused the request.".to_owned())
+}
+
+/// When `agy acp` receives a rejected or cancelled permission response, it can
+/// immediately end the turn with `end_turn` (or `cancelled`) without returning
+/// control to the model to reply or call `submit_report`. Returns a concrete
+/// diagnostic naming the denied tool/command when that happened.
+pub fn permission_rejection_abort(events: &[Value]) -> Option<String> {
+    if !completed(events) && !aborted(events) {
+        return None;
+    }
+    let (reject_index, rejected) = events.iter().enumerate().rev().find(|(_, event)| {
+        kind(event) == "permission"
+            && matches!(
+                event["outcome"].as_str(),
+                Some("reject_once" | "reject_always" | "cancelled")
+            )
+    })?;
+
+    // If the agent produced assistant text or completed a tool after the
+    // rejection, the turn recovered rather than aborting on the denial.
+    let recovered_after_rejection = events[reject_index + 1..].iter().any(|event| {
+        if kind(event) != "update" {
+            return false;
+        }
+        let update = &event["update"];
+        match update_kind(update) {
+            "agent_message_chunk" => chunk_text(update).is_some_and(|text| !text.trim().is_empty()),
+            "tool_call" | "tool_call_update" => update["status"].as_str() == Some("completed"),
+            _ => false,
+        }
+    });
+    if recovered_after_rejection {
+        return None;
+    }
+
+    let calls = tools(events);
+    let submitted_report = calls.all().any(|call| {
+        SUBMIT_REPORT_TOOL_NAMES.contains(&call.name().as_str())
+            && call.status == "completed"
+            && call.raw_output["isError"] != true
+    });
+    if submitted_report {
+        return None;
+    }
+
+    let outcome = rejected["outcome"].as_str().unwrap_or("rejected");
+    let target = describe_rejected_permission(rejected, &calls);
+    Some(if outcome == "cancelled" {
+        format!("Antigravity ended the turn after tool permission was cancelled for {target}.")
+    } else {
+        format!(
+            "Antigravity ended the turn after tool permission was denied ({outcome}) for {target}."
+        )
+    })
+}
+
+fn describe_rejected_permission(event: &Value, calls: &Tools) -> String {
+    let tool_kind = event["kind"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let tool_id = event["toolCallId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let call = tool_id.and_then(|id| calls.get(id));
+
+    if let Some(command) = event["command"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| call.and_then(|c| readonly_shell::command_display_from_input(&c.raw_input)))
+    {
+        let label = tool_kind.unwrap_or("execute");
+        return format!("{label} command `{}`", truncate_inline(&command, 200));
+    }
+
+    if let Some(call) = call
+        && let (Some(server), Some(tool_name)) = (
+            call.raw_input["ServerName"].as_str(),
+            call.raw_input["ToolName"].as_str(),
+        )
+    {
+        return format!("MCP tool `mcp__{server}__{tool_name}`");
+    }
+
+    if let Some(title) = event["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            call.map(|c| c.title.trim())
+                .filter(|value| !value.is_empty())
+        })
+    {
+        let title = truncate_inline(title, 200);
+        return match tool_kind {
+            Some(label) => format!("{label} (`{title}`)"),
+            None => format!("`{title}`"),
+        };
+    }
+
+    match (tool_kind, tool_id) {
+        (Some(label), Some(id)) => format!("{label} (`{id}`)"),
+        (Some(label), None) => label.to_owned(),
+        (None, Some(id)) => format!("tool `{id}`"),
+        (None, None) => "a tool call".to_owned(),
+    }
+}
+
+fn truncate_inline(text: &str, max_chars: usize) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let truncated: String = normalized.chars().take(max_chars).collect();
+    if normalized.chars().count() > max_chars {
+        format!("{truncated}...")
+    } else {
+        truncated
+    }
+}
+
+/// The failure the turn reported, if any.
+pub fn failure(events: &[Value]) -> Option<String> {
+    explicit_failure(events).or_else(|| permission_rejection_abort(events))
 }
 
 /// The turn failed because Antigravity is not signed in.
@@ -502,5 +627,49 @@ mod tests {
         assert_eq!(unsettled_tool_ids(&running), ["c9"]);
         assert_eq!(native_tools(&running)[0].status, "running");
         assert_eq!(result_text(&running), "");
+    }
+
+    #[test]
+    fn permission_rejection_abort_surfaces_denied_tool_and_ignores_recovered_turns() {
+        let aborted_on_deny = parse_events(concat!(
+            "{\"type\":\"update\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c1\",\"kind\":\"execute\",\"title\":\"Run cargo test\",\"status\":\"pending\",\"rawInput\":{\"CommandLine\":\"cargo test\"}}}\n",
+            "{\"type\":\"permission\",\"toolCallId\":\"c1\",\"kind\":\"execute\",\"title\":\"Run cargo test\",\"command\":\"cargo test\",\"outcome\":\"reject_once\"}\n",
+            "{\"type\":\"prompt_result\",\"stopReason\":\"end_turn\"}\n",
+        ));
+        let message = permission_rejection_abort(&aborted_on_deny).expect("abort detected");
+        assert!(message.contains("reject_once"), "{message}");
+        assert!(message.contains("cargo test"), "{message}");
+        assert_eq!(failure(&aborted_on_deny).as_deref(), Some(message.as_str()));
+
+        let cancelled = parse_events(concat!(
+            "{\"type\":\"permission\",\"toolCallId\":\"interaction_1\",\"kind\":\"other\",\"title\":\"Confirm deploy\",\"outcome\":\"cancelled\"}\n",
+            "{\"type\":\"prompt_result\",\"stopReason\":\"end_turn\"}\n",
+        ));
+        let cancelled_message = permission_rejection_abort(&cancelled).expect("cancelled detected");
+        assert!(
+            cancelled_message.contains("cancelled"),
+            "{cancelled_message}"
+        );
+        assert!(
+            cancelled_message.contains("Confirm deploy"),
+            "{cancelled_message}"
+        );
+
+        // If the agent replied after the rejection, it recovered rather than aborting.
+        let recovered = parse_events(concat!(
+            "{\"type\":\"permission\",\"toolCallId\":\"c1\",\"kind\":\"execute\",\"title\":\"Run cargo test\",\"outcome\":\"reject_once\"}\n",
+            "{\"type\":\"update\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Done.\"}}}\n",
+            "{\"type\":\"prompt_result\",\"stopReason\":\"end_turn\"}\n",
+        ));
+        assert_eq!(permission_rejection_abort(&recovered), None);
+        assert_eq!(failure(&recovered), None);
+
+        // If submit_report already completed, the Advisor succeeded.
+        let submitted = parse_events(concat!(
+            "{\"type\":\"update\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c_rep\",\"kind\":\"other\",\"status\":\"completed\",\"rawInput\":{\"ServerName\":\"suplex_advisor\",\"ToolName\":\"submit_report\"},\"rawOutput\":{\"content\":[{\"type\":\"text\",\"text\":\"{}\"}],\"isError\":false}}}\n",
+            "{\"type\":\"permission\",\"toolCallId\":\"c1\",\"kind\":\"execute\",\"title\":\"Run cargo test\",\"outcome\":\"reject_once\"}\n",
+            "{\"type\":\"prompt_result\",\"stopReason\":\"end_turn\"}\n",
+        ));
+        assert_eq!(permission_rejection_abort(&submitted), None);
     }
 }

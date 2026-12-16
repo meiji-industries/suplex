@@ -45,11 +45,12 @@ mod tests {
 
     #[test]
     fn application_shell_uses_the_page_view_and_built_assets() {
-        let html = ui::application_page("onboarding");
+        let html = ui::application_page("onboarding", None, Some("1.18.0"));
         assert!(html.contains("<title>Suplex · Onboarding</title>"));
         assert!(html.contains("window.__SUPLEX_VIEW__ = \"onboarding\";"));
-        assert!(html.contains("/assets/suplex-ui.js"));
-        assert!(html.contains("/assets/suplex-ui.css"));
+        assert!(html.contains("window.__SUPLEX_BUILD__ = \"1.18.0\";"));
+        assert!(html.contains(&crate::http::entry_asset_path(None, ".js")));
+        assert!(html.contains(&crate::http::entry_asset_path(None, ".css")));
     }
 
     #[tokio::test]
@@ -124,12 +125,80 @@ mod tests {
 
         let projects = projects(State(state.clone()), loopback).await;
         assert_eq!(projects.status(), StatusCode::OK);
+        assert_eq!(projects.headers()[header::CACHE_CONTROL], "no-store");
         let body = to_bytes(projects.into_body(), 32_768).await.unwrap();
         let html = String::from_utf8(body.to_vec()).unwrap();
         assert!(html.contains("window.__SUPLEX_VIEW__ = \"projects\";"));
-        assert!(html.contains("/assets/suplex-ui.js"));
+        assert!(html.contains(&crate::http::entry_asset_path(None, ".js")));
 
         drop(state);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn html_pages_link_immutable_content_hashed_entry_assets_with_no_store_html() {
+        let (state, path) = test_state();
+        let assets_dir = std::env::temp_dir().join(format!(
+            "suplex-pages-assets-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        std::fs::write(assets_dir.join("suplex-ui-Ab12_cD3.js"), b"console.log('v1');").unwrap();
+        std::fs::write(assets_dir.join("suplex-ui-Ef45-gH6.css"), b"body{color:black}").unwrap();
+        let js_path = crate::http::entry_asset_path(Some(&assets_dir), ".js");
+        let css_path = crate::http::entry_asset_path(Some(&assets_dir), ".css");
+        assert_eq!(js_path, "/assets/suplex-ui-Ab12_cD3.js");
+        assert_eq!(css_path, "/assets/suplex-ui-Ef45-gH6.css");
+        let expected_build = super::super::update::current_build(state.installation.is_some());
+
+        super::auth::tests::require_remote_login(&state);
+        let app = crate::http::router(state.clone().with_dev_assets_dir(assets_dir.clone()));
+        for (uri, local) in [("/board", true), ("/health", true), ("/auth", false)] {
+            let (status, headers, body) = if local {
+                super::super::avatars::tests::local_call(&app, "GET", uri, None, None).await
+            } else {
+                super::super::avatars::tests::call(&app, "GET", uri, None, None).await
+            };
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store", "{uri}");
+            let html = String::from_utf8(body).unwrap();
+            assert!(html.contains(&format!(r#"src="{js_path}""#)), "{uri}");
+            assert!(html.contains(&format!(r#"href="{css_path}""#)), "{uri}");
+            if let Some(build) = expected_build {
+                assert!(
+                    html.contains(&format!(r#"window.__SUPLEX_BUILD__ = "{build}";"#)),
+                    "{uri}"
+                );
+            }
+        }
+        for (asset_uri, expected_body) in [
+            (js_path.as_str(), b"console.log('v1');".as_slice()),
+            (css_path.as_str(), b"body{color:black}".as_slice()),
+        ] {
+            let (status, headers, body) =
+                super::super::avatars::tests::local_call(&app, "GET", asset_uri, None, None).await;
+            assert_eq!(status, StatusCode::OK, "{asset_uri}");
+            assert_eq!(
+                headers[header::CACHE_CONTROL],
+                "public, max-age=31536000, immutable",
+                "{asset_uri}"
+            );
+            assert_eq!(body, expected_body);
+        }
+        let (status, headers, _) = super::super::avatars::tests::local_call(
+            &app,
+            "GET",
+            "/assets/suplex-ui-Stale123.js",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+
+        drop(app);
+        drop(state);
+        let _ = std::fs::remove_dir_all(assets_dir);
         let _ = std::fs::remove_file(path);
     }
 
@@ -199,7 +268,8 @@ mod tests {
         let rendered = super::super::health::health_page(&serde_json::json!({
             "reachableAddress":"http://127.0.0.1:4113","ready":false,
             "checks":[{"status":"warning","label":"<Git>","summary":"</script>"}],
-        }));
+        }), None, Some("1.18.0"));
+        assert!(rendered.contains(r#"window.__SUPLEX_BUILD__ = "1.18.0";"#));
         assert!(rendered.contains("<h2>&lt;Git&gt;</h2><p>&lt;/script&gt;</p>"));
         assert!(rendered.contains("<p>Attention needed</p>"));
         assert!(rendered.contains(r#""summary":"\u003c/script>""#));

@@ -68,10 +68,17 @@ fn redirect(location: &str) -> Response {
     (StatusCode::FOUND, [(header::LOCATION, location.to_owned())]).into_response()
 }
 
-fn page(view: &str, cookies: Vec<String>) -> Response {
+fn page(view: &str, cookies: Vec<String>, state: &AppState) -> Response {
     let mut response = (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        ui::application_page(view),
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        ui::application_page(
+            view,
+            state.dev_assets_dir(),
+            super::update::current_build(state.installation.is_some()),
+        ),
     )
         .into_response();
     auth::append_cookies(&mut response, cookies);
@@ -90,7 +97,7 @@ fn page_user(
         .map_err(Box::new)?;
     match session.user {
         Some(user) => Ok((user, session.set_cookies)),
-        None => Err(Box::new(page("account-login", session.set_cookies))),
+        None => Err(Box::new(page("account-login", session.set_cookies, state))),
     }
 }
 
@@ -107,14 +114,14 @@ fn app_page_user(
     }
     match state.with_database(|database| crate::accounts::linked(database)) {
         Ok(Some(_)) => Ok((user, cookies)),
-        Ok(None) => Err(Box::new(page("account-login", cookies))),
+        Ok(None) => Err(Box::new(page("account-login", cookies, state))),
         Err(error) => Err(Box::new(with_cookies(ApiError::response(error), cookies))),
     }
 }
 
 fn authenticated_page(state: AppState, headers: HeaderMap, view: &str) -> Response {
     match app_page_user(&state, &headers) {
-        Ok((_, cookies)) => page(view, cookies),
+        Ok((_, cookies)) => page(view, cookies, &state),
         Err(response) => *response,
     }
 }
@@ -200,7 +207,7 @@ async fn oauth_consent(
         }
         Err(response) => return *response,
     };
-    let mut response = page("oauth-consent", cookies);
+    let mut response = page("oauth-consent", cookies, &state);
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
@@ -233,7 +240,7 @@ async fn company_settings(
             cookies,
         );
     }
-    page("company-settings", cookies)
+    page("company-settings", cookies, &state)
 }
 
 macro_rules! page_handler {
@@ -270,7 +277,11 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Response {
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        super::health::health_page(&snapshot),
+        super::health::health_page(
+            &snapshot,
+            state.dev_assets_dir(),
+            super::update::current_build(state.installation.is_some()),
+        ),
     )
         .into_response();
     // The desktop adopts a running server only when it serves the desktop's own installation.

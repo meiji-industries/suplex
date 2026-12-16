@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { appendFileSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -26,7 +26,10 @@ async function startRustServer(root: string, port: number, options: FixtureOptio
   const executable = resolve(process.env.SUPLEX_BIN ?? "target/debug/suplex");
   const assets = resolve(process.env.SUPLEX_ASSETS_DIR ?? "apps/web/dist");
   await stat(executable);
-  await stat(join(assets, "suplex-ui.js"));
+  const builtEntries = await readdir(assets);
+  if (!builtEntries.some(name => /^suplex-ui-[A-Za-z0-9_-]+\.js$/.test(name))) {
+    throw new Error(`No built suplex-ui-*.js entry in ${assets}`);
+  }
   const isolated = options.providerMode !== "inherited";
   const fixtureBin = join(root, "fixture-bin");
   await mkdir(fixtureBin, { recursive: true });

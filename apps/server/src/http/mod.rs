@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use axum::{
     Router,
@@ -10,7 +10,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use tower_http::compression::CompressionLayer;
 
@@ -193,6 +192,10 @@ impl AppState {
         self
     }
 
+    pub(crate) fn dev_assets_dir(&self) -> Option<&FsPath> {
+        self.dev_assets_dir.as_deref()
+    }
+
     /// The OAuth issuer and MCP resource that external clients use. The admin
     /// HTTPS address wins over the derived reachable address, so a reverse proxy
     /// in front of a loopback bind advertises its public origin.
@@ -331,14 +334,64 @@ async fn auth_page(
                 axum::response::Redirect::to("/").into_response()
             } else {
                 (
-                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                    ui::auth_page(),
+                    [
+                        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    ui::auth_page(
+                        state.dev_assets_dir(),
+                        routes::update::current_build(state.installation.is_some()),
+                    ),
                 )
                     .into_response()
             };
             access::with_cookies(response, session.set_cookies)
         }
         Err(error) => error::ApiError::response(error),
+    }
+}
+
+static EMBEDDED_JS_ENTRY: LazyLock<Option<&'static str>> =
+    LazyLock::new(|| embedded::frontend_entry(".js"));
+static EMBEDDED_CSS_ENTRY: LazyLock<Option<&'static str>> =
+    LazyLock::new(|| embedded::frontend_entry(".css"));
+
+fn dev_entry_name(directory: &FsPath, ext: &str) -> Option<String> {
+    let mut matches: Vec<String> = std::fs::read_dir(directory)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| embedded::is_frontend_entry(name, ext))
+        .collect();
+    matches.sort();
+    matches.pop()
+}
+
+fn load_frontend_asset(
+    dev_assets_dir: Option<&FsPath>,
+    filename: &str,
+) -> Option<Cow<'static, [u8]>> {
+    dev_assets_dir
+        .and_then(|directory| std::fs::read(directory.join(filename)).ok())
+        .map(Cow::Owned)
+        .or_else(|| embedded::frontend_asset(filename).map(Cow::Borrowed))
+}
+
+/// URL of the Vite-hashed `suplex-ui-<hash>.{js,css}` entry bundle when built,
+/// falling back to the unhashed path only when no bundle is present (such as debug unit tests).
+pub(crate) fn entry_asset_path(dev_assets_dir: Option<&FsPath>, ext: &str) -> String {
+    let embedded_entry = match ext {
+        ".js" => *EMBEDDED_JS_ENTRY,
+        ".css" => *EMBEDDED_CSS_ENTRY,
+        _ => None,
+    };
+    let name = dev_assets_dir
+        .and_then(|directory| dev_entry_name(directory, ext))
+        .or_else(|| embedded_entry.map(str::to_owned));
+    match name {
+        Some(filename) => format!("/assets/{filename}"),
+        None => format!("/assets/suplex-ui{ext}"),
     }
 }
 
@@ -352,17 +405,20 @@ async fn asset(
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
         || filename.is_empty()
     {
-        return (StatusCode::NOT_FOUND, "Not found").into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CACHE_CONTROL, "no-store")],
+            "Not found",
+        )
+            .into_response();
     }
-    let disk_body = state
-        .dev_assets_dir
-        .as_ref()
-        .and_then(|directory| std::fs::read(directory.join(&filename)).ok());
-    let Some(body) = disk_body
-        .map(Cow::Owned)
-        .or_else(|| embedded::frontend_asset(&filename).map(Cow::Borrowed))
-    else {
-        return (StatusCode::NOT_FOUND, "Suplex UI asset is not built").into_response();
+    let Some(body) = load_frontend_asset(state.dev_assets_dir(), &filename) else {
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CACHE_CONTROL, "no-store")],
+            "Suplex UI asset is not built",
+        )
+            .into_response();
     };
     let content_type = if filename.ends_with(".js") {
         "text/javascript; charset=utf-8"
@@ -375,19 +431,15 @@ async fn asset(
     } else {
         "application/octet-stream"
     };
-    // Vite hashes chunk names, so only the fixed suplex-ui.* entry files and text notices change under one name.
-    let cache_control = if filename.starts_with("suplex-ui.") || filename.ends_with(".txt") {
-        "no-cache"
+    // Every Vite-emitted JS, CSS, font, and media asset carries a content hash in its filename.
+    // Only unhashed text notices (such as third-party-licenses.txt) change under one name.
+    let cache_control = if filename.ends_with(".txt") {
+        "no-store"
     } else {
         "public, max-age=31536000, immutable"
     };
-    let etag = format!(
-        "\"{}\"",
-        Sha256::digest(&body)[..8]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    );
+    let hash = &crate::shared::hash::sha256_hex(&body)[..16];
+    let etag = format!("\"{hash}\"");
     let headers = [
         (header::CONTENT_TYPE, content_type),
         (header::CACHE_CONTROL, cache_control),
@@ -472,15 +524,19 @@ mod tests {
             },
         )
         .with_dev_assets_dir(directory.clone());
-        let filename = "suplex-ui.js".to_owned();
-        std::fs::write(directory.join(&filename), b"first build").unwrap();
+        let first_name = "suplex-ui-Ab12_cD3.js".to_owned();
+        std::fs::write(directory.join(&first_name), b"first build").unwrap();
         let first = asset(
             State(state.clone()),
-            Path(filename.clone()),
+            Path(first_name.clone()),
             HeaderMap::new(),
         )
         .await;
-        assert_eq!(first.headers()[header::CACHE_CONTROL], "no-cache");
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(
+            first.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
         let etag = first.headers()[header::ETAG].clone();
         assert_eq!(
             to_bytes(first.into_body(), 1024).await.unwrap(),
@@ -488,20 +544,36 @@ mod tests {
         );
         let mut revalidate = HeaderMap::new();
         revalidate.insert(header::IF_NONE_MATCH, etag);
-        let unchanged = asset(
-            State(state.clone()),
-            Path(filename.clone()),
-            revalidate.clone(),
-        )
-        .await;
+        let unchanged = asset(State(state.clone()), Path(first_name.clone()), revalidate).await;
         assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
-        std::fs::write(directory.join(&filename), b"second build").unwrap();
-        let second = asset(State(state.clone()), Path(filename.clone()), revalidate).await;
+
+        // Rebuilding replaces the hashed entry file on disk; the old hash returns 404 (no-store).
+        std::fs::remove_file(directory.join(&first_name)).unwrap();
+        let second_name = "suplex-ui-Ef45-gH6.js".to_owned();
+        std::fs::write(directory.join(&second_name), b"second build").unwrap();
+        let stale = asset(State(state.clone()), Path(first_name), HeaderMap::new()).await;
+        assert_eq!(stale.status(), StatusCode::NOT_FOUND);
+        assert_eq!(stale.headers()[header::CACHE_CONTROL], "no-store");
+        let second = asset(State(state.clone()), Path(second_name), HeaderMap::new()).await;
         assert_eq!(second.status(), StatusCode::OK);
+        assert_eq!(
+            second.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
         assert_eq!(
             to_bytes(second.into_body(), 1024).await.unwrap(),
             "second build"
         );
+
+        std::fs::write(directory.join("third-party-licenses.txt"), b"licenses").unwrap();
+        let notice = asset(
+            State(state.clone()),
+            Path("third-party-licenses.txt".to_owned()),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(notice.status(), StatusCode::OK);
+        assert_eq!(notice.headers()[header::CACHE_CONTROL], "no-store");
         std::fs::write(directory.join("cpp-D7oTDj03.js"), b"chunk").unwrap();
         let chunk = asset(
             State(state),

@@ -16,7 +16,7 @@ esac
 if [ -z "${SUPLEX_SKIP_WEB_BUILD:-}" ]; then
   pnpm --filter suplex-web build
 fi
-[ -f apps/web/dist/suplex-ui.js ] || { echo "apps/web/dist is not built; run pnpm --filter suplex-web build first" >&2; exit 1; }
+find apps/web/dist -maxdepth 1 -name 'suplex-ui-*.js' -type f | grep -q . || { echo "apps/web/dist is not built; run pnpm --filter suplex-web build first" >&2; exit 1; }
 unset RUSTUP_TOOLCHAIN
 cargo build --release --target "$target" -p suplex --bin suplex
 

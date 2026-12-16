@@ -68,10 +68,31 @@ fn main() {
         String::new()
     };
     if env::var("PROFILE").as_deref() == Ok("release") {
-        for asset in ["suplex-ui.js", "suplex-ui.css"] {
-            assert!(
-                manifest.join("../web/dist").join(asset).is_file(),
-                "Missing frontend asset {asset}; run pnpm build to build the native bundle"
+        let dist = manifest.join("../web/dist");
+        for ext in [".js", ".css"] {
+            let matches: Vec<_> = files(&dist, None)
+                .into_iter()
+                .filter(|path| {
+                    path.parent() == Some(dist.as_path())
+                        && path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .and_then(|name| name.strip_prefix("suplex-ui-"))
+                            .and_then(|rest| rest.strip_suffix(ext))
+                            .is_some_and(|hash| {
+                                !hash.is_empty()
+                                    && hash.bytes().all(|byte| {
+                                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+                                    })
+                            })
+                })
+                .collect();
+            assert_eq!(
+                matches.len(),
+                1,
+                "Expected exactly one frontend suplex-ui-*{ext} entry in {}; found {}; run pnpm --filter suplex-web build",
+                dist.display(),
+                matches.len(),
             );
         }
     }

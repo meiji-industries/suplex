@@ -462,14 +462,134 @@ fn parse_call(mut input: Map<String, Value>) -> Result<RootCall, String> {
     }
 }
 
+#[cfg(test)]
 fn tool() -> Tool {
+    tool_for_workflow(None)
+}
+
+fn tool_for_workflow(workflow: Option<Workflow>) -> Tool {
+    let allow_direct = matches!(workflow, None | Some(Workflow::DirectBuild));
+    let advisor_roles: &[&str] = match workflow {
+        None => &["reviewer", "planner_a", "planner_b", "rater"],
+        Some(wf) => wf.definition().advisor_roles,
+    };
+    let has_advisors = !advisor_roles.is_empty();
+    let has_reviewer = advisor_roles.contains(&"reviewer");
+    let has_planners = matches!(workflow, None | Some(Workflow::CompetingPlans));
+    let has_plan_approval = matches!(workflow, None | Some(Workflow::ApproveThenBuild));
+
+    let mut kinds = vec![
+        "observe",
+        "rerun_failed_checks",
+        "read_image",
+        "read_worker_evidence",
+        "delegate_worker",
+    ];
+    if has_advisors {
+        kinds.push("delegate_advisor");
+    }
+    if has_planners {
+        kinds.push("delegate_planners");
+    }
+    kinds.push("replace_worker");
+    kinds.push("request_delivery");
+    kinds.push("ask_human");
+    if has_plan_approval {
+        kinds.push("request_plan_approval");
+    }
+    kinds.push("stop_task");
+
+    let mut kind_docs = vec![
+        "Fields per kind. observe: no other fields. rerun_failed_checks: required runId (GitHub Actions workflow run ID). After diagnosing a retryable CI failure, retry failed jobs for the current task pull request. Read GitHub state after an uncertain result before retrying. read_image: required artifactId. read_worker_evidence: required turnId; optional toolId, field (input/output/error), position (head/tail), cursor, maxCharacters (1000..20000).".to_owned(),
+    ];
+    if allow_direct {
+        kind_docs.push(
+            "delegate_worker: required acceptanceCriteria, instruction; plan is required when mode is planned or omitted; optional mode (planned or direct; direct only for Direct build), purpose (implementation or verification), advisorTurnId (Pull request repair: the latest valid Rater report turn), candidateTurnIds (Combined planning: the Plan A and Plan B report turns), advisorSessionId and candidateSessionIds (legacy session forms).".to_owned(),
+        );
+    } else {
+        kind_docs.push(
+            "delegate_worker: required plan, acceptanceCriteria, instruction; mode must be planned (or omitted); optional purpose (implementation or verification), advisorTurnId (Pull request repair: the latest valid Rater report turn; omitted auto-attaches the latest valid Rater report), candidateTurnIds (Combined planning: the Plan A and Plan B report turns), advisorSessionId and candidateSessionIds (legacy session forms).".to_owned(),
+        );
+    }
+    if has_advisors {
+        let roles_list = advisor_roles.join(", ");
+        if has_reviewer {
+            kind_docs.push(format!(
+                "delegate_advisor: required role ({roles_list}); optional brief (Reviewer only: your plan and acceptance criteria)."
+            ));
+        } else {
+            kind_docs.push(format!("delegate_advisor: required role ({roles_list})."));
+        }
+    }
+    if has_planners {
+        kind_docs.push(
+            "delegate_planners: no other fields; Combined planning reserves Plan A and Plan B together.".to_owned(),
+        );
+    }
+    kind_docs.push(
+        "replace_worker: required sessionId and reason; optional handoff. request_delivery: required operation; expectedHead and review are required for push_branch, create_or_adopt_pull_request, request_review, and merge_pull_request; pullRequestTitle and pullRequestBody create a pull request. ask_human: required question, options (2 to 4 items; every option must include label, description, and boolean recommended, with recommended: true on exactly one option).".to_owned(),
+    );
+    if has_plan_approval {
+        kind_docs.push(
+            "request_plan_approval: required plan; Approve then build only. Suplex shows the complete plan to the user and waits for approval or change requests.".to_owned(),
+        );
+    }
+    kind_docs.push(
+        "stop_task: no other fields. Cancels this task and ends this session. Call it only after the user chose to stop the task. Tell the user why in your message before the call. It publishes nothing and keeps the worktree and the pull request as they are.".to_owned(),
+    );
+    let kind_description = kind_docs.join(" ");
+
+    let mode_schema = if allow_direct {
+        json!({
+            "type": "string",
+            "enum": ["planned", "direct"],
+            "description": "Worker assignment mode. Defaults to planned (requires plan). direct is allowed only for the Direct build workflow."
+        })
+    } else {
+        json!({
+            "type": "string",
+            "enum": ["planned"],
+            "description": "Worker assignment mode. Only planned mode is allowed for this workflow."
+        })
+    };
+
+    let plan_description = match workflow {
+        None => {
+            "Coordinator plan. Required for delegate_worker when mode is planned or omitted (optional when mode is direct), and required for request_plan_approval."
+        }
+        Some(Workflow::DirectBuild) => {
+            "Coordinator plan. Required for delegate_worker when mode is planned or omitted; optional when mode is direct."
+        }
+        Some(Workflow::ApproveThenBuild) => {
+            "Coordinator plan. Required for delegate_worker and request_plan_approval."
+        }
+        Some(_) => "Coordinator plan. Required for delegate_worker in this workflow.",
+    };
+
+    let options_schema = json!({
+        "type": "array",
+        "minItems": 2,
+        "maxItems": 4,
+        "description": "Two to four distinct choices for ask_human. Every option must include label, description, and boolean recommended, with recommended: true on exactly one option. Suplex adds Other automatically.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "label": {"type": "string", "description": "Concise action-oriented option label. Must be unique and not Other."},
+                "description": {"type": "string", "description": "Plain explanation of what choosing this option changes."},
+                "recommended": {"type": "boolean", "description": "Required boolean on every option. Must be true on exactly one option and false on all other options."}
+            },
+            "required": ["label", "description", "recommended"],
+            "additionalProperties": false
+        }
+    });
+
     Tool::new(
         "suplex_root",
         "Observe this task, read an image or native Worker evidence, delegate a Worker or an Advisor, inspect, publish, observe, or complete delivery, or ask a specific human question.",
         serde_json::from_value::<Map<String, Value>>(json!({
             "type":"object",
             "properties":{
-                "kind":{"type":"string","enum":["observe","rerun_failed_checks","read_image","read_worker_evidence","delegate_worker","delegate_advisor","delegate_planners","replace_worker","request_delivery","ask_human","request_plan_approval","stop_task"],"description":"Fields per kind. observe: no other fields. rerun_failed_checks: required runId (GitHub Actions workflow run ID). After diagnosing a retryable CI failure, retry failed jobs for the current task pull request. Read GitHub state after an uncertain result before retrying. read_image: required artifactId. read_worker_evidence: required turnId; optional toolId, field (input/output/error), position (head/tail), cursor, maxCharacters (1000..20000). delegate_worker: required acceptanceCriteria, instruction; plan is required when mode is planned or omitted; optional mode (planned or direct; direct only for Direct build), purpose (implementation or verification), advisorTurnId (Pull request repair: the latest valid Rater report turn), candidateTurnIds (Combined planning: the Plan A and Plan B report turns), advisorSessionId and candidateSessionIds (legacy session forms). delegate_advisor: required role (reviewer, planner_a, planner_b, rater); optional brief (Reviewer only: your plan and acceptance criteria). delegate_planners: no other fields; Combined planning reserves Plan A and Plan B together. replace_worker: required sessionId and reason; optional handoff. request_delivery: required operation; expectedHead and review are required for push_branch, create_or_adopt_pull_request, request_review, and merge_pull_request; pullRequestTitle and pullRequestBody create a pull request. ask_human: required question, options. request_plan_approval: required plan; Approve then build only. Suplex shows the complete plan to the user and waits for approval or change requests. stop_task: no other fields. Cancels this task and ends this session. Call it only after the user chose to stop the task. Tell the user why in your message before the call. It publishes nothing and keeps the worktree and the pull request as they are."},
+                "kind":{"type":"string","enum":kinds,"description":kind_description},
                 "sessionId":{"type":"string","minLength":1},
                 "reason":{"type":"string","minLength":1},
                 "handoff":{"type":"string"},
@@ -486,17 +606,17 @@ fn tool() -> Tool {
                 "position":{"type":"string","enum":["head","tail"],"description":"Selected-tool position. Defaults to tail; head supports continuation cursors. Valid only with toolId."},
                 "cursor":{"type":"string","pattern":"^(index|field):[0-9]+$"},
                 "maxCharacters":{"type":"integer","minimum":1000,"maximum":20000,"description":"Maximum evidence characters; defaults to 12000."},
-                "plan":{"type":"string","minLength":1},
+                "plan":{"type":"string","minLength":1,"description":plan_description},
                 "acceptanceCriteria":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}},
                 "instruction":{"type":"string","minLength":1},
-                "mode":{"type":"string","enum":["planned","direct"]},
+                "mode":mode_schema,
                 "purpose":{"type":"string","enum":["implementation","verification"]},
                 "advisorTurnId":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]*$"},
                 "candidateTurnIds":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]*$"}},
                 "advisorSessionId":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]*$"},
                 "candidateSessionIds":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]*$"}},
                 "question":{"type":"string","minLength":1},
-                "options":{"type":"array","minItems":2,"maxItems":4,"items":{"type":"object","properties":{"label":{"type":"string"},"description":{"type":"string"},"recommended":{"type":"boolean"}},"required":["label","description","recommended"],"additionalProperties":false}}
+                "options":options_schema
             },
             "required":["kind"],
             "additionalProperties":false
@@ -504,8 +624,12 @@ fn tool() -> Tool {
         .map(|mut schema| {
             // A second literal keeps the schema within the json! recursion limit.
             if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-                properties.insert("role".into(), json!({"type":"string","enum":["reviewer","planner_a","planner_b","rater"]}));
-                properties.insert("brief".into(), json!({"type":"string","minLength":1,"maxLength":20000,"description":"Reviewer only: Coordinator's plan and acceptance criteria. Suplex composes every other Advisor input."}));
+                if has_advisors {
+                    properties.insert("role".into(), json!({"type":"string","enum":advisor_roles}));
+                }
+                if has_reviewer {
+                    properties.insert("brief".into(), json!({"type":"string","minLength":1,"maxLength":20000,"description":"Reviewer only: Coordinator's plan and acceptance criteria. Suplex composes every other Advisor input."}));
+                }
             }
             schema
         })
@@ -514,6 +638,18 @@ fn tool() -> Tool {
 }
 
 impl RootBridgeServer {
+    fn workflow(&self) -> Option<Workflow> {
+        let database = SuplexDatabase::open(&self.database_path, OpenMode::ReadOnly).ok()?;
+        database
+            .connection()
+            .query_row(
+                "SELECT workflow FROM suplex_task_controls WHERE task_id = ?1",
+                [self.root.task_id.as_str()],
+                |row| row.get::<_, Workflow>(0),
+            )
+            .ok()
+    }
+
     async fn call(&self, call: RootCall) -> Result<Value, String> {
         let database_path = self.database_path.clone();
         let artifact_root = self.artifact_root.clone();
@@ -621,7 +757,7 @@ impl ServerHandler for RootBridgeServer {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        (name == "suplex_root").then(tool)
+        (name == "suplex_root").then(|| tool_for_workflow(self.workflow()))
     }
 
     async fn list_tools(
@@ -629,7 +765,9 @@ impl ServerHandler for RootBridgeServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(vec![tool()]))
+        Ok(ListToolsResult::with_all_items(vec![tool_for_workflow(
+            self.workflow(),
+        )]))
     }
 
     async fn call_tool(
@@ -942,5 +1080,320 @@ mod tests {
             .is_err()
         );
         assert!(parse_call(json!({"kind":"read_worker_evidence","turnId":"msg_1","toolId":"item_1","cursor":"index:1"}).as_object().unwrap().clone()).is_err());
+    }
+
+    #[test]
+    fn tool_for_workflow_tailors_mode_plan_kinds_roles_and_human_options() {
+        let planned_workflows = [
+            Workflow::Standard,
+            Workflow::IndependentReview,
+            Workflow::CompetingPlans,
+            Workflow::RefinePullRequest,
+            Workflow::ApproveThenBuild,
+        ];
+        for workflow in planned_workflows {
+            let schema = tool_for_workflow(Some(workflow)).input_schema;
+            let properties = schema["properties"].as_object().unwrap();
+            assert_eq!(
+                properties["mode"]["enum"],
+                json!(["planned"]),
+                "workflow {workflow:?} must omit direct mode"
+            );
+            assert!(
+                properties["plan"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Required for delegate_worker"),
+                "workflow {workflow:?} must mark plan required"
+            );
+            let kind_desc = properties["kind"]["description"].as_str().unwrap();
+            assert!(
+                !kind_desc.contains("planned or direct"),
+                "workflow {workflow:?} kind description must not advertise direct mode"
+            );
+            assert!(
+                kind_desc.contains("required plan, acceptanceCriteria, instruction"),
+                "workflow {workflow:?} kind description must state plan is required"
+            );
+            assert!(
+                kind_desc.contains("recommended: true on exactly one option"),
+                "workflow {workflow:?} kind description must document ask_human recommended"
+            );
+            let options = &properties["options"];
+            assert!(
+                options["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("recommended: true on exactly one option")
+            );
+            assert!(
+                options["items"]["properties"]["recommended"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("true on exactly one option")
+            );
+
+            let kinds = properties["kind"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                kinds.contains(&"delegate_planners"),
+                workflow == Workflow::CompetingPlans
+            );
+            assert_eq!(
+                kinds.contains(&"request_plan_approval"),
+                workflow == Workflow::ApproveThenBuild
+            );
+            let expected_roles = workflow.definition().advisor_roles;
+            assert_eq!(
+                kinds.contains(&"delegate_advisor"),
+                !expected_roles.is_empty()
+            );
+            if expected_roles.is_empty() {
+                assert!(!properties.contains_key("role"));
+                assert!(!properties.contains_key("brief"));
+            } else {
+                assert_eq!(properties["role"]["enum"], json!(expected_roles));
+                assert_eq!(
+                    properties.contains_key("brief"),
+                    expected_roles.contains(&"reviewer")
+                );
+            }
+        }
+
+        // Direct build allows direct mode and keeps plan/options documentation.
+        let direct_schema = tool_for_workflow(Some(Workflow::DirectBuild)).input_schema;
+        let direct_props = direct_schema["properties"].as_object().unwrap();
+        assert_eq!(direct_props["mode"]["enum"], json!(["planned", "direct"]));
+        assert!(
+            direct_props["plan"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("optional when mode is direct")
+        );
+        assert!(
+            direct_props["options"]["items"]["properties"]["recommended"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("true on exactly one option")
+        );
+        let direct_kinds = direct_props["kind"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(!direct_kinds.contains(&"delegate_advisor"));
+        assert!(!direct_kinds.contains(&"delegate_planners"));
+        assert!(!direct_kinds.contains(&"request_plan_approval"));
+        assert!(!direct_props.contains_key("role"));
+        assert!(!direct_props.contains_key("brief"));
+    }
+
+    #[tokio::test]
+    async fn root_bridge_get_tool_and_list_tools_reflect_persisted_task_workflow() {
+        use crate::{
+            identity::auth,
+            tasks::repository::{self, PreparedTask, TaskCreator},
+        };
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let directory = std::env::temp_dir().join(format!(
+            "suplex-root-stdio-workflow-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let database_path = directory.join("suplex.sqlite");
+        let mut database = SuplexDatabase::open(&database_path, OpenMode::Migrate).unwrap();
+        let now = chrono::Utc::now();
+        let user = auth::development_sign_in(&mut database, now).unwrap().user;
+        let stamp = now.to_rfc3339();
+        database.connection().execute(
+            "INSERT INTO suplex_companies (id,name,status,created_at) VALUES ('company_schema','Schema','active',?1)",
+            [&stamp],
+        ).unwrap();
+        database.connection().execute(
+            "INSERT INTO suplex_projects (id,company_id,name,repository_path,worktree_root,repository_identity,base_branch,setup_command,verification_command,root_profile_id,worker_profile_id,created_at,updated_at) VALUES ('project_schema','company_schema','Schema','/tmp/repo','/tmp/worktrees',NULL,'main','','','profile_root','profile_worker',?1,?1)",
+            [&stamp],
+        ).unwrap();
+
+        let mut make_task = |workflow: Workflow, key: &str| {
+            let task = repository::create(
+                &mut database,
+                &PreparedTask {
+                    id: repository::new_task_id(),
+                    company_id: "company_schema".into(),
+                    project_id: "project_schema".into(),
+                    title: format!("Task {key}"),
+                    description: "Verify schema".into(),
+                    configuration: json!({"branch":"task-schema","baseBranch":"main"}),
+                    idempotency_key: key.into(),
+                    request_hash: format!("hash-{key}"),
+                    creator: TaskCreator::User(user.id.clone()),
+                    delivery_target: "local_worktree".into(),
+                    delivery_intent: serde_json::from_value(json!({"repository":"owner/repo","headBranch":"task-schema","baseBranch":"main","baselineSha":"head","pullRequestNumber":null})).unwrap(),
+                    root_profile: serde_json::from_value(json!({"profileId":"profile_root","provider":"codex","model":"gpt-6-sol","reasoningLevel":"medium","serviceTier":"default"})).unwrap(),
+                    worker_profile: serde_json::from_value(json!({"profileId":"profile_worker","provider":"codex","model":"gpt-6-sol","reasoningLevel":"medium","serviceTier":"default"})).unwrap(),
+                    advisor_profiles: serde_json::from_value(json!({})).unwrap(),
+                    issue: None,
+                    start_queued: true,
+                    copied_from_task_id: None,
+                    depends_on: vec![],
+                    pull_request_dependencies: vec![],
+                    workflow,
+                },
+                now,
+            )
+            .unwrap()
+            .task;
+            database
+                .connection()
+                .execute(
+                    "UPDATE suplex_task_controls SET workflow = ?1 WHERE task_id = ?2",
+                    rusqlite::params![workflow, &task.id],
+                )
+                .unwrap();
+            let root = root_session_store::reserve_root(&mut database, &task.id, now).unwrap();
+            RootBridgeServer {
+                root: RootIdentity {
+                    task_id: task.id,
+                    session_id: root.id,
+                    generation: root.generation,
+                },
+                database_path: database_path.clone(),
+                artifact_root: directory.clone(),
+            }
+        };
+
+        let refine_server = make_task(Workflow::RefinePullRequest, "refine");
+        let direct_server = make_task(Workflow::DirectBuild, "direct");
+
+        // Verify get_tool for both workflows.
+        let refine_tool = refine_server.get_tool("suplex_root").unwrap();
+        assert_eq!(
+            refine_tool.input_schema["properties"]["mode"]["enum"],
+            json!(["planned"])
+        );
+        assert_eq!(
+            refine_tool.input_schema["properties"]["role"]["enum"],
+            json!(["rater"])
+        );
+        assert!(
+            refine_tool.input_schema["properties"]
+                .get("brief")
+                .is_none()
+        );
+
+        let direct_tool = direct_server.get_tool("suplex_root").unwrap();
+        assert_eq!(
+            direct_tool.input_schema["properties"]["mode"]["enum"],
+            json!(["planned", "direct"])
+        );
+        assert!(direct_tool.input_schema["properties"].get("role").is_none());
+
+        // Verify list_tools over MCP stdio transport returns the workflow-tailored schema.
+        let list_via_mcp = |server_handler: RootBridgeServer| async move {
+            let (client, server) = tokio::io::duplex(32_768);
+            let (server_reader, server_writer) = tokio::io::split(server);
+            let task = tokio::spawn(async move {
+                rmcp::service::serve_directly(server_handler, (server_reader, server_writer), None)
+                    .waiting()
+                    .await
+                    .unwrap();
+            });
+            let (reader, mut writer) = tokio::io::split(client);
+            let mut reader = BufReader::new(reader);
+            async fn exchange(
+                writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+                reader: &mut BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+                request: Value,
+            ) -> Value {
+                writer
+                    .write_all(request.to_string().as_bytes())
+                    .await
+                    .unwrap();
+                writer.write_all(b"\n").await.unwrap();
+                let mut line = String::new();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    reader.read_line(&mut line),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                serde_json::from_str(&line).unwrap()
+            }
+            let _ = exchange(
+                &mut writer,
+                &mut reader,
+                json!({
+                    "jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                        "protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"probe","version":"1"}
+                    }
+                }),
+            )
+            .await;
+            writer
+                .write_all(
+                    json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+                        .to_string()
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            writer.write_all(b"\n").await.unwrap();
+            let listed = exchange(
+                &mut writer,
+                &mut reader,
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+            )
+            .await;
+            drop(writer);
+            drop(reader);
+            task.await.unwrap();
+            listed["result"]["tools"][0]["inputSchema"].clone()
+        };
+
+        let listed_refine = list_via_mcp(refine_server).await;
+        assert_eq!(
+            listed_refine["properties"]["mode"]["enum"],
+            json!(["planned"])
+        );
+        assert_eq!(
+            listed_refine["properties"]["role"]["enum"],
+            json!(["rater"])
+        );
+
+        let listed_direct = list_via_mcp(direct_server).await;
+        assert_eq!(
+            listed_direct["properties"]["mode"]["enum"],
+            json!(["planned", "direct"])
+        );
+        assert!(listed_direct["properties"].get("role").is_none());
+
+        // Fallback to full unscoped schema when DB is unavailable.
+        let missing_db_server = RootBridgeServer {
+            root: RootIdentity {
+                task_id: "task_missing".into(),
+                session_id: "session_missing".into(),
+                generation: 1,
+            },
+            database_path: directory.join("nonexistent.sqlite"),
+            artifact_root: directory.clone(),
+        };
+        let fallback_tool = missing_db_server.get_tool("suplex_root").unwrap();
+        assert_eq!(
+            fallback_tool.input_schema["properties"]["mode"]["enum"],
+            json!(["planned", "direct"])
+        );
+        assert_eq!(
+            fallback_tool.input_schema["properties"]["role"]["enum"],
+            json!(["reviewer", "planner_a", "planner_b", "rater"])
+        );
+
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

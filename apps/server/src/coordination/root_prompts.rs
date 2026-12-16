@@ -1429,4 +1429,34 @@ mod tests {
             ));
         }
     }
+
+    #[test]
+    fn coordinator_prompts_keep_file_and_search_tools_inside_task_worktree() {
+        let context = json!({"configuration":{"visualEvidence":"off"},"images":[]});
+        for workflow in [
+            Workflow::Standard,
+            Workflow::DirectBuild,
+            Workflow::IndependentReview,
+            Workflow::CompetingPlans,
+            Workflow::RefinePullRequest,
+            Workflow::ApproveThenBuild,
+        ] {
+            let mut control = TaskControlRow::fixture();
+            control.workflow = workflow;
+            let prompt = initial_coordinator_prompt(&control, &context, &[]);
+            assert!(
+                prompt.contains("Read, Glob, Grep"),
+                "workflow {workflow:?} prompt missing tool list"
+            );
+            assert!(
+                prompt.contains("task_<id>/"),
+                "workflow {workflow:?} prompt missing worktree path boundary"
+            );
+            assert!(
+                prompt.contains("shared repos/ directory")
+                    && prompt.contains("parent worktrees/ directory"),
+                "workflow {workflow:?} prompt missing forbidden parent/shared directories"
+            );
+        }
+    }
 }

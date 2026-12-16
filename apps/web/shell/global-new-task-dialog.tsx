@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { withCompany } from "../lib/api.js";
+import { taskPath, withCompany } from "../lib/api.js";
 import { navigate } from "./navigation-state.js";
 import type { NewTaskDraft } from "../features/tasks/lib/duplicate-task-prefill.js";
 import { useOptionalCompanyContext } from "./company-context.js";
@@ -69,6 +69,6 @@ export function GlobalNewTaskDialog() {
   if (!company) return null;
   return <NewTaskDialog key={company.id} open={open} onOpenChange={value => { setOpen(value); if (!value) setDraft(undefined); }} companyId={company.id} initialDraft={draft} onCreated={task => {
     setOpen(false); setDraft(undefined);
-    navigate(withCompany(`/tasks/${task.id}`, task.companyId));
+    navigate(taskPath(task));
   }} />;
 }

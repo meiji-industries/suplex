@@ -361,4 +361,128 @@ mod tests {
         drop(state);
         fs::remove_dir_all(directory).unwrap();
     }
+
+    #[tokio::test]
+    async fn socket_and_http_lists_push_latest_rater_rating_updates_and_omit_workflow_state() {
+        let (directory, path, database, task_id) = fixture();
+        database
+            .connection()
+            .execute(
+                "UPDATE suplex_task_controls SET workflow = 'refine_pull_request' WHERE task_id = ?1",
+                [&task_id],
+            )
+            .unwrap();
+        let (state, address, server) = serve(database).await;
+        let origin = format!("http://{address}");
+        let (status, mut client) = connect(address, SYNC, &origin, "").await;
+        assert_eq!(status, "HTTP/1.1 101");
+
+        let snapshot = client.json().await;
+        assert_eq!(snapshot["type"], "snapshot");
+        assert!(snapshot["tasks"][0].get("latestRating").is_none());
+        assert!(snapshot["tasks"][0].get("workflowState").is_none());
+        assert_eq!(
+            snapshot["tasks"],
+            rest(address, "/api/companies/company_media/tasks").await["tasks"]
+        );
+        assert_eq!(snapshot["tasks"], rest(address, "/api/tasks").await["tasks"]);
+
+        // Drain the initial costs frame if it arrived separately from the snapshot.
+        if snapshot.get("costs").is_none() {
+            let costs = client.json().await;
+            assert_eq!(costs["type"], "changes");
+            assert!(costs.get("costs").is_some());
+        }
+
+        let sha = "a".repeat(40);
+        let review = |turn_id: &str, result: Value| {
+            json!({
+                "sessionId": "session_rater",
+                "turnId": turn_id,
+                "role": "rater",
+                "range": { "baseSha": sha, "headSha": sha, "files": ["src/a.ts"], "commits": [sha] },
+                "result": result,
+                "invalidReason": if result.is_null() { json!("malformed") } else { Value::Null },
+                "recordedAt": "2026-09-25T00:00:00.000Z"
+            })
+        };
+        let state_json = |reviews: Vec<Value>| {
+            json!({
+                "version": 1,
+                "reviews": reviews,
+                "acceptedDelivery": null,
+                "deliveryWait": null,
+                "completion": null,
+                "toolOwner": null
+            })
+            .to_string()
+        };
+        let rater_result = |rating: u8, findings: Vec<&str>| {
+            json!({
+                "role": "rater",
+                "rating": rating,
+                "blockingFindings": findings,
+                "verification": "passed",
+                "verificationSummary": "Checks passed.",
+                "summary": "Reviewed."
+            })
+        };
+
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.busy_timeout(Duration::from_secs(5)).unwrap();
+
+        let round_one = review("turn_1", rater_result(6, vec!["Repair the issue."]));
+        other
+            .execute(
+                "UPDATE suplex_task_controls SET workflow_state_json = ?1 WHERE task_id = ?2",
+                rusqlite::params![state_json(vec![round_one.clone()]), task_id],
+            )
+            .unwrap();
+        let changes = client.json().await;
+        assert_eq!(changes["type"], "changes");
+        assert_eq!(changes["tasks"][0]["id"], task_id);
+        assert_eq!(changes["tasks"][0]["latestRating"], 6);
+        assert!(changes["tasks"][0].get("workflowState").is_none());
+        assert_eq!(
+            changes["tasks"],
+            rest(address, "/api/companies/company_media/tasks").await["tasks"]
+        );
+        assert_eq!(changes["tasks"], rest(address, "/api/tasks").await["tasks"]);
+
+        let round_two = review("turn_2", rater_result(9, vec![]));
+        other
+            .execute(
+                "UPDATE suplex_task_controls SET workflow_state_json = ?1 WHERE task_id = ?2",
+                rusqlite::params![state_json(vec![round_one.clone(), round_two.clone()]), task_id],
+            )
+            .unwrap();
+        let changes = client.json().await;
+        assert_eq!(changes["type"], "changes");
+        assert_eq!(changes["tasks"][0]["latestRating"], 9);
+        assert_eq!(
+            changes["tasks"],
+            rest(address, "/api/companies/company_media/tasks").await["tasks"]
+        );
+
+        let round_three = review("turn_3", Value::Null);
+        other
+            .execute(
+                "UPDATE suplex_task_controls SET workflow_state_json = ?1 WHERE task_id = ?2",
+                rusqlite::params![state_json(vec![round_one, round_two, round_three]), task_id],
+            )
+            .unwrap();
+        let changes = client.json().await;
+        assert_eq!(changes["type"], "changes");
+        assert!(changes["tasks"][0].get("latestRating").is_none());
+        assert_eq!(
+            changes["tasks"],
+            rest(address, "/api/companies/company_media/tasks").await["tasks"]
+        );
+
+        state.shutdown_history();
+        assert_eq!(close_code(&mut client).await, 1012);
+        server.abort();
+        drop(state);
+        fs::remove_dir_all(directory).unwrap();
+    }
 }

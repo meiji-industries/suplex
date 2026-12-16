@@ -372,6 +372,21 @@ pub fn set_company_issue_code(
             )
             .into());
         }
+        if let Some(code) = issue_code.as_deref() {
+            let in_use: bool = database.connection().query_row(
+                "SELECT EXISTS(SELECT 1 FROM suplex_companies WHERE id <> ?1 AND upper(issue_code) = ?2)",
+                params![company_id, code],
+                |row| row.get(0),
+            )?;
+            if in_use {
+                return Err(IdentityError::auth(
+                    "Issue code is already in use",
+                    409,
+                    "company_issue_code_in_use",
+                )
+                .into());
+            }
+        }
         database.connection().execute(
             "UPDATE suplex_companies SET issue_code = ?2 WHERE id = ?1",
             params![company_id, issue_code],
@@ -911,6 +926,46 @@ mod tests {
             r#"{"previousIssueCode":"","newIssueCode":"AD4M"}"#
         );
         drop(statement);
+        drop(database);
+        let _ = std::fs::remove_file(&filename);
+        let _ = std::fs::remove_file(filename.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(filename.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn set_company_issue_code_rejects_duplicates_case_insensitively() {
+        let filename = std::env::temp_dir().join(format!(
+            "{}.sqlite",
+            random_hex_id("suplex_company_issue_code_unique").unwrap()
+        ));
+        let mut database = SuplexDatabase::open(&filename, OpenMode::Migrate).unwrap();
+        crate::billing::tests::grant_team(&database);
+        let now = DateTime::parse_from_rfc3339("2026-09-24T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let admin = auth::development_sign_in(&mut database, now).unwrap().user;
+        let first = create_company(&mut database, &admin.id, "Acme", now).unwrap();
+        let second = create_company(&mut database, &admin.id, "Beta", now).unwrap();
+        assert_eq!(
+            set_company_issue_code(&mut database, &admin.id, &first.id, Some("acme"), now)
+                .unwrap()
+                .issue_code
+                .as_deref(),
+            Some("ACME")
+        );
+        let duplicate =
+            set_company_issue_code(&mut database, &admin.id, &second.id, Some("AcMe"), now)
+                .unwrap_err();
+        let identity_error = duplicate.downcast_ref::<IdentityError>().unwrap();
+        assert_eq!(identity_error.status(), 409);
+        assert_eq!(identity_error.code(), "company_issue_code_in_use");
+        assert_eq!(
+            set_company_issue_code(&mut database, &admin.id, &second.id, Some("BETA"), now)
+                .unwrap()
+                .issue_code
+                .as_deref(),
+            Some("BETA")
+        );
         drop(database);
         let _ = std::fs::remove_file(&filename);
         let _ = std::fs::remove_file(filename.with_extension("sqlite-wal"));

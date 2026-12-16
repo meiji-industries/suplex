@@ -58,7 +58,11 @@ export function useTaskListUrl(filters: TaskListFilters, onList: boolean): void 
 export function taskListReturnHref(fallback: string): string {
   try {
     const saved = window.sessionStorage.getItem(RETURN_KEY);
-    if (saved && isListPath(saved)) return saved;
+    if (saved && isListPath(saved)) {
+      const url = new URL(saved, window.location.origin);
+      url.searchParams.delete("company");
+      return `${url.pathname}${url.search}${url.hash}`;
+    }
   } catch { /* Browser storage can be disabled. */ }
   return fallback;
 }

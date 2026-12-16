@@ -7,22 +7,39 @@ import { getTask, readTaskActivity, readTaskDiff, readTaskDiffSummary, readTaskE
 
 export const taskObservationKey = (userId: string | undefined, companyId: string | undefined, taskId: string) => ["task-observation", userId, companyId, taskId] as const;
 
-/** The task of the open page. The sync socket pushes its changes, and command responses write it through `updateTaskCache`. */
-export function useTask(taskId: string | undefined) {
-  const { user, currentCompany } = useCompanyContext();
+/** The task of the open page. Accepts a canonical task id or an issue key; syncs the active company when opening a task from another visible company. */
+export function useTask(taskRef: string | undefined) {
+  const { user, currentCompany, syncCompany } = useCompanyContext();
+  const client = useQueryClient();
   const companyId = currentCompany?.id;
-  useSyncWatch([], taskId ?? null);
-  return useQuery({
-    queryKey: [...taskObservationKey(user?.id, companyId, taskId ?? ""), "task"],
-    queryFn: taskId && companyId ? async ({ signal }) => {
-      const task = await getTask(taskId, signal);
-      if (task.companyId !== companyId) throw new Error("This task is not in the selected company");
+  const query = useQuery({
+    queryKey: [...taskObservationKey(user?.id, companyId, taskRef ?? ""), "task"],
+    queryFn: taskRef && companyId ? async ({ signal }) => {
+      const task = await getTask(taskRef, signal);
+      if (signal.aborted) return task;
+      const switched = task.companyId !== companyId;
+      if (switched && !syncCompany?.(task.companyId)) {
+        throw new Error("This task is not in the selected company");
+      }
+      if (user?.id) {
+        const merge = (current: Task | undefined) => current && current.updatedAt > task.updatedAt ? current : task;
+        // Seed sibling cache keys (e.g. canonical id & issueKey, or the synced company's cache)
+        // without overwriting a newer pushed value on the current query key.
+        const seed = (ref: string) => {
+          if (!switched && ref === taskRef) return;
+          client.setQueryData<Task>([...taskObservationKey(user.id, task.companyId, ref), "task"], merge);
+        };
+        seed(task.id);
+        if (task.issueKey) seed(task.issueKey);
+      }
       return task;
     } : skipToken,
     enabled: Boolean(user),
     retry: false,
     ...syncedPolling(useSyncLive()),
   });
+  useSyncWatch([], query.data?.id ?? taskRef ?? null);
+  return query;
 }
 
 function activityOptions(userId: string | undefined, companyId: string | undefined, taskId: string) {

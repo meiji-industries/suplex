@@ -6,6 +6,7 @@ import { ReviewerResultSchema, RaterResultSchema, REPAIR_RATING_TARGET } from ".
 import { formatTurnDuration, type TaskActivity } from "./task-work.js";
 import { Badge } from "../../components/ui/badge.js";
 import { Button } from "../../components/ui/button.js";
+import { RatingBadge } from "./rating-badge.js";
 import { Markdown } from "../../components/app/markdown.js";
 import { CheckCircle2, ChevronRight, FileText, Gauge, XCircle, type LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
@@ -121,7 +122,7 @@ export function WorkflowHistory({ task, activity }: { task: Task; activity: Task
         const report = reportText(activity, record.turnId);
         return <li key={record.turnId} className="min-w-0" data-review-round={record.role}>
           <HistoryRow title={`${ADVISOR_LABELS[record.role]} round ${round}`} icon={!result ? XCircle : result.role === "rater" ? Gauge : result.approved ? CheckCircle2 : XCircle}
-            badge={<Badge variant={result ? "secondary" : "destructive"}>{resultLabel(result)}</Badge>}
+            badge={result?.role === "rater" ? <RatingBadge rating={result.rating} /> : <Badge variant={result ? "secondary" : "destructive"}>{resultLabel(result)}</Badge>}
             timestamp={<HistoryTime value={record.recordedAt} turn={activity.turns.find(turn => turn.id === record.turnId)} />}
             findings={result && result.blockingFindings.length > 0 ? <Badge variant="destructive">{result.blockingFindings.length} blocking {result.blockingFindings.length === 1 ? "finding" : "findings"}</Badge>
               : result && (result.role === "rater" ? result.rating >= REPAIR_RATING_TARGET : result.approved) ? <Badge variant="green">Passed</Badge> : null}>

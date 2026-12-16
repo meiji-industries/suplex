@@ -604,7 +604,7 @@ fn tool_for_workflow(workflow: Option<Workflow>) -> Tool {
                 "toolId":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]*$"},
                 "field":{"type":"string","enum":["input","output","error"],"description":"Selected-tool field. Defaults to output. Valid only with toolId."},
                 "position":{"type":"string","enum":["head","tail"],"description":"Selected-tool position. Defaults to tail; head supports continuation cursors. Valid only with toolId."},
-                "cursor":{"type":"string","pattern":"^(index|field):[0-9]+$"},
+                "cursor":{"type":"string","pattern":"^(index|field):[0-9]+$","description":"Pagination cursor from a previous read_worker_evidence nextCursor response for the same turnId (and toolId for field cursors). Omit cursor on the first call."},
                 "maxCharacters":{"type":"integer","minimum":1000,"maximum":20000,"description":"Maximum evidence characters; defaults to 12000."},
                 "plan":{"type":"string","minLength":1,"description":plan_description},
                 "acceptanceCriteria":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}},
@@ -979,6 +979,11 @@ mod tests {
             schema["properties"]["role"]["enum"],
             json!(["reviewer", "planner_a", "planner_b", "rater"])
         );
+        let cursor_desc = schema["properties"]["cursor"]["description"]
+            .as_str()
+            .expect("cursor description");
+        assert!(cursor_desc.contains("nextCursor"));
+        assert!(cursor_desc.contains("Omit cursor"));
         assert!(
             parse_call(
                 json!({"kind":"request_delivery"})

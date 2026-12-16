@@ -180,7 +180,10 @@ async fn register(
     })
     .await;
     let response = match result {
-        Ok(Ok(url)) => Redirect::to(&url).into_response(),
+        Ok(Ok(url)) => {
+            state.read_cache.invalidate_company(&company);
+            Redirect::to(&url).into_response()
+        }
         _ => Redirect::to(&settings_url(&company, "error")).into_response(),
     };
     respond(response, cookies)
@@ -202,6 +205,9 @@ async fn install(
     };
     #[cfg(not(test))]
     let connected = app.connect(&user, Some(challenge)).await.is_ok();
+    if connected {
+        state.read_cache.invalidate_company(&company);
+    }
     let result = if connected { "connected" } else { "error" };
     respond(
         Redirect::to(&settings_url(&company, result)).into_response(),
@@ -225,6 +231,9 @@ async fn verify(
     };
     #[cfg(not(test))]
     let connect_result = app.connect(&user, None).await;
+    if connect_result.is_ok() {
+        state.read_cache.invalidate_company(&company);
+    }
     let response = match connect_result.and_then(|()| {
         app.status(&user)
             .map_err(|_| SetupError::Unavailable("Suplex could not read GitHub App status."))
@@ -250,7 +259,10 @@ async fn cancel(
     };
     let response = app.cancel(&user).await.map_or_else(
         |_| setup_error(),
-        |()| StatusCode::NO_CONTENT.into_response(),
+        |()| {
+            state.read_cache.invalidate_company(&company);
+            StatusCode::NO_CONTENT.into_response()
+        },
     );
     respond(response, cookies)
 }
@@ -266,7 +278,10 @@ async fn disconnect(
     };
     let response = app.disconnect().await.map_or_else(
         |_| setup_error(),
-        |()| StatusCode::NO_CONTENT.into_response(),
+        |()| {
+            state.read_cache.invalidate_company(&company);
+            StatusCode::NO_CONTENT.into_response()
+        },
     );
     respond(response, cookies)
 }

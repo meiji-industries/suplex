@@ -66,7 +66,7 @@ test("renders optional recommended GitHub App row without counting it as a requi
   expect(container.textContent).toContain("4 of 4 steps complete");
   expect(container.textContent).toContain("Recommended");
   expect(container.textContent).toContain("Optional");
-  const link = container.querySelector<HTMLAnchorElement>('a[href="/companies/company-1/settings?company=company-1#github-app"]');
+  const link = container.querySelector<HTMLAnchorElement>('a[href="/companies/company-1/settings#github-app"]');
   expect(link?.textContent).toBe("Add GitHub App");
 });
 
@@ -83,7 +83,7 @@ test("reflects pending and connected GitHub App states and links to Workspace se
   await act(async () => root!.render(<OnboardingSettingsView />));
 
   expect(container.textContent).toContain("Setup started");
-  expect(container.querySelector<HTMLAnchorElement>('a[href="/companies/company-1/settings?company=company-1#github-app"]')?.textContent)
+  expect(container.querySelector<HTMLAnchorElement>('a[href="/companies/company-1/settings#github-app"]')?.textContent)
     .toBe("Continue setup");
 
   appApi.readCompanyGithubApp.mockResolvedValue({
@@ -96,7 +96,7 @@ test("reflects pending and connected GitHub App states and links to Workspace se
   const freshRoot = createRoot(fresh);
   await act(async () => freshRoot.render(<OnboardingSettingsView />));
   expect(fresh.textContent).toContain("Connected to acme-org.");
-  expect(fresh.querySelector<HTMLAnchorElement>('a[href="/companies/company-1/settings?company=company-1#github-app"]')?.textContent)
+  expect(fresh.querySelector<HTMLAnchorElement>('a[href="/companies/company-1/settings#github-app"]')?.textContent)
     .toBe("Open Workspace");
   await act(async () => freshRoot.unmount());
 });

@@ -3,7 +3,7 @@ import { useId } from "react";
 import { CheckCircle2, CircleDashed, CircleDotDashed, CircleHelp, CircleSlash, Clock } from "lucide-react";
 import type { PullRequestReference, TaskControlStatus } from "../../contracts/task-control.js";
 import { Badge } from "../../components/ui/badge.js";
-import { withCompany } from "../../lib/api.js";
+import { taskPath } from "../../lib/api.js";
 
 export const taskStatusLabels = { backlog: "Backlog", queued: "Queued", active: "Active", waiting_human: "Answer necessary", cancelled: "Cancelled", delivered: "Delivered" } satisfies Record<TaskControlStatus, string>;
 /** Bubble tone for each status. The icon colors below use the same palette. */
@@ -58,6 +58,6 @@ export function blockedByLabel(blockedBy: ReadonlyArray<BlockedByLabelInput>): s
 }
 
 /** Status icon beside a task title, linking to the task. */
-export function TaskTitleLink({ task, companyId, className = "" }: { task: { id: string; title: string; status: TaskControlStatus; pullRequest?: PullRequestReference | null }; companyId: string; className?: string }) {
-  return <a className={`flex min-w-0 items-center gap-1.5 underline-offset-2 hover:underline ${className}`} href={withCompany(`/tasks/${task.id}`, companyId)} title={`${task.title} · ${taskStatusLabel(task)}`}><TaskStatusIcon status={task.status} pullRequestState={task.pullRequest?.state} /><span className="truncate">{task.title}</span></a>;
+export function TaskTitleLink({ task, className = "" }: { task: { id: string; issueKey?: string | null | undefined; title: string; status: TaskControlStatus; pullRequest?: PullRequestReference | null }; companyId?: string; className?: string }) {
+  return <a className={`flex min-w-0 items-center gap-1.5 underline-offset-2 hover:underline ${className}`} href={taskPath(task)} title={`${task.title} · ${taskStatusLabel(task)}`}><TaskStatusIcon status={task.status} pullRequestState={task.pullRequest?.state} /><span className="truncate">{task.title}</span></a>;
 }

@@ -3,6 +3,7 @@ import type { PostHog } from "posthog-js";
 import type { TelemetryResponse } from "../contracts/generated/TelemetryResponse.js";
 import { getTelemetry, telemetryRefreshKey } from "./telemetry-api.js";
 import { registerApiFailureCapture } from "../lib/analytics-capture.js";
+import { isAuthSuspended, subscribeAuthState } from "../lib/auth-session.js";
 import { parseStack } from "./exception-frames.js";
 
 export type BrowserAnalyticsContext = {
@@ -222,6 +223,10 @@ export async function applyTelemetry(response: TelemetryResponse): Promise<void>
 }
 
 export async function refreshBrowserAnalytics(): Promise<void> {
+  if (isAuthSuspended()) {
+    disableCapture();
+    return;
+  }
   try { await applyTelemetry(await getTelemetry()); } catch { disableCapture(); }
 }
 
@@ -304,7 +309,21 @@ export function installBrowserAnalytics(): () => void {
   if (installed) return () => undefined;
   installed = true;
   registerApiFailureCapture(captureApiFailure);
-  const refresh = (): void => { void refreshBrowserAnalytics(); };
+  const refresh = (): void => {
+    if (isAuthSuspended()) return;
+    void refreshBrowserAnalytics();
+  };
+  const startTimer = (): void => {
+    if (refreshTimer === undefined && !isAuthSuspended()) {
+      refreshTimer = window.setInterval(refresh, 30_000);
+    }
+  };
+  const stopTimer = (): void => {
+    if (refreshTimer !== undefined) {
+      window.clearInterval(refreshTimer);
+      refreshTimer = undefined;
+    }
+  };
   const storage = (event: StorageEvent): void => { if (event.key === telemetryRefreshKey) refresh(); };
   const visible = (): void => { if (document.visibilityState === "visible") refresh(); };
   const error = (event: ErrorEvent): void => captureBrowserException(event.error ?? event.message, { line: event.lineno, column: event.colno, mechanism: "onerror" });
@@ -317,10 +336,23 @@ export function installBrowserAnalytics(): () => void {
   window.addEventListener("error", error);
   window.addEventListener("unhandledrejection", rejection);
   document.addEventListener("visibilitychange", visible);
-  refreshTimer = window.setInterval(refresh, 30_000);
-  refresh();
+  const unsubscribeAuth = subscribeAuthState(() => {
+    if (!installed) return;
+    if (isAuthSuspended()) {
+      stopTimer();
+      disableCapture();
+    } else {
+      startTimer();
+      refresh();
+    }
+  });
+  if (!isAuthSuspended()) {
+    startTimer();
+    refresh();
+  }
   return () => {
     installed = false;
+    unsubscribeAuth();
     registerApiFailureCapture(undefined);
     window.removeEventListener("suplex:telemetry-change", refresh);
     window.removeEventListener("suplex:navigate", routeChanged);
@@ -330,8 +362,7 @@ export function installBrowserAnalytics(): () => void {
     window.removeEventListener("error", error);
     window.removeEventListener("unhandledrejection", rejection);
     document.removeEventListener("visibilitychange", visible);
-    if (refreshTimer !== undefined) window.clearInterval(refreshTimer);
-    refreshTimer = undefined;
+    stopTimer();
     disableCapture();
   };
 }

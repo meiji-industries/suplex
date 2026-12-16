@@ -1,4 +1,5 @@
 import type { HealthSnapshot } from "../contracts/health.js";
+import { isAuthSuspended } from "./auth-session.js";
 
 export type HealthFreshness = "checking" | "current" | "stale";
 export type HealthContextSelector = { projectId: string } | { profileIds: readonly string[] } | undefined;
@@ -95,9 +96,9 @@ export function createHealthRefresher(options: HealthRefresherOptions): HealthRe
       watchers += 1;
       return () => { watchers = Math.max(0, watchers - 1); };
     },
-    notifyVisible: () => { if (watchers > 0) void refresh(currentContext); },
+    notifyVisible: () => { if (!isAuthSuspended() && watchers > 0) void refresh(currentContext); },
     startPolling: (isVisible) => {
-      const timer = setInterval(() => { if (isVisible()) void refresh(currentContext, false); }, 60_000);
+      const timer = setInterval(() => { if (!isAuthSuspended() && isVisible()) void refresh(currentContext, false); }, 60_000);
       return () => clearInterval(timer);
     },
   };

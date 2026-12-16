@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { z } from "zod";
 import { TaskChecksResponseSchema } from "../../../contracts/task-responses.js";
 import { readJsonUnchecked } from "../../../lib/api.js";
+import { isAuthSuspended, subscribeAuthState } from "../../../lib/auth-session.js";
 
 export type TaskChecks = z.infer<typeof TaskChecksResponseSchema>;
 export type CheckRun = TaskChecks["runs"][number];
@@ -81,9 +82,16 @@ class ChecksPoll {
   private refreshKey: unknown;
   private revision = 0;
 
+  private readonly unsubscribeAuth: () => void;
+
   constructor(private readonly taskId: string, refreshKey: unknown) {
     this.refreshKey = refreshKey;
     document.addEventListener("visibilitychange", this.onVisibilityChange);
+    this.unsubscribeAuth = subscribeAuthState(() => {
+      if (this.disposed) return;
+      if (isAuthSuspended()) clearTimeout(this.timer);
+      else if (document.visibilityState === "visible") this.load();
+    });
   }
 
   subscribe(listener: (value: ChecksObservation, key: unknown) => void): () => void {
@@ -95,6 +103,7 @@ class ChecksPoll {
       if (this.subscribers.size !== 0) return;
       this.disposed = true;
       clearTimeout(this.timer);
+      this.unsubscribeAuth();
       document.removeEventListener("visibilitychange", this.onVisibilityChange);
       polls.delete(this.taskId);
     };
@@ -109,12 +118,12 @@ class ChecksPoll {
   }
 
   private readonly onVisibilityChange = () => {
-    if (document.visibilityState === "visible") this.load();
+    if (document.visibilityState === "visible" && !isAuthSuspended()) this.load();
     else clearTimeout(this.timer);
   };
 
   private load(): void {
-    if (this.disposed || document.visibilityState === "hidden") return;
+    if (this.disposed || isAuthSuspended() || document.visibilityState === "hidden") return;
     if (this.reading) { this.invalidated = true; return; }
     clearTimeout(this.timer);
     this.reading = true;
@@ -128,7 +137,7 @@ class ChecksPoll {
         if (!this.disposed && revision === this.revision) this.publish({ checks: this.observation.checks, error: cause instanceof Error ? cause.message : "Checks are not available" });
       } finally {
         this.reading = false;
-        if (this.disposed || document.visibilityState === "hidden") return;
+        if (this.disposed || isAuthSuspended() || document.visibilityState === "hidden") return;
         if (this.invalidated) {
           this.invalidated = false;
           this.load();

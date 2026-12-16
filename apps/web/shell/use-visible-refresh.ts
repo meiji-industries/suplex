@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { useAuthSuspended } from "../lib/auth-session.js";
 
 /**
  * Calls `read` every `intervalMs` while the document is visible, and again
@@ -6,11 +7,13 @@ import { useEffect, useRef } from "react";
  * visibility read comes at most once in `minGapMs` after the last read.
  */
 export function useVisibleRefresh(read: () => void, intervalMs: number, { enabled = true, minGapMs = 0 }: { enabled?: boolean; minGapMs?: number } = {}): void {
+  const authSuspended = useAuthSuspended();
+  const active = enabled && !authSuspended;
   const latest = useRef(read);
   useEffect(() => { latest.current = read; }, [read]);
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!active) return;
     let last = Date.now();
     const run = (throttled: boolean): void => {
       if (document.visibilityState === "hidden") return;
@@ -29,5 +32,5 @@ export function useVisibleRefresh(read: () => void, intervalMs: number, { enable
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [enabled, intervalMs, minGapMs]);
+  }, [active, intervalMs, minGapMs]);
 }

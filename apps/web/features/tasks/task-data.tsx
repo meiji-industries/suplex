@@ -9,6 +9,7 @@ import type { Task } from "../../contracts/tasks.js";
 import type { TaskListTask } from "../../contracts/task-responses.js";
 import { TaskAgentsBatchResponseSchema } from "../../contracts/task-responses.js";
 import { readJsonUnchecked } from "../../lib/api.js";
+import { useAuthSuspended } from "../../lib/auth-session.js";
 import { useCompanyContext } from "../../shell/company-context.js";
 import { SyncLiveContext, SyncWatchContext, syncedPolling, useSyncLive, useSyncWatch } from "../../shell/sync.js";
 import { archivedMovesKey, movesKey } from "../moves/lib/move-runs.js";
@@ -48,10 +49,11 @@ function shareTaskRows(previous: unknown, next: unknown): unknown {
 
 export function TaskDataProvider({ children }: { children: ReactNode }) {
   const { user, currentCompany } = useCompanyContext();
+  const authSuspended = useAuthSuspended();
   const client = useQueryClient();
   const userId = user?.id;
   const companyId = currentCompany?.id;
-  const enabled = Boolean(user && companyId && showRecentTasks(window.location.pathname));
+  const enabled = Boolean(!authSuspended && user && companyId && showRecentTasks(window.location.pathname));
   // The server pushes task and move changes while the sync socket is open. Without it, the lists poll.
   const [live, setLive] = useState(false);
   // Components declare the task agents and the open task they show. One watch frame follows a burst of renders.
@@ -135,7 +137,7 @@ export function TaskDataProvider({ children }: { children: ReactNode }) {
   const costsQuery = useQuery({
     queryKey: taskCostsKey(user?.id, companyId),
     queryFn: companyId ? ({ signal }) => readTaskCosts(companyId, signal) : skipToken,
-    enabled: Boolean(user && companyId && /^\/(?:(?:tasks|board)(?:\/|$)|(?:timeline|analytics|setup)$)/.test(window.location.pathname)),
+    enabled: Boolean(!authSuspended && user && companyId && /^\/(?:(?:tasks|board)(?:\/|$)|(?:timeline|analytics|setup)$)/.test(window.location.pathname)),
     ...syncedPolling(live, 30_000),
   });
   const costs = useMemo(() => ({
@@ -157,7 +159,7 @@ export function useTaskCosts(companyId: string | undefined) {
 }
 
 /** One batch read of task agents. The sync frame fills every batch that holds a pushed task. */
-function taskAgentsQuery(userId: string | undefined, companyId: string | undefined, ids: string[], live: boolean) {
+function taskAgentsQuery(userId: string | undefined, companyId: string | undefined, ids: string[], live: boolean, authSuspended: boolean) {
   return queryOptions({
     queryKey: ["task-agents", userId, companyId, ids],
     queryFn: companyId ? async ({ signal }) => TaskAgentsBatchResponseSchema.parse(await readJsonUnchecked(
@@ -165,7 +167,7 @@ function taskAgentsQuery(userId: string | undefined, companyId: string | undefin
     )).tasks : skipToken,
     placeholderData: (previous, previousQuery) =>
       previousQuery?.queryKey[1] === userId && previousQuery?.queryKey[2] === companyId ? previous : undefined,
-    enabled: Boolean(userId && companyId && ids.length),
+    enabled: Boolean(!authSuspended && userId && companyId && ids.length),
     ...syncedPolling(live),
   });
 }
@@ -174,9 +176,10 @@ type TaskAgentsBatch = z.infer<typeof TaskAgentsBatchResponseSchema>["tasks"];
 
 export function useTaskAgents(taskIds: string[]) {
   const { user, currentCompany } = useCompanyContext();
+  const authSuspended = useAuthSuspended();
   const ids = [...new Set(taskIds)].sort();
   useSyncWatch(ids, null);
-  return useQuery(taskAgentsQuery(user?.id, currentCompany?.id, ids, useSyncLive()));
+  return useQuery(taskAgentsQuery(user?.id, currentCompany?.id, ids, useSyncLive(), authSuspended));
 }
 
 /** The sync socket reads agents for at most this many watched tasks. */
@@ -191,12 +194,13 @@ const noHealth = new Map<string, TaskHealth>();
  */
 export function useTaskHealth(taskIds: string[]): ReadonlyMap<string, TaskHealth> {
   const { user, currentCompany } = useCompanyContext();
+  const authSuspended = useAuthSuspended();
   const ids = [...new Set(taskIds)].sort().slice(0, WATCH_LIMIT);
   useSyncWatch(ids, null);
   const live = useSyncLive();
   const batches = [];
   for (let index = 0; index < ids.length; index += BATCH_LIMIT) batches.push(ids.slice(index, index + BATCH_LIMIT));
-  return useQueries({ queries: batches.map(batch => taskAgentsQuery(user?.id, currentCompany?.id, batch, live)), combine: healthByTask });
+  return useQueries({ queries: batches.map(batch => taskAgentsQuery(user?.id, currentCompany?.id, batch, live, authSuspended)), combine: healthByTask });
 }
 
 /** Stable, so the map changes only when a batch changes. */

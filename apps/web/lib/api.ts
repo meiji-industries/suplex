@@ -2,6 +2,7 @@ import { toast } from "sonner";
 import type { AuthUserResponse, CompanyResponse } from "../contracts/common.js";
 import { clientTabId, reportApiActivity, reportAuthenticatedResume } from "../shell/client-lifecycle.js";
 import { reportApiFailure } from "./analytics-capture.js";
+import { markAuthenticated, markAuthExpired } from "./auth-session.js";
 
 export type ApiUser = AuthUserResponse;
 export type ApiCompany = CompanyResponse;
@@ -88,6 +89,7 @@ export async function readJson(url: string, init?: RequestInit): Promise<unknown
     body = {};
   }
   if (!response.ok) {
+    if (response.status === 401) markAuthExpired();
     const error = errorField(body, "error");
     const findings = errorField(body, "findings");
     const code = errorField(body, "code");
@@ -102,6 +104,9 @@ export async function readJson(url: string, init?: RequestInit): Promise<unknown
       errorField(body, "current"),
       typeof code === "string" ? code : undefined,
     );
+  }
+  if (url === "/api/auth/me" || url.startsWith("/api/auth/me?") || (url.startsWith("/api/auth/") && url.endsWith("/verify"))) {
+    markAuthenticated();
   }
   if (url.startsWith("/api/auth/") && url.endsWith("/verify")) reportAuthenticatedResume(true);
   else if (url.startsWith("/api/")) reportApiActivity();

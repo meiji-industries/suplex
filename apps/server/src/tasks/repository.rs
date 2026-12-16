@@ -522,6 +522,68 @@ pub(crate) fn reconcile_dependency_release(
     Ok(false)
 }
 
+/// When an active task has no in-flight turns, no retired sessions awaiting stop, and only
+/// deferred `pending_prompt` turns with `not_before > default_wake`, preserves the earliest
+/// durable `not_before` deadline instead of resetting `wake_at` back to 15 seconds.
+fn deferred_pending_wake(
+    database: &SuplexDatabase,
+    task_id: &str,
+    default_wake: &str,
+) -> DatabaseResult<Option<String>> {
+    let eligible: bool = database.connection().query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM suplex_task_controls c
+            WHERE c.task_id = ?1
+              AND c.status = 'active'
+              AND json_extract(c.workflow_state_json, '$.deliveryWait') IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM suplex_task_turns u
+                  WHERE u.task_id = c.task_id
+                    AND u.status IN ('prompted', 'unknown')
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM suplex_task_sessions s
+                  WHERE s.task_id = c.task_id
+                    AND s.stop_requested_at IS NOT NULL
+                    AND s.stopped_at IS NULL
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM suplex_task_turns u
+                  JOIN suplex_task_sessions s ON s.id = u.session_id
+                  WHERE u.task_id = c.task_id
+                    AND s.is_current = 1
+                    AND s.lifecycle <> 'cancelled'
+                    AND s.stop_requested_at IS NULL
+                    AND u.status = 'pending_prompt'
+                    AND (u.not_before IS NULL OR u.not_before <= ?2)
+              )
+        )",
+        params![task_id, default_wake],
+        |row| row.get(0),
+    )?;
+    if !eligible {
+        return Ok(None);
+    }
+    let next: Option<String> = database
+        .connection()
+        .query_row(
+            "SELECT MIN(u.not_before)
+             FROM suplex_task_turns u
+             JOIN suplex_task_sessions s ON s.id = u.session_id
+             WHERE u.task_id = ?1
+               AND s.is_current = 1
+               AND s.lifecycle <> 'cancelled'
+               AND s.stop_requested_at IS NULL
+               AND u.status = 'pending_prompt'
+               AND u.not_before > ?2",
+            params![task_id, default_wake],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(next)
+}
+
 /// Observe an active or waiting task again in 15 seconds (30 during a delivery
 /// wait), and a finished task with a pending session stop in 15 seconds
 /// without touching its user-visible `updated_at`.
@@ -531,9 +593,12 @@ pub(crate) fn schedule_next_sweep(
     now: DateTime<Utc>,
 ) -> DatabaseResult<()> {
     let time = |seconds| rfc3339_millis(now + chrono::Duration::seconds(seconds));
+    let default_active_wake = time(15);
+    let active_wake = deferred_pending_wake(database, task_id, &default_active_wake)?
+        .unwrap_or(default_active_wake);
     database.connection().execute(
         "UPDATE suplex_task_controls SET wake_at = CASE WHEN json_extract(workflow_state_json,'$.deliveryWait') IS NULL THEN ?1 ELSE ?2 END,updated_at = ?3 WHERE task_id = ?4 AND status IN ('active','waiting_human')",
-        params![time(15), time(30), time(0), task_id],
+        params![active_wake, time(30), time(0), task_id],
     )?;
     database.connection().execute(
         "UPDATE suplex_task_controls SET wake_at = ?1 WHERE task_id = ?2 AND status NOT IN ('active','waiting_human') AND EXISTS (SELECT 1 FROM suplex_task_sessions s WHERE s.task_id = ?2 AND s.stopped_at IS NULL AND (s.stop_requested_at IS NOT NULL OR suplex_task_controls.status = 'delivered'))",

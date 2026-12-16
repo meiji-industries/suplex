@@ -4,6 +4,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { TaskSchema, type Task } from "../contracts/tasks.js";
+import { markAuthenticated } from "../lib/auth-session.js";
 import { ServerStateProvider, useSignOut } from "../shell/server-state.js";
 import { TaskDataProvider, taskCostsKey, taskListKey, updateTaskCache, useTaskAgents, useTaskCosts, useTaskData } from "../features/tasks/task-data.js";
 
@@ -49,6 +50,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await act(async () => root.unmount());
+  markAuthenticated();
   client.clear(); container.remove();
   focusManager.setFocused(undefined);
   notifyManager.setScheduler(callback => setTimeout(callback, 0));

@@ -10,6 +10,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Spinner } from "../../components/ui/spinner.js";
 import { ProviderIcon } from "../../components/app/provider-icons.js";
 import { copyToClipboard } from "../../lib/clipboard.js";
+import { isAuthSuspended, useAuthSuspended } from "../../lib/auth-session.js";
 import { useIsMobile } from "../../lib/hooks/use-mobile.js";
 import { useOptionalCompanyContext } from "../../shell/company-context.js";
 import { checkProviderConnection, closeProviderLogin, startProviderLogin } from "./lib/provider-login-api.js";
@@ -87,10 +88,12 @@ export function ProviderReconnectDialog({
     }
   }, []);
 
+  const authSuspended = useAuthSuspended();
   const refreshConnection = useCallback(async (
     nextTarget: ProviderReconnectTarget,
     options: { manual?: boolean } = {},
   ): Promise<void> => {
+    if (isAuthSuspended()) return;
     if (options.manual) setChecking(true);
     try {
       const observed = await checkProviderConnection({
@@ -106,7 +109,7 @@ export function ProviderReconnectDialog({
   }, []);
 
   useEffect(() => {
-    if (!target) return;
+    if (!target || authSuspended) return;
     setPaneId(null);
     setTerminalError("");
     setConnection(null);
@@ -116,7 +119,7 @@ export function ProviderReconnectDialog({
     void refreshConnection(target);
     if (canOpenTerminal) void openTerminal(target, () => cancelled);
     const timer = window.setInterval(() => {
-      void refreshConnection(target);
+      if (!isAuthSuspended()) void refreshConnection(target);
     }, 3_000);
     return () => {
       cancelled = true;
@@ -125,7 +128,7 @@ export function ProviderReconnectDialog({
       paneRef.current = null;
       if (active) pendingClose = closeProviderLogin(active);
     };
-  }, [targetKey, isAdmin, canOpenTerminal, refreshConnection]);
+  }, [authSuspended, targetKey, isAdmin, canOpenTerminal, refreshConnection]);
 
   useEffect(() => {
     if (!copied) return;

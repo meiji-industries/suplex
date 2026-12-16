@@ -9,6 +9,7 @@ import { Timeline, TimelineContent, TimelineDate, TimelineHeader, TimelineIndica
 import type { TaskLimitDecision } from "../../contracts/task-limits.js";
 import type { Today, TodayTask } from "../../contracts/today.js";
 import { isApiError, withCompany } from "../../lib/api.js";
+import { isAuthSuspended, useAuthSuspended } from "../../lib/auth-session.js";
 import { ApplicationFrame } from "../../shell/application-frame.js";
 import { useCompanyContext } from "../../shell/company-context.js";
 import { taskDeliveryResultLabels } from "../tasks/task-delivery-target.js";
@@ -55,6 +56,7 @@ function SpendByClient({ spend: rows }: { spend: Today["spendByCompany"] }): Rea
 }
 
 export function TodayView(): ReactElement {
+  const authSuspended = useAuthSuspended();
   const [today, setToday] = useState<Today>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -73,11 +75,12 @@ export function TodayView(): ReactElement {
     }
   }, []);
   useEffect(() => {
+    if (authSuspended) return;
     const controller = new AbortController();
     void load(controller.signal);
-    const timer = window.setInterval(() => void load(controller.signal), 30_000);
+    const timer = window.setInterval(() => { if (!isAuthSuspended()) void load(controller.signal); }, 30_000);
     return () => { controller.abort(); window.clearInterval(timer); };
-  }, [load]);
+  }, [authSuspended, load]);
   const act = async (task: TodayTask, body: unknown): Promise<void> => {
     if (pending.has(task.taskId)) return;
     setPending(current => new Set(current).add(task.taskId));

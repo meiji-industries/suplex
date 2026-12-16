@@ -154,3 +154,85 @@ pub fn authorize_task(
     crate::identity::companies::require_company_access(database, user_id, &company)?;
     Ok(company)
 }
+
+/// Parse a task issue key such as `ACME-42` (case-insensitive) into `(UPPER_CODE, number)`.
+pub fn parse_issue_key(reference: &str) -> Option<(String, i64)> {
+    let (code, number) = reference.split_once('-')?;
+    let code_bytes = code.as_bytes();
+    if !(2..=10).contains(&code_bytes.len())
+        || !code_bytes[0].is_ascii_alphabetic()
+        || !code_bytes[1..].iter().all(u8::is_ascii_alphanumeric)
+    {
+        return None;
+    }
+    if number.is_empty()
+        || number.starts_with('0')
+        || !number.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let issue_number = number.parse::<i64>().ok()?;
+    (issue_number > 0).then(|| (code.to_ascii_uppercase(), issue_number))
+}
+
+/// Resolve a task reference (either canonical `task_<hex>` ID or case-insensitive `<CODE>-<NUMBER>`
+/// issue key) across companies visible to `user_id`, returning `(task_id, company_id)`.
+///
+/// When multiple visible companies share the same legacy `issue_code`, `preferred_company_id`
+/// disambiguates if provided; otherwise an ambiguous lookup returns 404 rather than guessing.
+pub fn resolve_task_reference(
+    database: &crate::platform::database::SuplexDatabase,
+    user_id: &str,
+    task_ref: &str,
+    preferred_company_id: Option<&str>,
+) -> crate::platform::database::DatabaseResult<(String, String)> {
+    use rusqlite::{OptionalExtension, params};
+    use std::collections::HashSet;
+
+    if let Some(company_id) = database
+        .connection()
+        .query_row(
+            "SELECT company_id FROM suplex_tasks WHERE id = ?1",
+            [task_ref],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        crate::identity::companies::require_company_access(database, user_id, &company_id)?;
+        return Ok((task_ref.to_owned(), company_id));
+    }
+
+    let Some((issue_code, issue_number)) = parse_issue_key(task_ref) else {
+        return Err(TaskError::not_found().into());
+    };
+
+    let visible = crate::identity::companies::list_visible_companies(database, user_id)?;
+    let visible_ids: HashSet<&str> = visible.iter().map(|company| company.id.as_str()).collect();
+
+    let mut statement = database.connection().prepare(
+        "SELECT t.id, t.company_id FROM suplex_tasks t JOIN suplex_companies c ON c.id = t.company_id WHERE upper(c.issue_code) = ?1 AND t.issue_number = ?2",
+    )?;
+    let matches = statement
+        .query_map(params![issue_code, issue_number], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|(_, company_id)| visible_ids.contains(company_id.as_str()))
+        .collect::<Vec<_>>();
+
+    match matches.as_slice() {
+        [(task_id, company_id)] => Ok((task_id.clone(), company_id.clone())),
+        [] => Err(TaskError::not_found().into()),
+        multiple => {
+            if let Some(preferred) = preferred_company_id
+                && let Some((task_id, company_id)) = multiple
+                    .iter()
+                    .find(|(_, company_id)| company_id == preferred)
+            {
+                return Ok((task_id.clone(), company_id.clone()));
+            }
+            Err(TaskError::not_found().into())
+        }
+    }
+}

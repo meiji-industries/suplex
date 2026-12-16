@@ -1,19 +1,18 @@
 import { ChevronRight } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactElement } from "react";
 import { Collapsible } from "../../components/ui/collapsible.js";
-import { withCompany } from "../../lib/api.js";
+import { taskPath } from "../../lib/api.js";
 import type { WorkTimelineSummary, WorkTotal } from "./timeline-model.js";
 import { formatDuration } from "./timeline-format.js";
 
 function SummaryTable({
   label,
   totals,
-  companyId,
   tickets = false,
 }: {
   label: string;
   totals: WorkTotal[];
-  companyId: string;
+  companyId?: string;
   tickets?: boolean;
 }): ReactElement {
   const totalDurationMs = totals.reduce(
@@ -59,10 +58,7 @@ function SummaryTable({
                   {tickets ? (
                     <a
                       className="block truncate font-medium hover:underline"
-                      href={withCompany(
-                        `/tasks/${encodeURIComponent(total.key)}`,
-                        companyId,
-                      )}
+                      href={taskPath({ id: total.key, issueKey: total.issueKey })}
                     >
                       {total.issueKey ? (
                         <span className="mr-1.5 font-normal text-muted-foreground">

@@ -128,7 +128,7 @@ const billingLink = (container: HTMLElement) => Array.from(container.querySelect
 test("quota refusals explain the limit and offer billing settings only to an administrator", async () => {
   const limit = await refuse("project_limit_reached");
   expect(limit.container.textContent).toContain("The plan includes no more projects. Free includes 2 projects and Pro includes 25.");
-  expect(billingLink(limit.container)?.getAttribute("href")).toBe("/billing?company=company-1");
+  expect(billingLink(limit.container)?.getAttribute("href")).toBe("/billing");
   expect(limit.container.querySelector<HTMLInputElement>("#project-repository")!.value).toBe("https://github.com/octocat/Third");
   expect(limit.onOpenChange).not.toHaveBeenCalledWith(false);
   const unavailable = await refuse("billing_unavailable");

@@ -94,12 +94,23 @@ export function TaskDataProvider({ children }: { children: ReactNode }) {
         return;
       }
       if (message.type === "openTask") {
-        const key = (part: string) => [...taskObservationKey(userId, companyId, message.taskId), part];
+        const key = (ref: string, part: string) => [...taskObservationKey(userId, companyId, ref), part];
         // A command response can be newer than the pushed task.
-        push<Task>(key("task"), message.task, (current, task) => current.updatedAt > task.updatedAt);
-        push(key("activity"), message.activity);
-        push(key("timeline"), message.timeline);
-        push(key("execution"), message.execution);
+        const keep = (current: Task, task: Task) => current.updatedAt > task.updatedAt;
+        push<Task>(key(message.taskId, "task"), message.task, keep);
+        if (message.task?.issueKey) {
+          const upper = message.task.issueKey.toUpperCase();
+          push<Task>(key(message.task.issueKey, "task"), message.task, keep);
+          for (const [existingKey] of client.getQueriesData<Task>({ queryKey: ["task-observation", userId, companyId] })) {
+            const ref = existingKey[3];
+            if (existingKey[4] === "task" && typeof ref === "string" && ref !== message.taskId && ref !== message.task.issueKey && ref.toUpperCase() === upper) {
+              push<Task>(existingKey, message.task, keep);
+            }
+          }
+        }
+        push(key(message.taskId, "activity"), message.activity);
+        push(key(message.taskId, "timeline"), message.timeline);
+        push(key(message.taskId, "execution"), message.execution);
         return;
       }
       const before = client.getQueryData<TaskListTask[]>(queryKey);
@@ -207,9 +218,23 @@ function healthByTask(results: { data?: TaskAgentsBatch | undefined }[]): Readon
 
 export async function updateTaskCache(client: QueryClient, userId: string, task: Task): Promise<void> {
   const queryKey = taskListKey(userId, task.companyId);
-  const detail = [...taskObservationKey(userId, task.companyId, task.id), "task"];
-  await Promise.all([client.cancelQueries({ queryKey, exact: true }), client.cancelQueries({ queryKey: detail, exact: true })]);
-  client.setQueryData<Task>(detail, current => current && current.updatedAt > task.updatedAt ? current : task);
+  const detailKeys: QueryKey[] = [[...taskObservationKey(userId, task.companyId, task.id), "task"]];
+  if (task.issueKey) {
+    const upper = task.issueKey.toUpperCase();
+    detailKeys.push([...taskObservationKey(userId, task.companyId, task.issueKey), "task"]);
+    for (const [existingKey] of client.getQueriesData<Task>({ queryKey: ["task-observation", userId, task.companyId] })) {
+      const ref = existingKey[3];
+      if (existingKey[4] === "task" && typeof ref === "string" && ref !== task.id && ref !== task.issueKey && ref.toUpperCase() === upper) {
+        detailKeys.push(existingKey);
+      }
+    }
+  }
+  await Promise.all([
+    client.cancelQueries({ queryKey, exact: true }),
+    ...detailKeys.map(key => client.cancelQueries({ queryKey: key, exact: true })),
+  ]);
+  const merge = (current: Task | undefined) => current && current.updatedAt > task.updatedAt ? current : task;
+  for (const key of detailKeys) client.setQueryData<Task>(key, merge);
   const summary: TaskListTask = {
     id: task.id, companyId: task.companyId, projectId: task.projectId, issueKey: task.issueKey,
     title: task.title, status: task.status,

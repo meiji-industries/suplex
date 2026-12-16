@@ -969,35 +969,41 @@ struct AgyUsage {
     response: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct AgyCommand {
+    #[serde(default)]
     name: String,
-    data: AgyQuota,
+    #[serde(default)]
+    data: Option<AgyQuota>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct AgyQuota {
     account: Option<String>,
     plan: Option<String>,
+    #[serde(default)]
     groups: Vec<AgyGroup>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct AgyGroup {
+    #[serde(default)]
     name: String,
     #[serde(default)]
     buckets: Vec<AgyBucket>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct AgyBucket {
+    #[serde(default)]
     id: String,
+    #[serde(default)]
     name: String,
     #[serde(default)]
     window: String,
     remaining_fraction: Option<f64>,
     remaining_amount: Option<f64>,
-    reset_time: Option<DateTime<Utc>>,
+    reset_time: Option<Value>,
 }
 
 fn agy_status(status: ProviderQuotaStatus, summary: &str) -> AccountQuotaObservation {
@@ -1068,12 +1074,20 @@ fn parse_agy_usage(stdout: &[u8]) -> AccountQuotaObservation {
     let Some(command) = payload.command.filter(|command| command.name == "usage") else {
         return agy_failure("");
     };
-    let data = command.data;
+    let data = command.data.unwrap_or_default();
     let grouped = data.groups.len() > 1;
     let mut windows = Vec::new();
     let mut missing = false;
-    for group in data.groups {
-        for bucket in group.buckets {
+    for (group_index, mut group) in data.groups.into_iter().enumerate() {
+        group
+            .buckets
+            .sort_by_key(|bucket| match bucket.window.as_str() {
+                "5h" => 0,
+                "weekly" => 1,
+                "monthly" => 2,
+                _ => 3,
+            });
+        for (bucket_index, bucket) in group.buckets.into_iter().enumerate() {
             // A count without a limit cannot be converted into a percentage.
             let Some(fraction) = bucket
                 .remaining_fraction
@@ -1090,20 +1104,24 @@ fn parse_agy_usage(stdout: &[u8]) -> AccountQuotaObservation {
             };
             // Exhausting one model group says nothing about the other models.
             windows.push(UsageWindow {
-                id: format!("{}:{}", group.name, bucket.id),
+                id: if group.name.is_empty() || bucket.id.is_empty() {
+                    format!("agy:{group_index}:{bucket_index}")
+                } else {
+                    format!("{}:{}", group.name, bucket.id)
+                },
                 kind: if grouped {
                     UsageWindowKind::Model
                 } else {
                     kind
                 },
-                label: if grouped {
+                label: if grouped && !group.name.is_empty() {
                     format!("{label} · {}", group.name)
                 } else {
                     label.into()
                 },
                 used_percent: normalize_percent((1.0 - fraction) * 100.0),
                 remaining_percent: normalize_percent(fraction * 100.0),
-                resets_at: bucket.reset_time.map(rfc3339_millis),
+                resets_at: parse_reset_timestamp(bucket.reset_time.as_ref()),
                 window_minutes,
             });
         }
@@ -2157,6 +2175,61 @@ mod tests {
         let cleared = cache.read(&key, now);
         assert!(cleared.windows.is_empty());
         assert!(cleared.account.is_none());
+    }
+
+    #[test]
+    fn antigravity_classifies_partial_commands_before_reading_windows() {
+        let error = parse_agy_usage(br#"{"status":"ERROR","response":"Too many requests","command":{"name":"usage","data":{}}}"#);
+        assert!(error.rate_limited_http);
+        for command in [
+            json!({"name":"usage","data":{"description":"Shared quota"}}),
+            json!({"name":"usage","data":null}),
+            json!({"name":"usage"}),
+        ] {
+            let response = json!({"status":"SUCCESS","command":command});
+            assert_eq!(
+                parse_agy_usage(&serde_json::to_vec(&response).unwrap()).status,
+                ProviderQuotaStatus::Unsupported
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_orders_each_group_and_keeps_percentages_without_valid_resets() {
+        let observation = agy_payload(json!([
+            {"name":"Alpha","buckets":[
+                {"window":"daily","name":"Daily","remaining_fraction":0.9,"reset_time":"bad"},
+                {"window":"monthly","remaining_fraction":0.8,"reset_time":1893456000000_i64},
+                {"window":"weekly","remaining_fraction":0.7,"reset_time":1893456000},
+                {"window":"5h","remaining_fraction":0.25,"reset_time":""}
+            ]},
+            {"name":"Beta","buckets":[
+                {"window":"weekly","remaining_fraction":1},
+                {"window":"5h","remaining_fraction":0}
+            ]}
+        ]));
+        assert_eq!(observation.status, ProviderQuotaStatus::Ready);
+        let windows = observation.windows;
+        assert_eq!(
+            windows.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(),
+            [
+                "5-hour · Alpha",
+                "Weekly · Alpha",
+                "Monthly · Alpha",
+                "Daily · Alpha",
+                "5-hour · Beta",
+                "Weekly · Beta"
+            ]
+        );
+        assert_ne!(windows[0].id, windows[1].id);
+        assert_eq!(windows[0].used_percent, 75.0);
+        assert_eq!(windows[0].resets_at, None);
+        assert_eq!(
+            windows[1].resets_at.as_deref(),
+            Some("2030-01-01T00:00:00.000Z")
+        );
+        assert_eq!(windows[2].resets_at, windows[1].resets_at);
+        assert_eq!(windows[3].resets_at, None);
     }
 
     #[test]

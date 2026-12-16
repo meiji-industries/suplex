@@ -1260,6 +1260,9 @@ async fn dispatch_claimed(
         instance_home_directory: profile.instance_home_directory().map(Path::new),
         project_mcp: project_mcp(rows),
         project_context_path: project_scope.context_path.as_deref(),
+        evidence_directory: launch
+            .delegate
+            .and_then(|delegate| delegate.evidence_directory.as_deref()),
         project_environment: &project_scope.environment,
         excluded_environment_keys: &project_scope.excluded_keys,
         executable: host.executable,
@@ -1429,6 +1432,7 @@ struct DelegateLaunch {
     profile: TaskProfile,
     purpose: WorkerPurpose,
     workflow: WorkflowLaunch,
+    evidence_directory: Option<PathBuf>,
 }
 
 fn delegate_launch(
@@ -1440,15 +1444,20 @@ fn delegate_launch(
     let profile = session.map_or(&rows.control.worker_profile, |session| {
         rows.profile_of(session)
     });
-    let input = rows
+    let turn_input = rows
         .turns
         .iter()
         .find(|turn| turn.id == turn_id)
-        .and_then(|turn| workflows::turn_workflow_input(&rows.sessions, turn))
-        .filter(|input| input["kind"] == SessionKind::Worker.as_str());
+        .and_then(|turn| workflows::turn_workflow_input(&rows.sessions, turn));
+    let worker_input = turn_input.filter(|input| input["kind"] == SessionKind::Worker.as_str());
+    let evidence_directory = turn_input
+        .filter(|input| input["kind"] == "advisor")
+        .and_then(|input| input["evidenceDirectory"].as_str())
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
     DelegateLaunch {
         profile: profile.clone(),
-        purpose: if input
+        purpose: if worker_input
             .is_some_and(|input| input["purpose"] == WorkerAssignmentPurpose::Verification.as_str())
         {
             WorkerPurpose::Verification
@@ -1457,10 +1466,11 @@ fn delegate_launch(
         },
         workflow: WorkflowLaunch {
             workflow_root: false,
-            direct: input
+            direct: worker_input
                 .is_some_and(|input| input["mode"] == WorkerAssignmentMode::Direct.as_str()),
             advisor: session.and_then(|session| session.advisor_role),
         },
+        evidence_directory,
     }
 }
 
@@ -2585,6 +2595,73 @@ mod tests {
             crate::tasks::control::TaskStatus::Active
         );
         assert!(resumed.control.workflow_state.provider_auth.is_none());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn delegate_launch_extracts_advisor_evidence_directory_without_breaking_worker_fields() {
+        let (directory, mut database, root) = fixture("competing_plans");
+        let advisor_session = root_session_store::launch_advisor(
+            &mut database,
+            &root,
+            "reviewer",
+            "Review the patch",
+            &advisor_input("reviewer", None),
+            Utc::now(),
+        )
+        .unwrap();
+        let rows = root_session_store::root_observation_rows(&database, &root.task_id).unwrap();
+        let advisor_turn = rows
+            .turns
+            .iter()
+            .find(|turn| turn.session_id == advisor_session.id)
+            .unwrap();
+        let advisor_launch = delegate_launch(&rows, &advisor_session.id, &advisor_turn.id);
+        assert_eq!(
+            advisor_launch.evidence_directory,
+            Some(PathBuf::from("/tmp/evidence_1"))
+        );
+        assert_eq!(advisor_launch.workflow.advisor, Some(AdvisorRole::Reviewer));
+        assert!(!advisor_launch.workflow.direct);
+        assert_eq!(advisor_launch.purpose, WorkerPurpose::Implementation);
+
+        // Absent evidenceDirectory yields None cleanly
+        database
+            .connection()
+            .execute(
+                "UPDATE suplex_task_turns SET workflow_input_json = ?1 WHERE id = ?2",
+                rusqlite::params![
+                    json!({"kind":"advisor","role":"reviewer"}).to_string(),
+                    advisor_turn.id
+                ],
+            )
+            .unwrap();
+        let rows_without =
+            root_session_store::root_observation_rows(&database, &root.task_id).unwrap();
+        assert_eq!(
+            delegate_launch(&rows_without, &advisor_session.id, &advisor_turn.id)
+                .evidence_directory,
+            None
+        );
+
+        // Worker verification + direct mode still extract cleanly with evidence_directory = None
+        database
+            .connection()
+            .execute(
+                "UPDATE suplex_task_turns SET workflow_input_json = ?1 WHERE id = ?2",
+                rusqlite::params![
+                    json!({"kind":"worker","mode":"direct","purpose":"verification"}).to_string(),
+                    advisor_turn.id
+                ],
+            )
+            .unwrap();
+        let rows_worker =
+            root_session_store::root_observation_rows(&database, &root.task_id).unwrap();
+        let worker_launch = delegate_launch(&rows_worker, &advisor_session.id, &advisor_turn.id);
+        assert_eq!(worker_launch.evidence_directory, None);
+        assert!(worker_launch.workflow.direct);
+        assert_eq!(worker_launch.purpose, WorkerPurpose::Verification);
+
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

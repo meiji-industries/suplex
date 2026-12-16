@@ -1,11 +1,18 @@
-use super::CoordinationError;
-use std::{io, path::PathBuf};
+use super::{
+    CoordinationError,
+    advisor_evidence::{self, EvidenceReadError, EvidenceResourceContent},
+};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
-        PaginatedRequestParams, ServerConfig, Tool,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListResourcesResult,
+        ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
+        ReadResourceResult, Resource, ResourceContents, ServerConfig, Tool,
     },
     service::RequestContext,
 };
@@ -32,6 +39,12 @@ struct Binding {
     token: String,
     role: AdvisorRole,
     server: ServerCommand,
+    #[serde(
+        rename = "evidenceDirectory",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    evidence_directory: Option<PathBuf>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -44,6 +57,8 @@ struct ServerCommand {
 pub struct AdvisorBridge {
     role: AdvisorRole,
     result_path: Option<PathBuf>,
+    binding_path: Option<PathBuf>,
+    evidence_dir: Option<PathBuf>,
 }
 
 pub struct AdvisorLaunchBinding {
@@ -67,9 +82,10 @@ pub fn advisor_result_path(
 }
 
 pub fn write_binding(
-    runtime_directory: &std::path::Path,
+    runtime_directory: &Path,
     role: AdvisorRole,
     executable: &str,
+    evidence_directory: Option<&Path>,
 ) -> io::Result<AdvisorLaunchBinding> {
     if executable.is_empty() {
         return Err(io::Error::other("Advisor bridge executable is empty"));
@@ -86,6 +102,9 @@ pub fn write_binding(
             command: executable.to_owned(),
             args: vec!["mcp".into(), "advisor".into()],
         },
+        evidence_directory: evidence_directory
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(Path::to_path_buf),
     };
     crate::shared::fs::write_private(
         &binding_path,
@@ -168,6 +187,88 @@ impl AdvisorBridge {
             })).expect("static tool schema"))
     }
 
+    fn read_evidence_tool(&self) -> Tool {
+        Tool::new(
+            "read_evidence",
+            "Read a bounded UTF-8 byte range from an allowlisted file in the pinned Advisor evidence directory (manifest.json, patch.diff, verification.json, or a text file under attachments/).",
+            serde_json::from_value::<Map<String, Value>>(json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Relative evidence path such as 'patch.diff', 'manifest.json', 'verification.json', or 'attachments/<file>'."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Starting UTF-8 byte offset (defaults to 0)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": advisor_evidence::MAX_RANGE_LIMIT,
+                        "description": "Maximum UTF-8 bytes to read (defaults to 32768, max 65536)."
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }))
+            .expect("static tool schema"),
+        )
+    }
+
+    fn current_evidence_dir(&self) -> Result<Option<PathBuf>, String> {
+        let Some(binding_path) = &self.binding_path else {
+            return Ok(self.evidence_dir.clone());
+        };
+        let raw = std::fs::read(binding_path)
+            .map_err(|error| format!("Advisor binding could not be read: {error}"))?;
+        let binding: Binding = serde_json::from_slice(&raw)
+            .map_err(|error| format!("Advisor binding is invalid: {error}"))?;
+        if binding.version != 1 || binding.server.command.is_empty() {
+            return Err("Advisor report bridge binding is invalid".into());
+        }
+        Ok(binding.evidence_directory)
+    }
+
+    fn read_evidence(&self, mut input: Map<String, Value>) -> Result<Value, String> {
+        input.remove("_meta");
+        for key in input.keys() {
+            if !matches!(key.as_str(), "path" | "offset" | "limit") {
+                return Err(format!("read_evidence: unrecognized field '{key}'"));
+            }
+        }
+        let path = input
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "path: expected nonempty string".to_owned())?;
+        let offset = match input.get("offset") {
+            None => 0,
+            Some(value) => value
+                .as_u64()
+                .ok_or_else(|| "offset: expected non-negative integer".to_owned())?,
+        };
+        let limit = match input.get("limit") {
+            None => None,
+            Some(value) => {
+                let parsed = value
+                    .as_u64()
+                    .filter(|number| *number >= 1)
+                    .ok_or_else(|| "limit: expected positive integer".to_owned())?;
+                Some(parsed)
+            }
+        };
+        let Some(evidence_dir) = self.current_evidence_dir()? else {
+            return Err("No evidence directory is bound for this Advisor turn".into());
+        };
+        let range = advisor_evidence::read_evidence_range(&evidence_dir, path, offset, limit)
+            .map_err(|error| error.to_string())?;
+        serde_json::to_value(range).map_err(|error| error.to_string())
+    }
+
     fn submit(&self, mut input: Map<String, Value>) -> Result<Value, SubmitFailure> {
         input.remove("_meta");
         let report =
@@ -176,6 +277,18 @@ impl AdvisorBridge {
             capture(path, &report).map_err(SubmitFailure::Capture)?;
         }
         Ok(report)
+    }
+}
+
+fn map_resource_error(error: EvidenceReadError) -> McpError {
+    match error {
+        EvidenceReadError::NotFound(message) => McpError::resource_not_found(message, None),
+        EvidenceReadError::InvalidPath(message)
+        | EvidenceReadError::TooLarge(message)
+        | EvidenceReadError::UnsupportedEncoding(message) => {
+            McpError::invalid_params(message, None)
+        }
+        EvidenceReadError::Io(message) => McpError::internal_error(message, None),
     }
 }
 
@@ -191,11 +304,16 @@ impl ServerHandler for AdvisorBridge {
         info.server_info.name = "suplex-advisor-report".into();
         info.server_info.version = "1".into();
         info.capabilities.tools = Some(Default::default());
+        info.capabilities.resources = Some(Default::default());
         info
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        (name == "submit_report").then(|| self.tool())
+        match name {
+            "submit_report" => Some(self.tool()),
+            "read_evidence" => Some(self.read_evidence_tool()),
+            _ => None,
+        }
     }
 
     async fn list_tools(
@@ -203,7 +321,10 @@ impl ServerHandler for AdvisorBridge {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(vec![self.tool()]))
+        Ok(ListToolsResult::with_all_items(vec![
+            self.tool(),
+            self.read_evidence_tool(),
+        ]))
     }
 
     async fn call_tool(
@@ -211,22 +332,84 @@ impl ServerHandler for AdvisorBridge {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        if request.name != "submit_report" {
-            return Err(McpError::method_not_found::<
-                rmcp::model::CallToolRequestMethod,
-            >());
-        }
-        let input = request.arguments.unwrap_or_default();
-        let result = match self.submit(input) {
-            Ok(report) => CallToolResult::structured(report),
-            Err(SubmitFailure::Invalid(message)) => {
-                CallToolResult::error(vec![ContentBlock::text(message)])
+        match request.name.as_ref() {
+            "submit_report" => {
+                let input = request.arguments.unwrap_or_default();
+                let result = match self.submit(input) {
+                    Ok(report) => CallToolResult::structured(report),
+                    Err(SubmitFailure::Invalid(message)) => {
+                        CallToolResult::error(vec![ContentBlock::text(message)])
+                    }
+                    Err(SubmitFailure::Capture(error)) => {
+                        return Err(McpError::internal_error(error.to_string(), None));
+                    }
+                };
+                Ok(result.into())
             }
-            Err(SubmitFailure::Capture(error)) => {
-                return Err(McpError::internal_error(error.to_string(), None));
+            "read_evidence" => {
+                let input = request.arguments.unwrap_or_default();
+                let result = match self.read_evidence(input) {
+                    Ok(chunk) => CallToolResult::structured(chunk),
+                    Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
+                };
+                Ok(result.into())
+            }
+            _ => Err(McpError::method_not_found::<
+                rmcp::model::CallToolRequestMethod,
+            >()),
+        }
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        let Some(evidence_dir) = self
+            .current_evidence_dir()
+            .map_err(|error| McpError::internal_error(error, None))?
+        else {
+            return Ok(ListResourcesResult::with_all_items(Vec::new()));
+        };
+        let entries = advisor_evidence::list_evidence_files(&evidence_dir)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        let resources = entries
+            .into_iter()
+            .map(|entry| {
+                Resource::new(entry.uri, entry.name)
+                    .with_description(entry.description)
+                    .with_mime_type(entry.mime_type)
+                    .with_size(entry.size)
+            })
+            .collect();
+        Ok(ListResourcesResult::with_all_items(resources))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        let Some(evidence_dir) = self
+            .current_evidence_dir()
+            .map_err(|error| McpError::internal_error(error, None))?
+        else {
+            return Err(McpError::resource_not_found(
+                "No evidence directory is bound for this Advisor turn",
+                None,
+            ));
+        };
+        let resource = advisor_evidence::read_evidence_resource(&evidence_dir, &request.uri)
+            .map_err(map_resource_error)?;
+        let contents = match resource.content {
+            EvidenceResourceContent::Text(text) => {
+                ResourceContents::text(text, resource.uri).with_mime_type(resource.mime_type)
+            }
+            EvidenceResourceContent::Blob(blob) => {
+                ResourceContents::blob(blob, resource.uri).with_mime_type(resource.mime_type)
             }
         };
-        Ok(result.into())
+        Ok(ReadResourceResult::new(vec![contents]).into())
     }
 }
 
@@ -508,7 +691,7 @@ fn capture(path: &std::path::Path, report: &Value) -> io::Result<()> {
 
 pub async fn serve_from_environment() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let path = bridge_auth::binding_path(ADVISOR_BINDING_ENV, "Advisor report")?;
-    let binding: Binding = serde_json::from_slice(&std::fs::read(path)?)?;
+    let binding: Binding = serde_json::from_slice(&std::fs::read(&path)?)?;
     if binding.version != 1 || binding.server.command.is_empty() {
         return Err(CoordinationError::refused("Advisor report bridge binding is invalid").into());
     }
@@ -525,6 +708,8 @@ pub async fn serve_from_environment() -> Result<(), Box<dyn std::error::Error + 
         result_path: std::env::var_os(ADVISOR_RESULT_ENV)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from),
+        binding_path: Some(path),
+        evidence_dir: binding.evidence_directory,
     };
     // See session_protocol_versions: skip rmcp's handshake so a discover probe cannot fix the lifecycle.
     rmcp::service::serve_directly(server, rmcp::transport::stdio(), None)
@@ -585,6 +770,8 @@ mod tests {
         let bridge = AdvisorBridge {
             role: AdvisorRole::PlannerB,
             result_path: Some(path.clone()),
+            binding_path: None,
+            evidence_dir: None,
         };
         assert!(
             bridge
@@ -616,15 +803,50 @@ mod tests {
     fn advisor_binding_reuses_a_canonical_token_and_scopes_result_path() {
         let directory =
             std::env::temp_dir().join(format!("suplex-advisor-binding-{}", uuid::Uuid::new_v4()));
-        let first =
-            write_binding(&directory, AdvisorRole::Reviewer, "/usr/local/bin/suplex").unwrap();
-        let second =
-            write_binding(&directory, AdvisorRole::Rater, "/usr/local/bin/suplex").unwrap();
+        let first = write_binding(
+            &directory,
+            AdvisorRole::Reviewer,
+            "/usr/local/bin/suplex",
+            None,
+        )
+        .unwrap();
+        let second = write_binding(
+            &directory,
+            AdvisorRole::Rater,
+            "/usr/local/bin/suplex",
+            None,
+        )
+        .unwrap();
         assert_eq!(first.token, second.token);
         let stored: Value =
             serde_json::from_slice(&std::fs::read(&first.binding_path).unwrap()).unwrap();
         assert_eq!(stored["role"], "rater");
         assert_eq!(stored["server"]["args"], json!(["mcp", "advisor"]));
+        assert!(stored.get("evidenceDirectory").is_none());
+        let evidence_dir = directory.join("evidence_a");
+        let with_evidence = write_binding(
+            &directory,
+            AdvisorRole::Reviewer,
+            "/usr/local/bin/suplex",
+            Some(&evidence_dir),
+        )
+        .unwrap();
+        assert_eq!(with_evidence.token, first.token);
+        let stored_with_evidence: Value =
+            serde_json::from_slice(&std::fs::read(&with_evidence.binding_path).unwrap()).unwrap();
+        assert_eq!(
+            stored_with_evidence["evidenceDirectory"],
+            evidence_dir.to_string_lossy().as_ref()
+        );
+        // Legacy binding JSON without evidenceDirectory remains readable.
+        let legacy: Binding = serde_json::from_value(json!({
+            "version": 1,
+            "token": "tok",
+            "role": "reviewer",
+            "server": {"command": "/usr/local/bin/suplex", "args": ["mcp", "advisor"]}
+        }))
+        .unwrap();
+        assert!(legacy.evidence_directory.is_none());
         assert_eq!(
             advisor_result_path(&directory, "abc").unwrap(),
             directory.join("turn-abc.advisor-report.json")
@@ -658,6 +880,8 @@ mod tests {
                 AdvisorBridge {
                     role: AdvisorRole::PlannerA,
                     result_path: None,
+                    binding_path: None,
+                    evidence_dir: None,
                 },
                 (server_reader, server_writer),
                 None,
@@ -710,6 +934,8 @@ mod tests {
             initialized["result"]["serverInfo"]["name"],
             "suplex-advisor-report"
         );
+        assert!(initialized["result"]["capabilities"]["tools"].is_object());
+        assert!(initialized["result"]["capabilities"]["resources"].is_object());
         writer
             .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
             .await
@@ -721,6 +947,7 @@ mod tests {
         )
         .await;
         assert_eq!(tools["result"]["tools"][0]["name"], "submit_report");
+        assert_eq!(tools["result"]["tools"][1]["name"], "read_evidence");
         assert_eq!(
             tools["result"]["tools"][0]["inputSchema"]["properties"]["summary"]["minLength"],
             1
@@ -735,6 +962,317 @@ mod tests {
         drop(writer);
         drop(reader);
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_stdio_transport_serves_jailed_evidence_resources_range_reads_and_dynamic_reload() {
+        let root = std::env::temp_dir().join(format!(
+            "suplex-advisor-bridge-evidence-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let runtime_dir = root.join("runtime");
+        let evidence_a = root.join("evidence_a");
+        let evidence_b = root.join("evidence_b");
+        let sibling_evil = root.join("evidence_a_evil");
+        std::fs::create_dir_all(evidence_a.join("attachments")).unwrap();
+        std::fs::create_dir_all(evidence_b.join("attachments")).unwrap();
+        std::fs::create_dir_all(&sibling_evil).unwrap();
+        std::fs::write(root.join("outside.txt"), "outside").unwrap();
+        std::fs::write(sibling_evil.join("patch.diff"), "sibling").unwrap();
+        std::fs::write(
+            evidence_a.join("manifest.json"),
+            json!({"version":1,"files":["a.rs"],"commits":["111"],"attachments":[{"artifactId":"shot","path":"attachments/shot.png","error":null}]}).to_string(),
+        )
+        .unwrap();
+        let patch_a = "diff --git a/a.rs b/a.rs\n-old\n+new café 🚀\n";
+        std::fs::write(evidence_a.join("patch.diff"), patch_a).unwrap();
+        std::fs::write(
+            evidence_a.join("verification.json"),
+            json!({"workerTurns":[]}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            evidence_a.join("attachments/shot.png"),
+            [0x89, b'P', b'N', b'G'],
+        )
+        .unwrap();
+        std::fs::write(evidence_a.join("secret.txt"), "unallowlisted").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            root.join("outside.txt"),
+            evidence_a.join("attachments/escape.txt"),
+        )
+        .unwrap();
+
+        std::fs::write(evidence_b.join("patch.diff"), "second turn diff\n").unwrap();
+        std::fs::write(evidence_b.join("manifest.json"), "{\"version\":1}").unwrap();
+        std::fs::write(evidence_b.join("verification.json"), "{}").unwrap();
+
+        let binding = write_binding(
+            &runtime_dir,
+            AdvisorRole::Reviewer,
+            "/usr/local/bin/suplex",
+            Some(&evidence_a),
+        )
+        .unwrap();
+        let result_path = runtime_dir.join("turn-1.advisor-report.json");
+
+        let (client, server) = tokio::io::duplex(65536);
+        let (server_reader, server_writer) = tokio::io::split(server);
+        let binding_path = binding.binding_path.clone();
+        let capture_path = result_path.clone();
+        let task = tokio::spawn(async move {
+            rmcp::service::serve_directly(
+                AdvisorBridge {
+                    role: AdvisorRole::Reviewer,
+                    result_path: Some(capture_path),
+                    binding_path: Some(binding_path),
+                    evidence_dir: None,
+                },
+                (server_reader, server_writer),
+                None,
+            )
+            .waiting()
+            .await
+            .unwrap();
+        });
+        let (reader, mut writer) = tokio::io::split(client);
+        let mut reader = BufReader::new(reader);
+        async fn exchange(
+            writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+            reader: &mut BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+            request: Value,
+        ) -> Value {
+            writer
+                .write_all(request.to_string().as_bytes())
+                .await
+                .unwrap();
+            writer.write_all(b"\n").await.unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                reader.read_line(&mut line),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+
+        let initialized = exchange(
+            &mut writer,
+            &mut reader,
+            json!({
+                "jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                    "protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"probe","version":"1"}
+                }
+            }),
+        )
+        .await;
+        assert!(initialized["result"]["capabilities"]["resources"].is_object());
+        writer
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            .await
+            .unwrap();
+
+        // resources/list enumerates only allowlisted valid files
+        let listed = exchange(
+            &mut writer,
+            &mut reader,
+            json!({"jsonrpc":"2.0","id":2,"method":"resources/list","params":{}}),
+        )
+        .await;
+        let uris: Vec<&str> = listed["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["uri"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            uris,
+            vec![
+                "suplex-evidence:///attachments/shot.png",
+                "suplex-evidence:///manifest.json",
+                "suplex-evidence:///patch.diff",
+                "suplex-evidence:///verification.json",
+            ]
+        );
+
+        // resources/read text via canonical URI and file:// URI
+        let read_diff = exchange(
+            &mut writer,
+            &mut reader,
+            json!({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"suplex-evidence:///patch.diff"}}),
+        )
+        .await;
+        assert_eq!(read_diff["result"]["contents"][0]["text"], patch_a);
+        assert_eq!(
+            read_diff["result"]["contents"][0]["mimeType"],
+            "text/x-diff"
+        );
+
+        let file_uri = url::Url::from_file_path(evidence_a.join("patch.diff"))
+            .unwrap()
+            .to_string();
+        let read_file_uri = exchange(
+            &mut writer,
+            &mut reader,
+            json!({"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":file_uri}}),
+        )
+        .await;
+        assert_eq!(read_file_uri["result"]["contents"][0]["text"], patch_a);
+
+        // resources/read binary attachment returns base64 blob
+        let read_img = exchange(
+            &mut writer,
+            &mut reader,
+            json!({"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"suplex-evidence:///attachments/shot.png"}}),
+        )
+        .await;
+        assert_eq!(read_img["result"]["contents"][0]["mimeType"], "image/png");
+        assert!(read_img["result"]["contents"][0]["blob"].is_string());
+
+        // resources/read security rejections never return -32601
+        let sibling_uri = url::Url::from_file_path(sibling_evil.join("patch.diff"))
+            .unwrap()
+            .to_string();
+        for (id, bad_uri) in [
+            (6, "suplex-evidence:///../outside.txt"),
+            (7, "suplex-evidence:///secret.txt"),
+            (8, "suplex-evidence:///attachments/escape.txt"),
+            (9, sibling_uri.as_str()),
+        ] {
+            let err = exchange(
+                &mut writer,
+                &mut reader,
+                json!({"jsonrpc":"2.0","id":id,"method":"resources/read","params":{"uri":bad_uri}}),
+            )
+            .await;
+            assert!(
+                err["error"].is_object(),
+                "expected error for {bad_uri}: {err}"
+            );
+            assert_ne!(err["error"]["code"], -32601);
+        }
+
+        // read_evidence pagination + _meta stripping + strict schema rejection
+        let chunk1 = exchange(
+            &mut writer,
+            &mut reader,
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"read_evidence","arguments":{"path":"patch.diff","offset":0,"limit":10,"_meta":{"trace":"ok"}}}}),
+        )
+        .await;
+        assert_eq!(chunk1["result"]["structuredContent"]["path"], "patch.diff");
+        assert_eq!(chunk1["result"]["structuredContent"]["offset"], 0);
+        assert_eq!(chunk1["result"]["structuredContent"]["bytesRead"], 10);
+        assert_eq!(chunk1["result"]["structuredContent"]["eof"], false);
+        let next = chunk1["result"]["structuredContent"]["nextOffset"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(next, 10);
+
+        let chunk2 = exchange(
+            &mut writer,
+            &mut reader,
+            json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"read_evidence","arguments":{"path":"patch.diff","offset":next,"limit":1024}}}),
+        )
+        .await;
+        assert_eq!(chunk2["result"]["structuredContent"]["eof"], true);
+        assert!(chunk2["result"]["structuredContent"]["nextOffset"].is_null());
+        let combined = format!(
+            "{}{}",
+            chunk1["result"]["structuredContent"]["content"]
+                .as_str()
+                .unwrap(),
+            chunk2["result"]["structuredContent"]["content"]
+                .as_str()
+                .unwrap()
+        );
+        assert_eq!(combined, patch_a);
+
+        // Reject unknown field, traversal, unallowlisted, escaping symlink, outside path
+        for (id, args) in [
+            (12, json!({"path":"patch.diff","extra":true})),
+            (13, json!({"path":"../outside.txt"})),
+            (14, json!({"path":"secret.txt"})),
+            (15, json!({"path":"attachments/escape.txt"})),
+            (
+                16,
+                json!({"path":sibling_evil.join("patch.diff").to_string_lossy()}),
+            ),
+            (17, json!({"path":"attachments/shot.png"})),
+        ] {
+            let err = exchange(
+                &mut writer,
+                &mut reader,
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"read_evidence","arguments":args}}),
+            )
+            .await;
+            assert_eq!(
+                err["result"]["isError"], true,
+                "expected isError for {args}: {err}"
+            );
+        }
+
+        // Dynamic reload: rewrite advisor.binding.json to point to evidence_b
+        write_binding(
+            &runtime_dir,
+            AdvisorRole::Reviewer,
+            "/usr/local/bin/suplex",
+            Some(&evidence_b),
+        )
+        .unwrap();
+        let reloaded = exchange(
+            &mut writer,
+            &mut reader,
+            json!({"jsonrpc":"2.0","id":18,"method":"resources/read","params":{"uri":"suplex-evidence:///patch.diff"}}),
+        )
+        .await;
+        assert_eq!(
+            reloaded["result"]["contents"][0]["text"],
+            "second turn diff\n"
+        );
+
+        // Oversized text resource refuses instead of silently truncating
+        let huge = "x".repeat((advisor_evidence::MAX_RESOURCE_TEXT_BYTES + 16) as usize);
+        std::fs::write(evidence_b.join("patch.diff"), &huge).unwrap();
+        let too_large = exchange(
+            &mut writer,
+            &mut reader,
+            json!({"jsonrpc":"2.0","id":19,"method":"resources/read","params":{"uri":"suplex-evidence:///patch.diff"}}),
+        )
+        .await;
+        assert!(
+            too_large["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("read_evidence")
+        );
+
+        // Corrupt binding fails closed on evidence calls
+        std::fs::write(&binding.binding_path, b"{\"version\":2}").unwrap();
+        let bad_binding = exchange(
+            &mut writer,
+            &mut reader,
+            json!({"jsonrpc":"2.0","id":20,"method":"resources/list","params":{}}),
+        )
+        .await;
+        assert!(bad_binding["error"].is_object());
+
+        // submit_report still captures cleanly
+        let submitted = exchange(
+            &mut writer,
+            &mut reader,
+            json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"submit_report","arguments":{"approved":true,"blockingFindings":[],"verification":"passed","verificationSummary":"All checks passed","summary":"Looks good"}}}),
+        )
+        .await;
+        assert_eq!(submitted["result"]["structuredContent"]["approved"], true);
+        assert!(result_path.is_file());
+
+        drop(writer);
+        drop(reader);
+        task.await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn report() -> Value {
@@ -848,6 +1386,7 @@ mod tests {
         let mut prose = report();
         prose["rating"] = json!(2);
         let tools = [
+            json!({"name":"mcp__suplex_advisor__read_evidence","status":"completed","output":"{\"path\":\"patch.diff\",\"offset\":0,\"bytesRead\":4,\"totalBytes\":4,\"eof\":true,\"nextOffset\":null,\"content\":\"diff\"}"}),
             json!({"name":"suplex_advisor_submit_report","status":"error","output":null}),
             tool(
                 &submitted,

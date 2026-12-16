@@ -105,14 +105,19 @@ pub fn claude_arguments(
         ]);
     }
     if role != SessionKind::Worker.as_str() {
-        let bridge = if role == SessionKind::Root.as_str() {
-            "mcp__suplex_root"
+        let bridge: &[&str] = if role == SessionKind::Root.as_str() {
+            &["mcp__suplex_root"]
         } else {
-            "mcp__suplex_advisor__submit_report"
+            &[
+                "mcp__suplex_advisor__submit_report",
+                "mcp__suplex_advisor__read_evidence",
+            ]
         };
-        let allowed = [bridge, "WebFetch", "WebSearch"]
+        let allowed = bridge
+            .iter()
+            .copied()
+            .chain(["WebFetch", "WebSearch"])
             .map(str::to_owned)
-            .into_iter()
             .chain(mcp_tools)
             .collect::<Vec<_>>()
             .join(",");
@@ -183,7 +188,8 @@ fn prepare_session(
         let suplex = suplex
             .to_str()
             .ok_or_else(|| io::Error::other("Suplex executable path is invalid"))?;
-        let binding = advisor_bridge::write_binding(directory, advisor, suplex)?;
+        let binding =
+            advisor_bridge::write_binding(directory, advisor, suplex, scope.evidence_directory)?;
         servers.insert(
             "suplex_advisor".into(),
             json!({"type":"stdio","command":suplex,"args":["mcp","advisor"],"env":{
@@ -595,6 +601,7 @@ mod tests {
             instance_home_directory: instance,
             project_mcp: None,
             project_context_path: None,
+            evidence_directory: None,
             project_environment: &f.empty,
             excluded_environment_keys: &[],
             executable: Some(&f.executable),
@@ -846,8 +853,17 @@ mod tests {
             None,
         );
         scope.workflow.advisor = Some(crate::coordination::advisor_bridge::AdvisorRole::Reviewer);
+        let pinned_evidence = f.root.join("pinned-evidence");
+        scope.evidence_directory = Some(&pinned_evidence);
         let directory = scope.runtime_directory().unwrap();
         prepare_session(&scope, &directory, &f.inherited).unwrap();
+        let binding: Value =
+            serde_json::from_slice(&fs::read(directory.join("advisor.binding.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            binding["evidenceDirectory"],
+            pinned_evidence.to_string_lossy().as_ref()
+        );
         let config: Value =
             serde_json::from_slice(&fs::read(directory.join("mcp.json")).unwrap()).unwrap();
         let bridge = &config["mcpServers"]["suplex_advisor"];
@@ -864,7 +880,7 @@ mod tests {
         assert_eq!(after("--tools"), ROOT_TOOLS);
         assert_eq!(
             after("--allowedTools"),
-            "mcp__suplex_advisor__submit_report,WebFetch,WebSearch"
+            "mcp__suplex_advisor__submit_report,mcp__suplex_advisor__read_evidence,WebFetch,WebSearch"
         );
         assert_eq!(after("--add-dir"), &scope.evidence_root().to_string_lossy());
         assert!(

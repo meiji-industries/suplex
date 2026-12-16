@@ -132,4 +132,29 @@ mod tests {
         assert!(!args.iter().any(|arg| arg.contains("mcp_servers.")));
         assert_eq!(args.last().map(String::as_str), Some("-"));
     }
+
+    #[test]
+    fn advisor_stays_read_only_without_trust_or_writable_add_dir_on_exec_and_resume() {
+        let bridge = BridgeServer {
+            command: "/usr/local/bin/suplex",
+            args: &["mcp".to_owned(), "advisor".to_owned()],
+            environment_names: &[
+                "SUPLEX_ADVISOR_BINDING".to_owned(),
+                "SUPLEX_ADVISOR_TOKEN".to_owned(),
+            ],
+        };
+        for resume in [None, Some("thread-advisor")] {
+            let args = codex_arguments("gpt-6-sol", "medium", Role::Advisor, resume, Some(&bridge));
+            assert!(args.iter().any(|arg| arg == "sandbox_mode=\"read-only\""));
+            assert!(
+                args.iter()
+                    .any(|arg| arg.contains("mcp_servers.suplex_advisor="))
+            );
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| arg == "--trust" || arg == "--add-dir")
+            );
+        }
+    }
 }

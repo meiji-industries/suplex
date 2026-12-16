@@ -476,6 +476,7 @@ fn scope<'a>(
         instance_home_directory: None,
         project_mcp: None,
         project_context_path: None,
+        evidence_directory: None,
         project_environment: &EMPTY,
         excluded_environment_keys: &[],
         executable: Some(&fixture.agy),

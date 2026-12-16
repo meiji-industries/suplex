@@ -416,6 +416,7 @@ fn orphan_older_than_grace(directory: &Path, grace_cutoff: SystemTime) -> bool {
     true
 }
 
+#[derive(Clone, Copy)]
 enum RuntimeBucket {
     Preparation,
     Evidence,
@@ -432,6 +433,18 @@ impl RuntimeBucket {
     }
 }
 
+enum PendingRuntimeDirPrune {
+    Orphan {
+        bucket: RuntimeBucket,
+        name: String,
+        path: PathBuf,
+    },
+    Leftover {
+        task_id: String,
+        path: PathBuf,
+    },
+}
+
 async fn prune_orphan_and_leftover_dirs(
     context: &SweepContext<'_>,
     now: DateTime<Utc>,
@@ -444,13 +457,64 @@ async fn prune_orphan_and_leftover_dirs(
     let Some(grace_cutoff) = SystemTime::from(now).checked_sub(ORPHAN_GRACE) else {
         return Ok(());
     };
+    let candidates = collect_orphan_and_leftover_candidates(context, &runtime, grace_cutoff)?;
     let mut remaining = MAX_ORPHAN_DIRS_PER_PASS;
+    for candidate in candidates {
+        if remaining == 0 || *context.shutdown.borrow() {
+            break;
+        }
+        match candidate {
+            PendingRuntimeDirPrune::Orphan { bucket, name, path } => {
+                if is_orphan_active(context, &bucket, &name, &path) {
+                    continue;
+                }
+                if remove_real_dir_if_exists(&path) {
+                    report.pruned_orphan_dirs += 1;
+                    remaining -= 1;
+                }
+            }
+            PendingRuntimeDirPrune::Leftover { task_id, path } => {
+                if check_task_safe_to_sweep(context, &task_id).await?.is_none() {
+                    continue;
+                }
+                if remove_real_dir_if_exists(&path) {
+                    report.pruned_dirs += 1;
+                    remaining -= 1;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Scan runtime buckets using a single `ReadOnly` database connection and prepared
+/// owner lookup statements so the connection is dropped before any async safety check.
+fn collect_orphan_and_leftover_candidates(
+    context: &SweepContext<'_>,
+    runtime: &Path,
+    grace_cutoff: SystemTime,
+) -> DatabaseResult<Vec<PendingRuntimeDirPrune>> {
+    let database = SuplexDatabase::open(context.database_path, OpenMode::ReadOnly)?;
+    let mut task_stmt = database.connection().prepare(
+        "SELECT t.id, t.archived_at, t.retention_swept_at, c.status \
+         FROM suplex_tasks t \
+         LEFT JOIN suplex_task_controls c ON c.task_id = t.id \
+         WHERE t.id = ?1",
+    )?;
+    let mut session_stmt = database.connection().prepare(
+        "SELECT t.id, t.archived_at, t.retention_swept_at, c.status \
+         FROM suplex_task_sessions s \
+         JOIN suplex_tasks t ON t.id = s.task_id \
+         LEFT JOIN suplex_task_controls c ON c.task_id = t.id \
+         WHERE s.id = ?1",
+    )?;
+    let mut candidates = Vec::new();
     for bucket in [
         RuntimeBucket::Preparation,
         RuntimeBucket::Evidence,
         RuntimeBucket::Sessions,
     ] {
-        if remaining == 0 || *context.shutdown.borrow() {
+        if candidates.len() >= MAX_ORPHAN_DIRS_PER_PASS || *context.shutdown.borrow() {
             break;
         }
         let bucket_dir = runtime.join(bucket.dir_name());
@@ -461,7 +525,7 @@ async fn prune_orphan_and_leftover_dirs(
             continue;
         };
         for entry in entries {
-            if remaining == 0 || *context.shutdown.borrow() {
+            if candidates.len() >= MAX_ORPHAN_DIRS_PER_PASS || *context.shutdown.borrow() {
                 break;
             }
             let Ok(entry) = entry else {
@@ -477,33 +541,32 @@ async fn prune_orphan_and_leftover_dirs(
             if !safe_runtime_id(&name) {
                 continue;
             }
-            let state = lookup_runtime_owner(context.database_path, &bucket, &name)?;
-            match state {
+            let stmt = match bucket {
+                RuntimeBucket::Preparation | RuntimeBucket::Evidence => &mut task_stmt,
+                RuntimeBucket::Sessions => &mut session_stmt,
+            };
+            match lookup_runtime_owner(stmt, &name)? {
                 RuntimeOwnerState::Orphan => {
                     if is_orphan_active(context, &bucket, &name, &path)
                         || !orphan_older_than_grace(&path, grace_cutoff)
                     {
                         continue;
                     }
-                    if remove_real_dir_if_exists(&path) {
-                        report.pruned_orphan_dirs += 1;
-                        remaining -= 1;
-                    }
+                    candidates.push(PendingRuntimeDirPrune::Orphan { bucket, name, path });
                 }
                 RuntimeOwnerState::SweptTask(task_id) => {
-                    if check_task_safe_to_sweep(context, &task_id).await?.is_none() {
+                    if operations::in_progress(&task_id)
+                        || context.live_herdr_tasks.contains(&task_id)
+                    {
                         continue;
                     }
-                    if remove_real_dir_if_exists(&path) {
-                        report.pruned_dirs += 1;
-                        remaining -= 1;
-                    }
+                    candidates.push(PendingRuntimeDirPrune::Leftover { task_id, path });
                 }
                 RuntimeOwnerState::Retained => {}
             }
         }
     }
-    Ok(())
+    Ok(candidates)
 }
 
 enum RuntimeOwnerState {
@@ -520,37 +583,19 @@ struct RuntimeOwnerRow {
 }
 
 fn lookup_runtime_owner(
-    database_path: &Path,
-    bucket: &RuntimeBucket,
+    stmt: &mut rusqlite::Statement<'_>,
     id: &str,
 ) -> DatabaseResult<RuntimeOwnerState> {
-    let database = SuplexDatabase::open(database_path, OpenMode::ReadOnly)?;
-    let decode = |row: &rusqlite::Row<'_>| {
-        Ok(RuntimeOwnerRow {
-            task_id: row.get(0)?,
-            archived_at: row.get(1)?,
-            retention_swept_at: row.get(2)?,
-            status: row.get(3)?,
+    let row = stmt
+        .query_row([id], |row| {
+            Ok(RuntimeOwnerRow {
+                task_id: row.get(0)?,
+                archived_at: row.get(1)?,
+                retention_swept_at: row.get(2)?,
+                status: row.get(3)?,
+            })
         })
-    };
-    let row = match bucket {
-        RuntimeBucket::Preparation | RuntimeBucket::Evidence => database
-            .connection()
-            .query_row(
-                "SELECT t.id, t.archived_at, t.retention_swept_at, c.status FROM suplex_tasks t LEFT JOIN suplex_task_controls c ON c.task_id = t.id WHERE t.id = ?1",
-                [id],
-                decode,
-            )
-            .optional()?,
-        RuntimeBucket::Sessions => database
-            .connection()
-            .query_row(
-                "SELECT t.id, t.archived_at, t.retention_swept_at, c.status FROM suplex_task_sessions s JOIN suplex_tasks t ON t.id = s.task_id LEFT JOIN suplex_task_controls c ON c.task_id = t.id WHERE s.id = ?1",
-                [id],
-                decode,
-            )
-            .optional()?,
-    };
+        .optional()?;
     let Some(owner) = row else {
         return Ok(RuntimeOwnerState::Orphan);
     };

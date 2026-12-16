@@ -1653,6 +1653,11 @@ impl DeliveryOperations {
             ));
         };
         let repository = control.delivery_intent.repository.as_str();
+        if github.actions_write_unavailable(repository).await.is_some() {
+            return Err(Box::new(
+                github_delivery::actions_write_unavailable_failure(),
+            ));
+        }
         let run = github.workflow_run(repository, run_id).await?;
         let pull = match control.delivery_intent.pull_request_number {
             Some(number) => Some(github.get_pull_request(repository, number).await?),
@@ -1817,7 +1822,8 @@ impl DeliveryOperations {
                 .await
             }
             DeliveryOperation::ObserveChecks => {
-                self.observe_checks(&refreshed, &repository, &local).await
+                self.observe_checks(&github, &refreshed, &repository, &local)
+                    .await
             }
             DeliveryOperation::RequestReview => {
                 self.request_review(
@@ -2355,6 +2361,7 @@ impl DeliveryOperations {
     /// TypeScript `observeChecks`: GitHub's exact-head merge response stays authoritative.
     async fn observe_checks(
         &self,
+        github: &ReleasePort<'_>,
         control: &TaskControlRow,
         repository: &str,
         local: &LocalRevisionObservation,
@@ -2364,6 +2371,12 @@ impl DeliveryOperations {
             .checks(control, repository, &control.delivery_intent.head_branch)
             .await?;
         let mut summary = Self::summary(&observed);
+        if let Some(client) = github.github()
+            && let Some(reason) = client.actions_write_unavailable(repository).await
+        {
+            summary["ciRerunAvailable"] = json!(false);
+            summary["ciRerunUnavailableReason"] = json!(reason);
+        }
         if observed.head_sha.as_deref() != Some(local.head_sha.as_str()) {
             summary["note"] = json!(
                 "The pull request head differs from the local head. Push the reviewed head before observing its checks."
@@ -2860,6 +2873,62 @@ impl DeliveryOperations {
         }
         Ok(Some((policy, pull)))
     }
+    async fn cached_ci_rerun_unavailable(&self, control: &TaskControlRow) -> Option<&'static str> {
+        let repository = control.delivery_intent.repository.as_str();
+        if !github_delivery::has_cached_actions_write_denial_for_repository(repository) {
+            return None;
+        }
+        let Ok(ReleasePort::Github(github)) = self.for_task(control.task_id.as_str()).await else {
+            return None;
+        };
+        github.actions_write_unavailable(repository).await
+    }
+
+    pub(crate) async fn observe_for_root(
+        &self,
+        control: &TaskControlRow,
+    ) -> DatabaseResult<(Value, Value)> {
+        if matches!(
+            control.status,
+            TaskStatus::Cancelled | TaskStatus::Delivered
+        ) {
+            return Ok((
+                serde_json::to_value(&control.pull_request)?,
+                json!({"available": true}),
+            ));
+        }
+        if control.delivery_target == DeliveryTarget::LocalWorktree {
+            return Ok((Value::Null, json!({"available": true})));
+        }
+        let observed = self
+            .observe(control.task_id.as_str())
+            .await
+            .map_err(|error| {
+                let code = error
+                    .downcast_ref::<GithubFailure>()
+                    .map(|failure| failure.code)
+                    .or_else(|| DeliveryError::code_of(error.as_ref()));
+                (code, error.to_string())
+            });
+        match observed {
+            Ok(pull) => {
+                let mut github_status = json!({"available": true});
+                if let Some(reason) = self.cached_ci_rerun_unavailable(control).await {
+                    github_status["ciRerunAvailable"] = json!(false);
+                    github_status["ciRerunUnavailableReason"] = json!(reason);
+                }
+                Ok((serde_json::to_value(pull)?, github_status))
+            }
+            Err((None, message)) => Err(DeliveryError::internal(message).into()),
+            Err((Some(code), message)) => Ok((
+                serde_json::to_value(&control.pull_request)?,
+                json!({
+                    "available": false, "code": code, "message": message,
+                    "retry": "Suplex re-observes on its normal cadence; continue local review and repair. Ask a human only for authentication or a missing executable.",
+                }),
+            )),
+        }
+    }
 }
 
 /// The pull request reached the delivery target: merged, or open as the
@@ -2952,44 +3021,13 @@ pub async fn observe_for_root(
     database_path: &Path,
     control: &TaskControlRow,
 ) -> DatabaseResult<(Value, Value)> {
-    if matches!(
-        control.status,
-        TaskStatus::Cancelled | TaskStatus::Delivered
-    ) {
-        return Ok((
-            serde_json::to_value(&control.pull_request)?,
-            json!({"available": true}),
-        ));
-    }
-    if control.delivery_target == DeliveryTarget::LocalWorktree {
-        return Ok((Value::Null, json!({"available": true})));
-    }
     let artifact_root = database_path
         .parent()
         .unwrap_or(Path::new(""))
         .join("artifacts");
-    let operations = DeliveryOperations::new(database_path, &artifact_root);
-    let observed = operations
-        .observe(control.task_id.as_str())
+    DeliveryOperations::new(database_path, &artifact_root)
+        .observe_for_root(control)
         .await
-        .map_err(|error| {
-            let code = error
-                .downcast_ref::<GithubFailure>()
-                .map(|failure| failure.code)
-                .or_else(|| DeliveryError::code_of(error.as_ref()));
-            (code, error.to_string())
-        });
-    match observed {
-        Ok(pull) => Ok((serde_json::to_value(pull)?, json!({"available": true}))),
-        Err((None, message)) => Err(DeliveryError::internal(message).into()),
-        Err((Some(code), message)) => Ok((
-            serde_json::to_value(&control.pull_request)?,
-            json!({
-                "available": false, "code": code, "message": message,
-                "retry": "Suplex re-observes on its normal cadence; continue local review and repair. Ask a human only for authentication or a missing executable.",
-            }),
-        )),
-    }
 }
 
 #[cfg(test)]

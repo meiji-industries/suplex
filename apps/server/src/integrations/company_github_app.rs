@@ -13,7 +13,10 @@ use uuid::Uuid;
 use super::{
     github::{Access, AccessResult, credential_lock, credentials_directory},
     github_app::{Settings, client},
-    github_delivery::normalize_repository,
+    github_delivery::{
+        invalidate_actions_write_denials, invalidate_actions_write_denials_for_app,
+        normalize_repository,
+    },
 };
 use crate::shared::fs::{read_optional, write_private};
 
@@ -386,16 +389,19 @@ impl CompanyApp {
             .map_err(unavailable(ERROR))?
             .error_for_status()
             .map_err(unavailable(ERROR))?;
+        let organization = setup.organization;
+        let app_identity = settings.identity();
         self.save(
             "connection.json",
             &Connection {
-                organization: setup.organization,
+                organization: organization.clone(),
                 app,
                 installation_id,
             },
         )
         .map_err(unavailable(ERROR))?;
         Self::remove(&self.0.join("setup.json")).map_err(unavailable(ERROR))?;
+        invalidate_actions_write_denials_for_app(&app_identity, &organization);
         Ok(())
     }
 
@@ -409,12 +415,25 @@ impl CompanyApp {
 
     pub async fn disconnect(&self) -> AccessResult<()> {
         let _lock = credential_lock(&self.0.join("setup.lock")).await?;
+        let previous = self.read::<Connection>("connection.json");
         Self::remove(&self.0.join("setup.json"))?;
         Self::remove(&self.0.join("connection.json"))?;
         match fs::remove_dir_all(self.0.join("tokens")) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
-            _ => Ok(()),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
         }
+        match previous {
+            Ok(Some(connection)) => {
+                let identity = format!(
+                    "github-app:{}:{}",
+                    connection.app.id, connection.installation_id
+                );
+                invalidate_actions_write_denials_for_app(&identity, &connection.organization);
+            }
+            Ok(None) => {}
+            Err(_) => invalidate_actions_write_denials(),
+        }
+        Ok(())
     }
 
     pub async fn access(&self, repository: &str) -> AccessResult<Option<Access>> {
@@ -637,10 +656,25 @@ mod tests {
         );
         assert!(company.connected_reference().unwrap().is_none());
         state_flag.store(3, Ordering::Relaxed);
+        // Seed a cached actions:write denial for this organization; connecting the App invalidates it.
+        crate::integrations::github_delivery::tests::record_actions_write_denial_for_test(
+            "github-app:10:20",
+            "example-org/selected",
+        );
+        assert!(
+            crate::integrations::github_delivery::has_cached_actions_write_denial_for_repository(
+                "example-org/selected"
+            )
+        );
         company
             .connect_at("admin", Some(setup.state), &api)
             .await
             .unwrap();
+        assert!(
+            !crate::integrations::github_delivery::has_cached_actions_write_denial_for_repository(
+                "example-org/selected"
+            )
+        );
         assert_eq!(
             company.connected_reference().unwrap(),
             Some(CompanyGithubAppReference {
@@ -699,7 +733,21 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        crate::integrations::github_delivery::tests::record_actions_write_denial_for_test(
+            "github-app:10:20",
+            "example-org/selected",
+        );
+        assert!(
+            crate::integrations::github_delivery::has_cached_actions_write_denial_for_repository(
+                "example-org/selected"
+            )
+        );
         company.disconnect().await.unwrap();
+        assert!(
+            !crate::integrations::github_delivery::has_cached_actions_write_denial_for_repository(
+                "example-org/selected"
+            )
+        );
         assert!(company.connected_reference().unwrap().is_none());
         assert!(
             company

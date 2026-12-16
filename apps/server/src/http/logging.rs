@@ -7,6 +7,21 @@ use axum::{
 use serde_json::json;
 use std::time::Instant;
 
+fn http_log_level(method: &str, path: &str, status: u16) -> u8 {
+    if status >= 500 {
+        50
+    } else if status == 405 && path == "/mcp" && matches!(method, "GET" | "HEAD") {
+        // Streamable HTTP MCP clients probe GET/HEAD /mcp for an optional SSE stream.
+        20
+    } else if status >= 400 {
+        40
+    } else if method == "GET" || method == "HEAD" {
+        20
+    } else {
+        30
+    }
+}
+
 pub(super) async fn request(request: Request, next: Next) -> Response {
     let method = request.method().to_string();
     let path = request.uri().path().to_owned();
@@ -20,15 +35,7 @@ pub(super) async fn request(request: Request, next: Next) -> Response {
             let response = next.run(request).await;
             let status = response.status().as_u16();
             super::panics::report_if_internal_error(&method, route.as_deref(), &response);
-            let level = if status >= 500 {
-                50
-            } else if status >= 400 {
-                40
-            } else if method == "GET" || method == "HEAD" {
-                20
-            } else {
-                30
-            };
+            let level = http_log_level(&method, &path, status);
             system_events::emit(json!({
                 "type":"http", "state":"completed", "level":level,
                 "method":method, "url":path, "status":status,
@@ -208,6 +215,111 @@ mod tests {
         let sent = serde_json::to_string(&reports).unwrap();
         for leak in ["ada-private-id", "sk-live", "secret-repo", "/home/ada"] {
             assert!(!sent.contains(leak), "{leak}");
+        }
+    }
+
+    #[test]
+    fn mcp_get_and_head_405_probes_log_at_level_20_without_broadening_other_errors() {
+        assert_eq!(http_log_level("GET", "/mcp", 405), 20);
+        assert_eq!(http_log_level("HEAD", "/mcp", 405), 20);
+        assert_eq!(http_log_level("DELETE", "/mcp", 405), 40);
+        assert_eq!(http_log_level("POST", "/mcp", 405), 40);
+        assert_eq!(http_log_level("POST", "/mcp", 401), 40);
+        assert_eq!(http_log_level("POST", "/mcp", 403), 40);
+        assert_eq!(http_log_level("POST", "/mcp", 500), 50);
+        assert_eq!(http_log_level("GET", "/mcp", 401), 40);
+        assert_eq!(http_log_level("GET", "/mcp", 500), 50);
+        assert_eq!(http_log_level("GET", "/mcp/extra", 405), 40);
+        assert_eq!(http_log_level("GET", "/other", 405), 40);
+        assert_eq!(http_log_level("HEAD", "/other", 405), 40);
+        assert_eq!(http_log_level("GET", "/ok", 200), 20);
+        assert_eq!(http_log_level("POST", "/ok", 200), 30);
+    }
+
+    #[tokio::test]
+    async fn mcp_405_middleware_downgrades_only_get_and_head_on_exact_mcp_path() {
+        use axum::http::{StatusCode, header};
+
+        let logs = system_events::install_for_test();
+        let other = format!("/other-405-{}", uuid::Uuid::new_v4());
+        let before_lines = std::fs::read_to_string(logs.join("system.log"))
+            .map(|raw| raw.lines().count())
+            .unwrap_or(0);
+        let router = Router::new()
+            .route(
+                "/mcp",
+                post(|| async { StatusCode::UNAUTHORIZED })
+                    .get(|| async {
+                        (
+                            StatusCode::METHOD_NOT_ALLOWED,
+                            [(header::ALLOW, "POST")],
+                            axum::Json(json!({"error": "method_not_allowed"})),
+                        )
+                    })
+                    .delete(|| async {
+                        (
+                            StatusCode::METHOD_NOT_ALLOWED,
+                            [(header::ALLOW, "POST")],
+                            axum::Json(json!({"error": "method_not_allowed"})),
+                        )
+                    }),
+            )
+            .route(
+                &other,
+                post(|| async { "ok" }).get(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+            )
+            .layer(axum::middleware::from_fn(request));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::new();
+        for (method, path, expected_status) in [
+            ("GET", "/mcp", 405),
+            ("HEAD", "/mcp", 405),
+            ("DELETE", "/mcp", 405),
+            ("POST", "/mcp", 401),
+            ("GET", other.as_str(), 405),
+        ] {
+            let response = client
+                .request(method.parse().unwrap(), format!("http://{address}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected_status, "{method} {path}");
+        }
+        server.abort();
+        let raw = std::fs::read_to_string(logs.join("system.log")).unwrap();
+        let records: Vec<Value> = raw
+            .lines()
+            .skip(before_lines)
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .filter(|record: &Value| record["type"] == "http")
+            .collect();
+        for (method, path, status, expected_level) in [
+            ("GET", "/mcp", 405, 20),
+            ("HEAD", "/mcp", 405, 20),
+            ("DELETE", "/mcp", 405, 40),
+            ("POST", "/mcp", 401, 40),
+            ("GET", other.as_str(), 405, 40),
+        ] {
+            let matching: Vec<_> = records
+                .iter()
+                .filter(|record| {
+                    record["method"] == method
+                        && record["url"] == path
+                        && record["status"] == status
+                })
+                .collect();
+            assert!(
+                !matching.is_empty(),
+                "expected http log for {method} {path} {status}"
+            );
+            assert!(
+                matching
+                    .iter()
+                    .all(|record| record["level"] == expected_level),
+                "{method} {path} {status}: {matching:?}"
+            );
         }
     }
 }

@@ -74,7 +74,9 @@ fn excerpt(
         offset
     };
     if start > total {
-        return Err("Worker evidence cursor is out of range".into());
+        return Err(format!(
+            "Worker evidence cursor is out of range (requested field:{start}, totalCharacters is {total}; valid field offsets are 0..={total}). Omit cursor on the first call and only pass a nextCursor returned for this same turnId and toolId."
+        ));
     }
     let text = utf16_slice(value, start, max);
     let end = start + utf16_len(&text);
@@ -129,10 +131,10 @@ fn index_tool(tool: &NativeTool, preview: usize) -> Value {
     })
 }
 
-fn index_result(tools: Vec<Value>, next: Option<usize>) -> Value {
+fn index_result(tools: Vec<Value>, total_tools: usize, next: Option<usize>) -> Value {
     let cursor = next.map(|index| format!("index:{index}"));
     json!({
-        "kind":"index", "tools":tools, "nextCursor":cursor,
+        "kind":"index", "totalTools":total_tools, "tools":tools, "nextCursor":cursor,
         "readMore":cursor.map(|value| format!("Continue the compact tool index with cursor {value}.")),
     })
 }
@@ -140,8 +142,13 @@ fn index_result(tools: Vec<Value>, next: Option<usize>) -> Value {
 fn index(tools: &[NativeTool], query: &EvidenceQuery) -> Result<Value, String> {
     let start = cursor_offset(query.cursor.as_deref(), "index")?;
     if start > tools.len() {
-        return Err("Worker evidence cursor is out of range".into());
+        return Err(format!(
+            "Worker evidence cursor is out of range (requested index:{start}, totalTools is {}; valid index offsets are 0..={}). Omit cursor on the first call and only pass a nextCursor returned for this same turnId.",
+            tools.len(),
+            tools.len()
+        ));
     }
+    let total_tools = tools.len();
     let mut indexed = Vec::new();
     let mut tool_index = start;
     while tool_index < tools.len() {
@@ -151,6 +158,7 @@ fn index(tools: &[NativeTool], query: &EvidenceQuery) -> Result<Value, String> {
             let mut preview = 200;
             while utf16_len(&js_json::stringify(&index_result(
                 vec![candidate.clone()],
+                total_tools,
                 next,
             ))) > query.max_characters
             {
@@ -162,6 +170,7 @@ fn index(tools: &[NativeTool], query: &EvidenceQuery) -> Result<Value, String> {
             }
             if utf16_len(&js_json::stringify(&index_result(
                 vec![candidate.clone()],
+                total_tools,
                 next,
             ))) > query.max_characters
             {
@@ -170,7 +179,12 @@ fn index(tools: &[NativeTool], query: &EvidenceQuery) -> Result<Value, String> {
         }
         let mut proposed = indexed.clone();
         proposed.push(candidate.clone());
-        if utf16_len(&js_json::stringify(&index_result(proposed, next))) > query.max_characters {
+        if utf16_len(&js_json::stringify(&index_result(
+            proposed,
+            total_tools,
+            next,
+        ))) > query.max_characters
+        {
             break;
         }
         indexed.push(candidate);
@@ -178,6 +192,7 @@ fn index(tools: &[NativeTool], query: &EvidenceQuery) -> Result<Value, String> {
     }
     Ok(index_result(
         indexed,
+        total_tools,
         (tool_index < tools.len()).then_some(tool_index),
     ))
 }
@@ -282,6 +297,7 @@ mod tests {
             .collect::<Vec<_>>();
         let first = read(&tools, &query(1000)).unwrap();
         assert_eq!(first["kind"], "index");
+        assert_eq!(first["totalTools"], 1000);
         assert!(!first["tools"].as_array().unwrap().is_empty());
         assert!(first["nextCursor"].as_str().unwrap().starts_with("index:"));
         assert!(utf16_len(&js_json::stringify(&first)) <= 1000);
@@ -319,5 +335,30 @@ mod tests {
                 .unwrap_err()
                 .contains("only valid for head")
         );
+    }
+
+    #[test]
+    fn out_of_range_cursors_report_valid_bounds_and_recovery_guidance() {
+        let tools = vec![
+            tool("tool-0", "pnpm lint", "ok"),
+            tool("tool-1", "pnpm test", "12345"),
+        ];
+        let mut index_oob = query(1000);
+        index_oob.cursor = Some("index:5".into());
+        let err = read(&tools, &index_oob).unwrap_err();
+        assert!(err.starts_with("Worker evidence cursor is out of range"));
+        assert!(err.contains("totalTools is 2"));
+        assert!(err.contains("0..=2"));
+        assert!(err.contains("nextCursor"));
+
+        let mut field_oob = query(1000);
+        field_oob.tool_id = Some("tool-1".into());
+        field_oob.position = Some(EvidencePosition::Head);
+        field_oob.cursor = Some("field:99".into());
+        let err = read(&tools, &field_oob).unwrap_err();
+        assert!(err.starts_with("Worker evidence cursor is out of range"));
+        assert!(err.contains("totalCharacters is 5"));
+        assert!(err.contains("0..=5"));
+        assert!(err.contains("nextCursor"));
     }
 }

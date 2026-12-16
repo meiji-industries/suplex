@@ -2,7 +2,9 @@
 //! the pure delivery policy over Suplex-owned review records. Sessions, turns,
 //! and review records use their persisted JSON shapes.
 
+use regex::Regex;
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 use ts_rs::TS;
 
 use serde::{Deserialize, Serialize};
@@ -156,6 +158,53 @@ pub struct WorkflowState {
     /// prerequisites no longer hold native dispatch. Plan limits still apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_start: Option<bool>,
+    /// Internal review-and-repair trajectory bookkeeping for `refine_pull_request`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refine_loop: Option<RefineLoopState>,
+}
+
+/// Durable review-and-repair trajectory state for `refine_pull_request`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefineLoopState {
+    #[serde(default)]
+    pub rounds: Vec<RefineRoundRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_question_id: Option<String>,
+    #[serde(default)]
+    pub reset_after_round: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_guided_rounds: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_override: Option<ReviewRange>,
+}
+
+/// One valid completed Rater round recorded for stagnation and oscillation detection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefineRoundRecord {
+    pub round: u32,
+    pub turn_id: String,
+    pub head_sha: String,
+    pub rating: i64,
+    pub verification: String,
+    pub blocking_findings: Vec<String>,
+    pub finding_signatures: Vec<String>,
+    pub recorded_at: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefineLoopBreakReason {
+    ScorePlateau,
+    Oscillation,
+    RepeatedFindings,
+    GuidedRoundExhausted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefineLoopDecision {
+    Continue,
+    Pause(RefineLoopBreakReason),
 }
 
 /// Provider sign-in pause bound to the open question id that raised it.
@@ -193,6 +242,7 @@ impl Default for WorkflowState {
             plan_approval: None,
             provider_auth: None,
             manual_start: None,
+            refine_loop: None,
         }
     }
 }
@@ -286,11 +336,198 @@ fn short(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
 }
 
+fn verified_str(verification: &str) -> bool {
+    matches!(verification, "passed" | "not_applicable" | "pending")
+}
+
 fn verified(verification: &Value) -> bool {
-    matches!(
-        verification.as_str(),
-        Some("passed" | "not_applicable" | "pending")
-    )
+    verification.as_str().is_some_and(verified_str)
+}
+
+/// Normalize one blocking finding into a drift-resistant signature so line or
+/// column shifts and trailing punctuation do not mask repeated findings.
+pub fn normalize_finding_signature(finding: &str) -> String {
+    static COLON_LINE_RE: OnceLock<Regex> = OnceLock::new();
+    static LABELLED_LINE_RE: OnceLock<Regex> = OnceLock::new();
+    static HASH_LINE_RE: OnceLock<Regex> = OnceLock::new();
+    static WORD_LINE_RE: OnceLock<Regex> = OnceLock::new();
+
+    let colon_line = COLON_LINE_RE
+        .get_or_init(|| Regex::new(r":\d+(?:[:-]\d+)*").expect("valid line/column regex"));
+    let labelled_line = LABELLED_LINE_RE
+        .get_or_init(|| Regex::new(r":l\d+(?:[-–—]l?\d+)?\b").expect("valid :L regex"));
+    let hash_line =
+        HASH_LINE_RE.get_or_init(|| Regex::new(r"#l\d+(?:[-–—]l?\d+)?\b").expect("valid #L regex"));
+    let word_line = WORD_LINE_RE.get_or_init(|| {
+        Regex::new(
+            r"\blines?\s+\d+(?:\s*[-–—]\s*\d+)?(?:\s*,?\s*col(?:umn)?s?\s+\d+(?:\s*[-–—]\s*\d+)?)?",
+        )
+        .expect("valid line-word regex")
+    });
+
+    let lowered = finding.trim().to_ascii_lowercase();
+    let without_colon = colon_line.replace_all(&lowered, "");
+    let without_labelled = labelled_line.replace_all(&without_colon, "");
+    let without_hash = hash_line.replace_all(&without_labelled, "");
+    let normalized_words = word_line.replace_all(&without_hash, "line");
+    let collapsed = normalized_words
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    collapsed
+        .trim_end_matches(['.', ',', ';', ':', '!', '?'])
+        .trim()
+        .to_owned()
+}
+
+pub fn finding_signatures(blocking_findings: &[String]) -> Vec<String> {
+    let mut signatures = blocking_findings
+        .iter()
+        .map(|finding| normalize_finding_signature(finding))
+        .filter(|signature| !signature.is_empty())
+        .collect::<Vec<_>>();
+    signatures.sort();
+    signatures.dedup();
+    signatures
+}
+
+pub fn round_passes(round: &RefineRoundRecord) -> bool {
+    round.rating >= REPAIR_RATING_TARGET
+        && round.blocking_findings.is_empty()
+        && verified_str(&round.verification)
+}
+
+pub fn refine_round_from_review(record: &ReviewRecord, round: u32) -> Option<RefineRoundRecord> {
+    if record.role != AdvisorRole::Rater {
+        return None;
+    }
+    let result = record.result.as_ref()?;
+    let rating = result["rating"].as_i64().unwrap_or(0);
+    let verification = result["verification"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let blocking_findings = result["blockingFindings"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let finding_signatures = finding_signatures(&blocking_findings);
+    Some(RefineRoundRecord {
+        round,
+        turn_id: record.turn_id.clone(),
+        head_sha: record.range.head_sha.clone(),
+        rating,
+        verification,
+        blocking_findings,
+        finding_signatures,
+        recorded_at: record.recorded_at.clone(),
+    })
+}
+
+/// Hydrate durable loop trajectory from existing valid Rater reviews when an
+/// in-flight task predates `refine_loop`.
+pub fn hydrate_refine_loop(state: &WorkflowState) -> RefineLoopState {
+    if let Some(existing) = &state.refine_loop {
+        return existing.clone();
+    }
+    let mut rounds = Vec::new();
+    for review in &state.reviews {
+        let next_round = (rounds.len() + 1) as u32;
+        if let Some(record) = refine_round_from_review(review, next_round) {
+            rounds.push(record);
+        }
+    }
+    RefineLoopState {
+        rounds,
+        ..RefineLoopState::default()
+    }
+}
+
+/// Count valid completed Rater rounds for this task, hydrating from `reviews`
+/// when `refine_loop` has not yet been persisted.
+pub fn completed_rater_rounds(state: &WorkflowState) -> usize {
+    match &state.refine_loop {
+        Some(refine_loop) if !refine_loop.rounds.is_empty() => refine_loop.rounds.len(),
+        _ => state
+            .reviews
+            .iter()
+            .filter(|record| record.role == AdvisorRole::Rater && record.result.is_some())
+            .count(),
+    }
+}
+
+/// Prior valid Rater scores in chronological order.
+pub fn prior_rater_ratings(state: &WorkflowState) -> Vec<i64> {
+    match &state.refine_loop {
+        Some(refine_loop) if !refine_loop.rounds.is_empty() => refine_loop
+            .rounds
+            .iter()
+            .map(|round| round.rating)
+            .collect(),
+        _ => state
+            .reviews
+            .iter()
+            .filter(|record| record.role == AdvisorRole::Rater)
+            .filter_map(|record| record.result.as_ref())
+            .map(|result| result["rating"].as_i64().unwrap_or(0))
+            .collect(),
+    }
+}
+
+/// Pure stagnation and oscillation detector over the active window of valid
+/// `refine_pull_request` Rater rounds.
+pub fn evaluate_refine_loop(state: &RefineLoopState) -> RefineLoopDecision {
+    let start = state.reset_after_round.min(state.rounds.len());
+    let window = &state.rounds[start..];
+    let Some(latest) = window.last() else {
+        return RefineLoopDecision::Continue;
+    };
+    if round_passes(latest) {
+        return RefineLoopDecision::Continue;
+    }
+    if state.remaining_guided_rounds == Some(0) {
+        return RefineLoopDecision::Pause(RefineLoopBreakReason::GuidedRoundExhausted);
+    }
+    if window.len() >= 3 {
+        let a = &window[window.len() - 3];
+        let b = &window[window.len() - 2];
+        let c = &window[window.len() - 1];
+        if b.rating <= a.rating && c.rating <= a.rating {
+            return RefineLoopDecision::Pause(RefineLoopBreakReason::ScorePlateau);
+        }
+        if !c.finding_signatures.is_empty() {
+            if c.finding_signatures == a.finding_signatures && c.rating <= a.rating {
+                return RefineLoopDecision::Pause(RefineLoopBreakReason::Oscillation);
+            }
+            if a.finding_signatures == b.finding_signatures
+                && b.finding_signatures == c.finding_signatures
+            {
+                return RefineLoopDecision::Pause(RefineLoopBreakReason::RepeatedFindings);
+            }
+        }
+    }
+    RefineLoopDecision::Continue
+}
+
+fn accepted_refine_override_applies(state: &WorkflowState, actual: &ReviewRange) -> bool {
+    let Some(override_range) = state
+        .refine_loop
+        .as_ref()
+        .and_then(|refine_loop| refine_loop.accepted_override.as_ref())
+    else {
+        return false;
+    };
+    if !same_range(override_range, actual) {
+        return false;
+    }
+    latest_review(&state.reviews, AdvisorRole::Rater)
+        .is_some_and(|latest| latest.result.is_some() && same_range(&latest.range, actual))
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -606,9 +843,17 @@ pub fn workflow_ready_for_delivery(
                 Err("Approve then build requires a completed Worker build of the user-approved plan before delivery.".into())
             }
         }
-        Workflow::IndependentReview | Workflow::RefinePullRequest => {
-            review_gate(workflow, &state.reviews, actual)
-        }
+        Workflow::IndependentReview => review_gate(workflow, &state.reviews, actual),
+        Workflow::RefinePullRequest => match review_gate(workflow, &state.reviews, actual) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if accepted_refine_override_applies(state, actual) {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+        },
     }
 }
 

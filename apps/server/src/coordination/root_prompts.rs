@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use super::workflows::Workflow;
+use super::workflows::{RefineLoopBreakReason, RefineRoundRecord, Workflow};
 use crate::shared::js_json;
 use crate::tasks::control::{DependencyRow, SessionKind, TaskControlRow, TaskStatus};
 
@@ -345,6 +345,8 @@ pub struct AdvisorAssignment<'a> {
     pub brief: Option<&'a str>,
     pub prior_findings: Option<&'a [String]>,
     pub repair_evidence: Option<&'a [String]>,
+    pub review_round: Option<u32>,
+    pub prior_ratings: Option<&'a [i64]>,
 }
 
 /// TypeScript `composeAdvisorAssignment`.
@@ -441,6 +443,23 @@ pub fn compose_advisor_assignment(input: &AdvisorAssignment<'_>) -> String {
         ));
     }
     if input.role == AdvisorRole::Rater.as_str() {
+        if let Some(round) = input.review_round.filter(|round| *round >= 3) {
+            let history = input
+                .prior_ratings
+                .filter(|ratings| !ratings.is_empty())
+                .map(|ratings| {
+                    let scores = ratings
+                        .iter()
+                        .map(|rating| format!("{rating}/10"))
+                        .collect::<Vec<_>>()
+                        .join(" -> ");
+                    format!(" Prior ratings: {scores}.")
+                })
+                .unwrap_or_default();
+            sections.push(format!(
+                "Late-round review focus (round {round}):{history}\nFocus strictly on unresolved prior blocking findings and genuine correctness, security, data-loss, behavioral regression, or necessary verification defects. Do not introduce new minor style, naming, formatting, or refactor nits that are not required for merge readiness. If all unresolved blockers and necessary verification are satisfied, rate 9 or above with an empty blockingFindings array."
+            ));
+        }
         if let Some(findings) = input.prior_findings.filter(|findings| !findings.is_empty()) {
             let findings = findings
                 .iter()
@@ -542,10 +561,92 @@ pub fn worker_result_wake(
     )
 }
 
+/// Fixed STE-compliant option labels and descriptions for a `refine_pull_request`
+/// plateau or oscillation pause.
+pub const ACCEPT_CURRENT_LABEL: &str = "Accept the current pull request";
+pub const ACCEPT_CURRENT_DESCRIPTION: &str = "Coordinator delivers this reviewed revision without another repair round. GitHub checks still apply.";
+pub const ONE_MORE_ROUND_LABEL: &str = "Continue with one repair round";
+pub const ONE_MORE_ROUND_DESCRIPTION: &str = "Coordinator runs one more repair and rating round. Write guidance in Other to redirect the repair.";
+pub const CANCEL_TASK_LABEL: &str = "Cancel the task";
+pub const CANCEL_TASK_DESCRIPTION: &str = "Coordinator stops the task and publishes nothing. Suplex keeps the worktree and the pull request as they are.";
+
+pub fn refine_loop_pause_options() -> Value {
+    serde_json::json!([
+        {
+            "label": ACCEPT_CURRENT_LABEL,
+            "description": ACCEPT_CURRENT_DESCRIPTION,
+            "recommended": false
+        },
+        {
+            "label": ONE_MORE_ROUND_LABEL,
+            "description": ONE_MORE_ROUND_DESCRIPTION,
+            "recommended": false
+        },
+        {
+            "label": CANCEL_TASK_LABEL,
+            "description": CANCEL_TASK_DESCRIPTION,
+            "recommended": false
+        }
+    ])
+}
+
+pub fn refine_loop_pause_question(
+    reason: RefineLoopBreakReason,
+    rounds: &[RefineRoundRecord],
+) -> String {
+    let reason_text = match reason {
+        RefineLoopBreakReason::ScorePlateau => {
+            "Suplex paused this task because the Rater rating did not improve across the last three rounds."
+        }
+        RefineLoopBreakReason::Oscillation => {
+            "Suplex paused this task because the Rater findings returned to an earlier finding set without a higher rating."
+        }
+        RefineLoopBreakReason::RepeatedFindings => {
+            "Suplex paused this task because Rater reported the same blocking findings across the last three rounds."
+        }
+        RefineLoopBreakReason::GuidedRoundExhausted => {
+            "Suplex paused this task because the extra repair round did not reach a passing Rater rating."
+        }
+    };
+    let history = rounds
+        .iter()
+        .map(|round| {
+            let verification = if round.verification.is_empty() {
+                "unknown"
+            } else {
+                round.verification.as_str()
+            };
+            let count = round.blocking_findings.len();
+            let noun = if count == 1 { "finding" } else { "findings" };
+            format!(
+                "- Round {}: {}/10 (verification: {verification}, {count} blocking {noun})",
+                round.round, round.rating
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let remaining = rounds
+        .last()
+        .filter(|round| !round.blocking_findings.is_empty())
+        .map(|round| {
+            round
+                .blocking_findings
+                .iter()
+                .map(|finding| format!("- {finding}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_else(|| "None reported.".to_owned());
+    format!(
+        "How should Suplex continue this pull request repair?\n\n{reason_text} Suplex keeps the worktree, the branch, the commits, and the review history.\n\nRating history:\n{history}\n\nRemaining blocking findings:\n{remaining}\n\nSelect a decision below, or write instructions in Other."
+    )
+}
+
 /// TypeScript `advisorResultWake`, including its single double-space collapse.
 pub fn advisor_result_wake(
     role: &str,
     receipt_id: &str,
+    turn_id: Option<&str>,
     valid: bool,
     summary: &str,
     observation: &str,
@@ -557,11 +658,15 @@ pub fn advisor_result_wake(
         )
     } else {
         match role {
-            "reviewer" => "If Reviewer approved the current range, request delivery. If only current-head CI evidence is missing, inspect and push the branch, collect the checks, and request a fresh Reviewer assessment. Otherwise delegate a coherent Worker repair for every blocking finding, inspect the result, and request a new Reviewer assessment.",
-            "rater" => "Rater owns quality assessment. If the rating is at least 9 with no blocking findings and adequate verification, inspect only delivery integrity: objective scope, unrelated or unpublished work, real check evidence, and teammate or base integration. Do not delegate source repairs from your own code-quality opinion. Source repairs require a Rater report and its advisorTurnId. If you suspect Rater missed a serious defect, request a fresh Rater assessment. After a passing rating, delegate Worker only for teammate pushes, base conflicts, or CI failures, then request a fresh Rater assessment. Otherwise delegate planned Worker implementation only for this Rater report's findings, with advisorTurnId set to this Rater report turn. If only verification is missing, delegate a bounded verification assignment first.",
-            _ => "This individual planner result is available for a retry or historical session. When a Combined pair settles, read both complete plan reports and relevant source, write one combined plan, and delegate Worker with both candidateTurnIds.",
+            "reviewer" => "If Reviewer approved the current range, request delivery. If only current-head CI evidence is missing, inspect and push the branch, collect the checks, and request a fresh Reviewer assessment. Otherwise delegate a coherent Worker repair for every blocking finding, inspect the result, and request a new Reviewer assessment.".to_owned(),
+            "rater" => match turn_id.filter(|id| !id.is_empty()) {
+                Some(turn_id) => format!(
+                    "Latest valid Rater advisorTurnId: {turn_id}. Rater owns quality assessment. If the rating is at least 9 with no blocking findings and adequate verification, inspect only delivery integrity: objective scope, unrelated or unpublished work, real check evidence, and teammate or base integration. Do not delegate source repairs from your own code-quality opinion. Source repairs require a Rater report and its advisorTurnId. If you suspect Rater missed a serious defect, request a fresh Rater assessment. After a passing rating, delegate Worker only for teammate pushes, base conflicts, or CI failures, then request a fresh Rater assessment. Otherwise delegate planned Worker implementation only for this Rater report's findings, with advisorTurnId set to {turn_id}. If only verification is missing, delegate a bounded verification assignment first."
+                ),
+                None => "Rater owns quality assessment. If the rating is at least 9 with no blocking findings and adequate verification, inspect only delivery integrity: objective scope, unrelated or unpublished work, real check evidence, and teammate or base integration. Do not delegate source repairs from your own code-quality opinion. Source repairs require a Rater report and its advisorTurnId. If you suspect Rater missed a serious defect, request a fresh Rater assessment. After a passing rating, delegate Worker only for teammate pushes, base conflicts, or CI failures, then request a fresh Rater assessment. Otherwise delegate planned Worker implementation only for this Rater report's findings, with advisorTurnId set to this Rater report turn. If only verification is missing, delegate a bounded verification assignment first.".to_owned(),
+            },
+            _ => "This individual planner result is available for a retry or historical session. When a Combined pair settles, read both complete plan reports and relevant source, write one combined plan, and delegate Worker with both candidateTurnIds.".to_owned(),
         }
-        .to_owned()
     };
     format!(
         "{label} result {receipt_id}. {} {next}\n\n{observation}",
@@ -901,6 +1006,8 @@ mod tests {
                 brief: None,
                 prior_findings: None,
                 repair_evidence: None,
+                review_round: None,
+                prior_ratings: None,
             })
         };
         let skipped = json!({"runProjectTests":false,"verificationCommand":"pnpm check"});
@@ -989,6 +1096,8 @@ mod tests {
             brief: None,
             prior_findings: Some(&findings),
             repair_evidence: Some(&repairs),
+            review_round: None,
+            prior_ratings: None,
         });
         assert_eq!(rater, include_str!("prompts/example_advisor_rater.txt"));
         let empty = crate::coordination::workflows::ReviewRange {
@@ -1012,6 +1121,8 @@ mod tests {
             brief: Some("Plan and criteria"),
             prior_findings: None,
             repair_evidence: None,
+            review_round: None,
+            prior_ratings: None,
         });
         assert_eq!(
             reviewer,
@@ -1111,6 +1222,7 @@ mod tests {
                 advisor_result_wake(
                     "reviewer",
                     "r2",
+                    Some("turn-rev"),
                     true,
                     "Approved with 0 blocking finding(s); verification passed.",
                     "{\"state\":\"completed\"}",
@@ -1118,11 +1230,11 @@ mod tests {
                 include_str!("prompts/example_wake_advisor_reviewer_valid.txt"),
             ),
             (
-                advisor_result_wake("rater", "r2", false, "bad json", "{}"),
+                advisor_result_wake("rater", "r2", Some("turn-bad"), false, "bad json", "{}"),
                 include_str!("prompts/example_wake_advisor_rater_invalid.txt"),
             ),
             (
-                advisor_result_wake("planner_b", "r2", true, "Plan", "{}"),
+                advisor_result_wake("planner_b", "r2", Some("turn-plan"), true, "Plan", "{}"),
                 include_str!("prompts/example_wake_advisor_planner_valid.txt"),
             ),
         ];
@@ -1210,6 +1322,8 @@ mod tests {
                 brief: None,
                 prior_findings: None,
                 repair_evidence: None,
+                review_round: None,
+                prior_ratings: None,
             });
             assert!(
                 advisor.contains("runProjectTests is false")
@@ -1308,6 +1422,8 @@ mod tests {
                 brief: None,
                 prior_findings: Some(&findings),
                 repair_evidence: Some(&repairs),
+                review_round: None,
+                prior_ratings: None,
             });
             assert_eq!(
                 rater,
@@ -1335,6 +1451,8 @@ mod tests {
                 brief: Some("Plan and criteria"),
                 prior_findings: None,
                 repair_evidence: None,
+                review_round: None,
+                prior_ratings: None,
             });
             assert_eq!(
                 reviewer,
@@ -1365,6 +1483,8 @@ mod tests {
                 brief: (role == "reviewer").then_some("Plan and criteria"),
                 prior_findings: None,
                 repair_evidence: None,
+                review_round: None,
+                prior_ratings: None,
             })
         };
         let calibration = include_str!("prompts/calibration_astra_review.txt").trim();
@@ -1428,5 +1548,59 @@ mod tests {
                 "if this runtime only inspects local files through a read-only shell, use read-only commands strictly to read source, Git state, and supplied evidence."
             ));
         }
+    }
+
+    #[test]
+    fn refine_loop_pause_copy_follows_ste_rules_for_all_reasons() {
+        let rounds = vec![
+            RefineRoundRecord {
+                round: 1,
+                turn_id: "t1".into(),
+                head_sha: "b".repeat(40),
+                rating: 8,
+                verification: "passed".into(),
+                blocking_findings: vec!["src/a.rs:10: missing guard".into()],
+                finding_signatures: vec!["src/a.rs: missing guard".into()],
+                recorded_at: "2026-10-01T12:00:00.000Z".into(),
+            },
+            RefineRoundRecord {
+                round: 2,
+                turn_id: "t2".into(),
+                head_sha: "c".repeat(40),
+                rating: 8,
+                verification: "passed".into(),
+                blocking_findings: vec![],
+                finding_signatures: vec![],
+                recorded_at: "2026-10-01T12:05:00.000Z".into(),
+            },
+        ];
+        for reason in [
+            RefineLoopBreakReason::ScorePlateau,
+            RefineLoopBreakReason::Oscillation,
+            RefineLoopBreakReason::RepeatedFindings,
+            RefineLoopBreakReason::GuidedRoundExhausted,
+        ] {
+            let question = refine_loop_pause_question(reason, &rounds);
+            assert!(question.lines().next().unwrap().ends_with('?'));
+            assert!(question.contains(
+                "Suplex keeps the worktree, the branch, the commits, and the review history."
+            ));
+            assert!(
+                question.contains("- Round 1: 8/10 (verification: passed, 1 blocking finding)")
+            );
+            assert!(
+                question.contains("- Round 2: 8/10 (verification: passed, 0 blocking findings)")
+            );
+            assert!(question.contains("None reported."));
+            for forbidden in ["—", ";", "…", "...", "don't", "didn't", "won't", "can't"] {
+                assert!(!question.contains(forbidden), "{reason:?}: {question}");
+            }
+        }
+        let options = refine_loop_pause_options();
+        let list = options.as_array().unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0]["label"], ACCEPT_CURRENT_LABEL);
+        assert_eq!(list[1]["label"], ONE_MORE_ROUND_LABEL);
+        assert_eq!(list[2]["label"], CANCEL_TASK_LABEL);
     }
 }

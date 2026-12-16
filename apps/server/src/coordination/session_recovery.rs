@@ -157,7 +157,7 @@ pub async fn finish_delegate_turn(
     let native_turn_id = (state == "completed").then_some(turn.id.as_str());
     let record =
         |database: &mut SuplexDatabase, observation: &str, wake: &str, review: Option<&Value>| {
-            root_session_store::record_standard_worker_result_and_wake(
+            root_session_store::record_delegate_result(
                 database,
                 &StandardWorkerResult {
                     task_id: &session.task_id,
@@ -171,7 +171,7 @@ pub async fn finish_delegate_turn(
                 },
                 Utc::now(),
             )
-            .map(|wake| wake.is_some())
+            .map(|outcome| !matches!(outcome, root_session_store::DelegateResultOutcome::NoWake))
         };
     if let Some(role) = session_row.advisor_role
         && input["kind"] == "advisor"
@@ -206,6 +206,7 @@ pub async fn finish_delegate_turn(
         let wake = root_prompts::advisor_result_wake(
             role.as_str(),
             &receipt,
+            Some(&turn.id),
             outcome.is_ok(),
             &advisor_summary(&outcome),
             &observation,

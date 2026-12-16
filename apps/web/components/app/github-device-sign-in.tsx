@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactElement } from "react";
 
 import { GitHubDevicePollResponseSchema, GitHubDeviceStartResponseSchema, type GitHubDevicePollResponse, type GitHubDeviceStartResponse } from "../../contracts/github-auth.js";
 import { readJsonUnchecked } from "../../lib/api.js";
+import { isAuthSuspended, useAuthSuspended } from "../../lib/auth-session.js";
 import { copyToClipboard } from "../../lib/clipboard.js";
 import { getGitHubAuthStatus } from "../../features/settings/lib/github-auth-api.js";
 import { ToolActionButton } from "./tool-action-button.js";
@@ -10,6 +11,7 @@ import { Spinner } from "../ui/spinner.js";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "../ui/dialog.js";
 
 export function GithubDeviceSignIn({ onConnected, label, primary = false }: { onConnected: () => Promise<void>; label?: string; primary?: boolean }): ReactElement {
+  const authSuspended = useAuthSuspended();
   const [open, setOpen] = useState(false);
   const [flow, setFlow] = useState<GitHubDeviceStartResponse>();
   const [nextPollAt, setNextPollAt] = useState<string>();
@@ -20,14 +22,16 @@ export function GithubDeviceSignIn({ onConnected, label, primary = false }: { on
   const [deviceUnavailable, setDeviceUnavailable] = useState(false);
 
   useEffect(() => {
-    if (!flow || !nextPollAt) return undefined;
+    if (!flow || !nextPollAt || authSuspended) return undefined;
     const delay = Math.max(0, Date.parse(nextPollAt) - Date.now());
     const timer = window.setTimeout(() => {
       const retry = (): void => {
+        if (isAuthSuspended()) return;
         setNextPollAt(new Date(Date.now() + 5000).toISOString());
         setMessage("Suplex could not check GitHub sign-in. Suplex will retry.");
       };
       const poll = async (): Promise<void> => {
+        if (isAuthSuspended()) return;
         let result: GitHubDevicePollResponse | undefined;
         try {
           result = GitHubDevicePollResponseSchema.parse(await readJsonUnchecked<unknown>("/api/github/device/poll", {
@@ -41,7 +45,7 @@ export function GithubDeviceSignIn({ onConnected, label, primary = false }: { on
           } catch { /* The status check may fail with the same network error. */ }
         }
         if (!result) {
-          retry();
+          if (!isAuthSuspended()) retry();
           return;
         }
         if (result.status === "pending") {
@@ -65,7 +69,7 @@ export function GithubDeviceSignIn({ onConnected, label, primary = false }: { on
       void poll().catch(retry);
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [flow, nextPollAt, onConnected]);
+  }, [authSuspended, flow, nextPollAt, onConnected]);
 
   const start = async (): Promise<void> => {
     setBusy(true);

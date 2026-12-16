@@ -20,7 +20,7 @@ import type { MoveOutcome } from "../../contracts/generated/MoveOutcome.js";
 import type { MoveResponse } from "../../contracts/generated/MoveResponse.js";
 import type { MoveRunResponse } from "../../contracts/generated/MoveRunResponse.js";
 import type { TaskListTask } from "../../contracts/task-responses.js";
-import { withCompany } from "../../lib/api.js";
+import { taskPath, withCompany } from "../../lib/api.js";
 import { ApplicationFrame } from "../../shell/application-frame.js";
 import { useCommandMenuActions, type CommandMenuAction } from "../../shell/command-menu-actions.js";
 import { useCompanyContext } from "../../shell/company-context.js";
@@ -154,7 +154,7 @@ export function MovesView(): ReactElement {
     reload();
     const taskId = run.runner === "task" ? run.outcomes[0]?.taskId : undefined;
     if (runsInTerminal(run.runner)) navigate(withCompany(`/moves/${run.moveId}/runs/${run.id}`, companyId));
-    else if (taskId) navigate(withCompany(`/tasks/${taskId}`, companyId));
+    else if (taskId) navigate(taskPath(tasks.find(task => task.id === taskId) ?? { id: taskId }));
     else if (moveId !== run.moveId || runId) navigate(withCompany(`/moves/${run.moveId}`, companyId));
   };
   const headerPrimary = selected
@@ -230,7 +230,7 @@ function RunHistory({ runs, tasks, companyId, onStart, onStartAgain, onStop, onA
       const singleTask = single ? taskFor(single, tasks) : undefined;
       const openRow = runsInTerminal(run.runner) ? () => navigate(withCompany(`/moves/${run.moveId}/runs/${run.id}`, companyId))
         : run.outcomes.length > 1 ? () => setOpen(expanded ? null : run.id)
-        : singleTask ? () => navigate(withCompany(`/tasks/${singleTask.id}`, companyId)) : undefined;
+        : singleTask ? () => navigate(taskPath(singleTask)) : undefined;
       return <Fragment key={run.id}>
         <TableRow className={openRow ? "cursor-pointer" : undefined} onClick={openRow ? rowClick(openRow) : undefined}>
           <TableCell>{run.outcomes.length > 1 ? <Button variant="ghost" size="icon-xs" aria-label={expanded ? "Hide the pull requests" : "Show the pull requests"} aria-expanded={expanded} onClick={() => setOpen(expanded ? null : run.id)}>{expanded ? <ChevronDown /> : <ChevronRight />}</Button> : null}</TableCell>
@@ -246,7 +246,7 @@ function RunHistory({ runs, tasks, companyId, onStart, onStartAgain, onStop, onA
         </TableRow>
         {expanded ? run.outcomes.map(outcome => {
           const task = taskFor(outcome, tasks);
-          return <TableRow key={`${run.id}:${outcome.pullRequest ?? outcome.title}`} className={task ? "cursor-pointer" : undefined} onClick={task ? rowClick(() => navigate(withCompany(`/tasks/${task.id}`, companyId))) : undefined}>
+          return <TableRow key={`${run.id}:${outcome.pullRequest ?? outcome.title}`} className={task ? "cursor-pointer" : undefined} onClick={task ? rowClick(() => navigate(taskPath(task))) : undefined}>
             <TableCell />
             <TableCell>{outcome.kind === "created" ? null : <Badge variant={outcome.kind === "failed" ? "destructive" : "outline"}>{outcomeLabels[outcome.kind]}</Badge>}</TableCell>
             <TableCell className="hidden text-muted-foreground md:table-cell">{outcome.pullRequest ? `#${outcome.pullRequest}` : null}</TableCell>

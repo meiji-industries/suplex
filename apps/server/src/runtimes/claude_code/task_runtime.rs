@@ -15,7 +15,10 @@ use super::{
 use crate::tasks::control::SessionKind;
 use crate::{
     coordination::{advisor_bridge, bridge_auth, root_bridge},
-    profiles::agent_profiles::home_directory,
+    profiles::{
+        agent_profiles::home_directory,
+        provider_usage::{self, ClaudeRateLimitEvent},
+    },
     runtimes::{
         git_guard, headless,
         project_mcp::{project_mcp_servers, project_mcp_tools},
@@ -25,6 +28,7 @@ use crate::{
             recover_headless_dispatch, resolve_executable, task_scope_environment,
         },
     },
+    shared::time::rfc3339_millis,
 };
 
 pub const CLAUDE_EXECUTABLE: ExecutableSpec = ExecutableSpec {
@@ -105,14 +109,19 @@ pub fn claude_arguments(
         ]);
     }
     if role != SessionKind::Worker.as_str() {
-        let bridge = if role == SessionKind::Root.as_str() {
-            "mcp__suplex_root"
+        let bridge: &[&str] = if role == SessionKind::Root.as_str() {
+            &["mcp__suplex_root"]
         } else {
-            "mcp__suplex_advisor__submit_report"
+            &[
+                "mcp__suplex_advisor__submit_report",
+                "mcp__suplex_advisor__read_evidence",
+            ]
         };
-        let allowed = [bridge, "WebFetch", "WebSearch"]
+        let allowed = bridge
+            .iter()
+            .copied()
+            .chain(["WebFetch", "WebSearch"])
             .map(str::to_owned)
-            .into_iter()
             .chain(mcp_tools)
             .collect::<Vec<_>>()
             .join(",");
@@ -183,7 +192,8 @@ fn prepare_session(
         let suplex = suplex
             .to_str()
             .ok_or_else(|| io::Error::other("Suplex executable path is invalid"))?;
-        let binding = advisor_bridge::write_binding(directory, advisor, suplex)?;
+        let binding =
+            advisor_bridge::write_binding(directory, advisor, suplex, scope.evidence_directory)?;
         servers.insert(
             "suplex_advisor".into(),
             json!({"type":"stdio","command":suplex,"args":["mcp","advisor"],"env":{
@@ -229,6 +239,14 @@ fn prepare_session(
 
 fn last_assistant(entries: &[ClaudeMessageEntry]) -> Option<&ClaudeMessageEntry> {
     entries.iter().rev().find(|entry| entry.kind == "assistant")
+}
+
+fn rejected_rate_limit_event(values: &[Value]) -> Option<ClaudeRateLimitEvent> {
+    values
+        .iter()
+        .rev()
+        .filter_map(provider_usage::parse_claude_rate_limit_details)
+        .find(|details| details.rejected)
 }
 
 /// TypeScript `ClaudeCodeTaskRuntime`.
@@ -291,6 +309,8 @@ impl TaskHarness for ClaudeCodeTaskRuntime {
                     };
             } else if process_running {
                 observed.process_running = true;
+            } else if rejected_rate_limit_event(&values).is_some() {
+                (observed.state, observed.reason) = (PromptState::Error, "rate_limit_rejected");
             } else if transcript::stream_init(&values).is_none() {
                 (observed.state, observed.reason) = (PromptState::Error, "native_startup_failed");
             } else if !observed.unsettled_tool_ids.is_empty() {
@@ -463,11 +483,28 @@ impl TaskHarness for ClaudeCodeTaskRuntime {
                 base["modelID"] = json!(model);
                 base["cwd"] = json!(cwd);
             }
-            if let Some(result) = transcript::stream_result(&values) {
+            let result = transcript::stream_result(&values);
+            let clean_success = result
+                .as_ref()
+                .is_some_and(|result| result.subtype == "success" && !result.is_error);
+            if let Some(result) = result {
                 base["finish"] = json!(result.subtype);
                 if result.is_error {
                     base["error"] = json!({"name":result.subtype});
                 }
+            }
+            if !clean_success && let Some(rejected) = rejected_rate_limit_event(&values) {
+                let mut error = json!({
+                    "type": "rate_limit_error",
+                    "message": provider_usage::claude_rate_limit_reason(rejected.rate_limit_type.as_deref()),
+                });
+                if let Some(rate_limit_type) = rejected.rate_limit_type {
+                    error["rateLimitType"] = json!(rate_limit_type);
+                }
+                if let Some(resets_at) = rejected.resets_at {
+                    error["resetsAt"] = json!(rfc3339_millis(resets_at));
+                }
+                base["error"] = error;
             }
             Ok(base)
         })
@@ -541,6 +578,13 @@ mod tests {
                 "exit 0".into(),
             ],
             "crash" => vec![init("m"), "exit 1".into()],
+            "rate_limit_rejected" => vec![
+                init("claude-opus-4-6"),
+                line(
+                    json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day","resetsAt":1_800_000_000}}),
+                ),
+                "exit 1".into(),
+            ],
             _ => vec!["echo 'Error: Not logged in' >&2".into(), "exit 1".into()],
         };
         let executable = root.join("claude");
@@ -595,6 +639,7 @@ mod tests {
             instance_home_directory: instance,
             project_mcp: None,
             project_context_path: None,
+            evidence_directory: None,
             project_environment: &f.empty,
             excluded_environment_keys: &[],
             executable: Some(&f.executable),
@@ -846,8 +891,17 @@ mod tests {
             None,
         );
         scope.workflow.advisor = Some(crate::coordination::advisor_bridge::AdvisorRole::Reviewer);
+        let pinned_evidence = f.root.join("pinned-evidence");
+        scope.evidence_directory = Some(&pinned_evidence);
         let directory = scope.runtime_directory().unwrap();
         prepare_session(&scope, &directory, &f.inherited).unwrap();
+        let binding: Value =
+            serde_json::from_slice(&fs::read(directory.join("advisor.binding.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            binding["evidenceDirectory"],
+            pinned_evidence.to_string_lossy().as_ref()
+        );
         let config: Value =
             serde_json::from_slice(&fs::read(directory.join("mcp.json")).unwrap()).unwrap();
         let bridge = &config["mcpServers"]["suplex_advisor"];
@@ -864,7 +918,7 @@ mod tests {
         assert_eq!(after("--tools"), ROOT_TOOLS);
         assert_eq!(
             after("--allowedTools"),
-            "mcp__suplex_advisor__submit_report,WebFetch,WebSearch"
+            "mcp__suplex_advisor__submit_report,mcp__suplex_advisor__read_evidence,WebFetch,WebSearch"
         );
         assert_eq!(after("--add-dir"), &scope.evidence_root().to_string_lossy());
         assert!(
@@ -1139,6 +1193,31 @@ mod tests {
             .await
             .unwrap();
         assert!(text.contains("Not logged in"));
+    }
+
+    #[tokio::test]
+    async fn a_rejected_rate_limit_exit_without_result_is_an_error_with_structured_resets_at() {
+        let rejected = fixture("rate_limit_rejected");
+        let scope = worker(&rejected);
+        dispatch(&scope).await.unwrap();
+        let observed = settle(&scope, None).await;
+        assert_eq!(
+            (observed.state, observed.reason),
+            (PromptState::Error, "rate_limit_rejected")
+        );
+        let directory = scope.runtime_directory().unwrap();
+        let native = ClaudeCodeTaskRuntime
+            .native(&directory, "msg_turn", json!({"messageID": "msg_turn"}))
+            .await
+            .unwrap();
+        assert_eq!(native["error"]["type"], "rate_limit_error");
+        assert_eq!(native["error"]["rateLimitType"], "seven_day");
+        assert_eq!(
+            native["error"]["resetsAt"],
+            rfc3339_millis(
+                chrono::DateTime::<chrono::Utc>::from_timestamp(1_800_000_000, 0).unwrap()
+            )
+        );
     }
 
     #[tokio::test]

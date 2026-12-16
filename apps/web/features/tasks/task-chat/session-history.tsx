@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { ArrowDown } from "lucide-react";
 import { SessionHistoryLiveEventSchema, SessionHistoryPageSchema, type NativeHistoryMessage, type SessionHistoryLiveEvent } from "../../../contracts/history.js";
 import { readJsonUnchecked } from "../../../lib/api.js";
+import { isAuthSuspended, useAuthSuspended, verifyAuthStatus } from "../../../lib/auth-session.js";
 import { clientTabId } from "../../../shell/client-lifecycle.js";
 import { Alert, AlertDescription } from "../../../components/ui/alert.js";
 import { Button } from "../../../components/ui/button.js";
@@ -38,6 +39,7 @@ type LiveConnection =
 const reconnectDelay = (attempt: number): number => Math.min(10_000, 1_000 * 2 ** attempt);
 
 export function SessionHistory({ taskId, sessionId }: { taskId: string; sessionId: string }) {
+  const authSuspended = useAuthSuspended();
   const [messages, setMessages] = useState<NativeHistoryMessage[]>([]);
   const [olderCursor, setOlderCursor] = useState<string | null>(null);
   const [connection, setConnection] = useState<LiveConnection>({ kind: "connecting" });
@@ -86,6 +88,16 @@ export function SessionHistory({ taskId, sessionId }: { taskId: string; sessionI
     let retryAttempt = 0;
     let eventQueue = Promise.resolve();
 
+    if (authSuspended) {
+      connectRef.current = () => undefined;
+      return () => {
+        disposed = true;
+        connectionGeneration.current += 1;
+        abort.abort();
+        if (controller.current === abort) controller.current = null;
+      };
+    }
+
     messagesRef.current = [];
     liveOrderRef.current = [];
     initialized.current = false;
@@ -132,15 +144,18 @@ export function SessionHistory({ taskId, sessionId }: { taskId: string; sessionI
     };
 
     const connect = (): void => {
-      if (disposed) return;
+      if (disposed || isAuthSuspended()) return;
       setConnection(current => current.kind === "live" ? current : { kind: "connecting" });
       const scheme = location.protocol === "https:" ? "wss" : "ws";
       const path = `/api/tasks/${encodeURIComponent(taskId)}/sessions/${encodeURIComponent(sessionId)}/history/live`;
       const tabId = clientTabId();
       const nextSocket = new WebSocket(`${scheme}://${location.host}${path}${tabId ? `?tabId=${encodeURIComponent(tabId)}` : ""}`);
       socket = nextSocket;
+      let hadTraffic = false;
+      nextSocket.onopen = () => { hadTraffic = true; };
       nextSocket.onmessage = messageEvent => {
         if (!isCurrent(nextSocket)) return;
+        hadTraffic = true;
         let raw: unknown;
         try {
           raw = typeof messageEvent.data === "string" ? JSON.parse(messageEvent.data) : undefined;
@@ -157,14 +172,33 @@ export function SessionHistory({ taskId, sessionId }: { taskId: string; sessionI
         }
         eventQueue = eventQueue.then(() => applyEvent(parsed.data, nextSocket));
       };
-      nextSocket.onclose = () => {
+      nextSocket.onclose = event => {
         if (!isCurrent(nextSocket)) return;
+        if (isAuthSuspended()) return;
+        if (event.code === 4403) {
+          setConnection({ kind: "stale", message: "Sign in to open the live output." });
+          void verifyAuthStatus();
+          return;
+        }
+        if (event.code === 4404) {
+          setConnection({ kind: "stale", message: "Live output is not available." });
+          return;
+        }
         setConnection({ kind: "stale", message: "Live output is out of date. Suplex will retry." });
         retryTimer = window.setTimeout(connect, reconnectDelay(retryAttempt++));
+        if (!hadTraffic) {
+          void verifyAuthStatus().then(authenticated => {
+            if (!authenticated && retryTimer !== undefined) {
+              window.clearTimeout(retryTimer);
+              retryTimer = undefined;
+            }
+          });
+        }
       };
     };
 
     connectRef.current = () => {
+      if (isAuthSuspended()) return;
       if (retryTimer !== undefined) window.clearTimeout(retryTimer);
       retryTimer = undefined;
       if (socket) {
@@ -186,7 +220,7 @@ export function SessionHistory({ taskId, sessionId }: { taskId: string; sessionI
       socket = null;
       connectRef.current = () => undefined;
     };
-  }, [loadPage, sessionId, taskId]);
+  }, [authSuspended, loadPage, sessionId, taskId]);
 
   const readEarlier = async (): Promise<void> => {
     if (!olderCursor || reading || !controller.current) return;

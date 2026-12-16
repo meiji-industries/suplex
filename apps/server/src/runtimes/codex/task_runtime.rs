@@ -15,6 +15,11 @@ use crate::{
 /// through read-only shell commands inside `sandbox_mode="read-only"`.
 pub(crate) const CODEX_READ_ONLY_SHELL_GUIDANCE: &str = "This Codex runtime has no separate file-read or search tool; use read-only shell commands inside the read-only sandbox (such as sed, nl, rg, and read-only git inspection) to read the worktree, local commits, and files in the supplied evidence directory. Never run builds, tests, edits, or mutating commands.";
 
+/// Codex's read-only sandbox can restrict reads outside the worktree; direct
+/// Advisors to read pinned evidence files through the jailed `suplex_advisor`
+/// MCP server resources and ranged `read_evidence` tool.
+pub(crate) const CODEX_ADVISOR_EVIDENCE_GUIDANCE: &str = "Read pinned evidence files (patch.diff, manifest.json, verification.json, and any attachments) through the suplex_advisor MCP server's resources (resources/list and resources/read) or paginated read_evidence(path, offset, limit) tool rather than assuming the read-only sandbox can read paths outside the worktree.";
+
 fn codex_root_prompt(standard: bool, task_prompt: &str) -> String {
     let guided = format!("{CODEX_READ_ONLY_SHELL_GUIDANCE}\n\n{task_prompt}");
     if standard {
@@ -32,7 +37,9 @@ fn codex_worker_prompt(
 ) -> String {
     match (advisor, direct, purpose) {
         (Some(_), _, _) => {
-            format!("{ADVISOR_ROLE_PROMPT}\n\n{CODEX_READ_ONLY_SHELL_GUIDANCE}\n\n{task_prompt}")
+            format!(
+                "{ADVISOR_ROLE_PROMPT}\n\n{CODEX_READ_ONLY_SHELL_GUIDANCE}\n\n{CODEX_ADVISOR_EVIDENCE_GUIDANCE}\n\n{task_prompt}"
+            )
         }
         (None, true, role_prompt::WorkerPurpose::Implementation) => {
             format!("{WORKER_DIRECT_ROLE_PROMPT}\n\n{task_prompt}")
@@ -83,6 +90,8 @@ pub struct WorkerCodexLaunch<'a> {
     pub direct: bool,
     /// An Advisor runs read-only with only its report bridge.
     pub advisor: Option<AdvisorRole>,
+    /// Pinned evidence directory for an Advisor turn, when available.
+    pub evidence_directory: Option<&'a Path>,
 }
 
 fn require_absent(directory: &Path, session_id: &str, turn_id: &str) -> io::Result<()> {
@@ -235,7 +244,8 @@ where
     ];
     let (bridge_environment, additions) = match input.advisor {
         Some(role) => {
-            let binding = advisor_bridge::write_binding(&directory, role, suplex)?;
+            let binding =
+                advisor_bridge::write_binding(&directory, role, suplex, input.evidence_directory)?;
             let result = advisor_bridge::advisor_result_path(&directory, input.turn_id)?;
             (
                 Some(HashMap::from([
@@ -475,10 +485,12 @@ mod tests {
         let database = base.join("installation.sqlite");
         let worktree = base.join("worktree");
         fs::create_dir(&worktree).unwrap();
+        let evidence_dir = base.join("evidence_1");
+        fs::create_dir(&evidence_dir).unwrap();
         let codex = base.join("codex");
         fs::write(
             &codex,
-            "#!/bin/sh\ntest -z \"$SUPLEX_ROOT_TOKEN$SUPLEX_ROOT_BINDING\" || exit 21\ntest -n \"$SUPLEX_ADVISOR_TOKEN\" || exit 22\ntest -f \"$SUPLEX_ADVISOR_BINDING\" || exit 23\ncase \"$SUPLEX_ADVISOR_RESULT\" in *turn-msg_advisor.advisor-report.json) ;; *) exit 24 ;; esac\ncase \"$*\" in *'sandbox_mode=\"read-only\"'*'mcp_servers.suplex_advisor='*) ;; *) exit 25 ;; esac\ngrep -q 'read-only Suplex Advisor' || exit 26\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"advisor-thread\"}'\nsleep 0.3\nprintf '%s\\n' '{\"type\":\"turn.completed\"}'\n",
+            "#!/bin/sh\ntest -z \"$SUPLEX_ROOT_TOKEN$SUPLEX_ROOT_BINDING\" || exit 21\ntest -n \"$SUPLEX_ADVISOR_TOKEN\" || exit 22\ntest -f \"$SUPLEX_ADVISOR_BINDING\" || exit 23\ncase \"$SUPLEX_ADVISOR_RESULT\" in *turn-msg_advisor.advisor-report.json) ;; *) exit 24 ;; esac\ncase \"$*\" in *'sandbox_mode=\"read-only\"'*'mcp_servers.suplex_advisor='*) ;; *) exit 25 ;; esac\ncase \"$*\" in *'--trust'*|*'--add-dir'*) exit 27 ;; esac\ngrep -q 'read-only Suplex Advisor' || exit 26\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"advisor-thread\"}'\nsleep 0.3\nprintf '%s\\n' '{\"type\":\"turn.completed\"}'\n",
         )
         .unwrap();
         fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
@@ -506,6 +518,7 @@ mod tests {
                 instance_home_directory: None,
                 direct: false,
                 advisor: Some(AdvisorRole::Reviewer),
+                evidence_directory: Some(&evidence_dir),
             },
             |_| Ok(true),
         )
@@ -513,6 +526,13 @@ mod tests {
         assert!(result.admission_observed);
         let directory =
             crate::runtimes::native::session_directory(&database, "advisor_session").unwrap();
+        let binding_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(directory.join("advisor.binding.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            binding_json["evidenceDirectory"],
+            evidence_dir.to_string_lossy().as_ref()
+        );
         let prompt = fs::read_to_string(crate::runtimes::headless::turn_file(
             &directory,
             "msg_advisor",
@@ -520,6 +540,7 @@ mod tests {
         ))
         .unwrap();
         assert!(prompt.contains(CODEX_READ_ONLY_SHELL_GUIDANCE));
+        assert!(prompt.contains(CODEX_ADVISOR_EVIDENCE_GUIDANCE));
         assert!(!prompt.contains("Do not edit, run commands"));
         let exit = crate::runtimes::headless::turn_file(&directory, "msg_advisor", "exit");
         for _ in 0..60 {
@@ -585,6 +606,7 @@ mod tests {
                 instance_home_directory: None,
                 direct: false,
                 advisor: None,
+                evidence_directory: None,
             },
             |_| Ok(true),
         )
@@ -620,11 +642,13 @@ mod tests {
             "Rate the diff",
         );
         assert!(advisor_prompt.contains(CODEX_READ_ONLY_SHELL_GUIDANCE));
+        assert!(advisor_prompt.contains(CODEX_ADVISOR_EVIDENCE_GUIDANCE));
         assert!(!advisor_prompt.contains("Do not edit, run commands"));
         assert!(advisor_prompt.contains("Never run builds, tests, edits, or mutating commands."));
 
         let workflow_root = codex_root_prompt(false, "Observe the task");
         assert!(workflow_root.contains(CODEX_READ_ONLY_SHELL_GUIDANCE));
+        assert!(!workflow_root.contains(CODEX_ADVISOR_EVIDENCE_GUIDANCE));
         assert!(!workflow_root.contains("Do not edit files, run shell commands"));
         assert!(workflow_root.contains("Never run builds, tests, edits, or mutating commands."));
 
@@ -638,5 +662,6 @@ mod tests {
             "Implement the change",
         );
         assert!(!plain_worker.contains(CODEX_READ_ONLY_SHELL_GUIDANCE));
+        assert!(!plain_worker.contains(CODEX_ADVISOR_EVIDENCE_GUIDANCE));
     }
 }

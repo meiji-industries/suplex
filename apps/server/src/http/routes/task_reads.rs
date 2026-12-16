@@ -34,6 +34,10 @@ use crate::{
             },
             typed::tasks::TaskIdParams,
         },
+        read_cache::{
+            CachedObservation, DiffBaseKey, DiffSummaryKey, PullRequestObservationKey, ReadCache,
+            ResolvedDiffBase,
+        },
         validation::ValidPath,
     },
     integrations::{
@@ -110,17 +114,42 @@ async fn checks_with_github(
         Ok(None) => return respond(Ok(json!({"available":false,"runs":[]})), cookies),
         Err(error) => return respond::<Value>(Err(error), cookies),
     };
-    // Check observations use GitHub for every repository connection.
-    let observed = async {
-        let github = match github_override {
-            Some(github) => github?,
-            None => Github::load().await?.for_company(&company),
-        };
-        github
-            .observe_pull_request(&repository, &branch, Some(number))
-            .await
+    // Check observations use GitHub for every repository connection, shared through ReadCache.
+    let observed = match github_override {
+        Some(Err(error)) => Err(error),
+        github_source => {
+            let api_base = match &github_source {
+                Some(Ok(github)) => github.api_base().to_owned(),
+                _ => Access::default_api_base(),
+            };
+            let key = PullRequestObservationKey::new(
+                &api_base,
+                &company,
+                &repository,
+                &branch,
+                Some(number),
+            );
+            state
+                .read_cache
+                .get_or_load_pull_request_observation(key, move || async move {
+                    let github = match github_source {
+                        Some(Ok(github)) => github,
+                        Some(Err(error)) => return Err(error),
+                        None => Github::load().await?.for_company(&company),
+                    };
+                    let observation = github
+                        .observe_pull_request(&repository, &branch, Some(number))
+                        .await?;
+                    Ok(CachedObservation {
+                        observation,
+                        observed_at: crate::shared::time::now_millis_rfc3339(),
+                    })
+                })
+                .await
+                .map(|cached| cached.observation)
+        }
     };
-    let value = match observed.await {
+    let value = match observed {
         Ok(observation) => {
             let pull_request_state = match observation.state.as_deref() {
                 Some("open") if observation.is_draft == Some(false) => json!("ready"),
@@ -584,13 +613,7 @@ async fn read_diff(
     };
     enum DiffIntent {
         NoWorktree,
-        Local {
-            path: PathBuf,
-            company: String,
-            repository: String,
-            base_branch: String,
-            pull_request: Option<u64>,
-        },
+        Local(DiffTarget),
     }
     let intent = match state.with_database(
         |database| -> Result<DiffIntent, Box<dyn Error + Send + Sync>> {
@@ -616,19 +639,19 @@ async fn read_diff(
             let base_branch = configuration["baseBranch"]
                 .as_str()
                 .ok_or("Task base branch is missing")?;
-            Ok(DiffIntent::Local {
+            Ok(DiffIntent::Local(DiffTarget {
                 path: PathBuf::from(path),
                 company: rows.company_id,
                 repository: repository.to_owned(),
                 base_branch: base_branch.to_owned(),
                 pull_request,
-            })
+            }))
         },
     ) {
         Ok(intent) => intent,
         Err(error) => return respond::<Value>(Err(error), cookies),
     };
-    let (path, company, repository, base_branch, pull_request) = match intent {
+    let target = match intent {
         DiffIntent::NoWorktree => {
             let value = match kind {
                 DiffKind::Patch => DiffResponse::Patch(TaskDiffResponse {
@@ -643,25 +666,9 @@ async fn read_diff(
             };
             return respond(Ok(value), cookies);
         }
-        DiffIntent::Local {
-            path,
-            company,
-            repository,
-            base_branch,
-            pull_request,
-        } => (path, company, repository, base_branch, pull_request),
+        DiffIntent::Local(target) => target,
     };
-    let value = match observe_local_diff(
-        path,
-        &company,
-        repository,
-        base_branch,
-        pull_request,
-        access_override,
-        kind,
-    )
-    .await
-    {
+    let value = match observe_local_diff(&state.read_cache, target, access_override, kind).await {
         Ok(value) => value,
         // Git and GitHub own the diff. When they cannot report it, the summary
         // is unavailable, and the reason goes only to the host log.
@@ -692,63 +699,159 @@ enum DiffFailure {
     Internal(Box<dyn Error + Send + Sync>),
 }
 
-async fn observe_local_diff(
+struct DiffTarget {
     path: PathBuf,
-    company: &str,
+    company: String,
     repository: String,
-    mut base_branch: String,
+    base_branch: String,
     pull_request: Option<u64>,
+}
+
+async fn observe_local_diff(
+    read_cache: &ReadCache,
+    target: DiffTarget,
     access_override: Option<Access>,
     kind: DiffKind,
 ) -> Result<DiffResponse, DiffFailure> {
-    if let Some(number) = pull_request {
-        let pull = async {
-            let github = crate::integrations::github_delivery::Github::load()
-                .await?
-                .for_company(company);
-            github.get_pull_request(&repository, number).await
-        };
-        base_branch = pull
-            .await
-            .map_err(|error| DiffFailure::Unobservable(Box::new(error)))?
-            .base_branch;
-    }
-    let access = match access_override {
-        Some(access) => access,
-        None => Access::for_repository(Some(company), &repository)
-            .await
-            .map_err(DiffFailure::Unobservable)?,
+    let api_base = match &access_override {
+        Some(access) => access.api_base().to_owned(),
+        None => Access::default_api_base(),
     };
-    let published_sha = access
-        .published_branch_sha(&repository, &base_branch)
-        .await
-        .map_err(DiffFailure::Unobservable)?;
-    let token = access.token().map(str::to_owned);
-    tokio::task::spawn_blocking(move || {
-        let result = match kind {
-            DiffKind::Patch => worktree::local_diff_patch(&path, published_sha, token.as_deref())
-                .map(|patch| {
-                    DiffResponse::Patch(TaskDiffResponse {
-                        available: true,
-                        patch,
-                        truncated: false,
+    let base_key = DiffBaseKey::new(
+        &api_base,
+        &target.company,
+        &target.repository,
+        &target.base_branch,
+        target.pull_request,
+    );
+    let resolved_base = {
+        let company = target.company.clone();
+        let repository = target.repository.clone();
+        let mut base_branch = target.base_branch.clone();
+        let pull_request = target.pull_request;
+        let access_override = access_override.clone();
+        read_cache
+            .get_or_load_diff_base(base_key, move || async move {
+                if let Some(number) = pull_request {
+                    let github = match &access_override {
+                        Some(access) => Github::new(access.clone()).for_company(&company),
+                        None => Github::load()
+                            .await
+                            .map_err(|error| error.to_string())?
+                            .for_company(&company),
+                    };
+                    base_branch = github
+                        .get_pull_request(&repository, number)
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .base_branch;
+                }
+                let access = match access_override {
+                    Some(access) => access,
+                    None => Access::for_repository(Some(&company), &repository)
+                        .await
+                        .map_err(|error| error.to_string())?,
+                };
+                let published_sha = access
+                    .published_branch_sha(&repository, &base_branch)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(ResolvedDiffBase {
+                    base_branch,
+                    published_sha,
+                })
+            })
+            .await
+            .map_err(|error| DiffFailure::Unobservable(error.into()))?
+    };
+    let published_sha = resolved_base.published_sha;
+    match kind {
+        DiffKind::Summary => {
+            let fp_path = target.path.clone();
+            let fingerprint = tokio::task::spawn_blocking(move || {
+                worktree::diff_summary_fingerprint(&fp_path, published_sha)
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(|error| DiffFailure::Internal(Box::new(error)))?
+            .map_err(|error| DiffFailure::Unobservable(error.into()))?;
+            let summary_key = DiffSummaryKey {
+                worktree_path: target.path.clone(),
+                head_sha: fingerprint.head_sha,
+                index_stamp: fingerprint.index_stamp,
+                config_stamp: fingerprint.config_stamp,
+                worktree_config_stamp: fingerprint.worktree_config_stamp,
+                published_sha,
+            };
+            let has_published_commit = fingerprint.has_published_commit;
+            let path = target.path;
+            let company = target.company;
+            let repository = target.repository;
+            let files = read_cache
+                .get_or_load_diff_summary(summary_key, move || async move {
+                    let token = if has_published_commit {
+                        None
+                    } else {
+                        match access_override {
+                            Some(access) => access.token().map(str::to_owned),
+                            None => Access::for_repository(Some(&company), &repository)
+                                .await
+                                .map_err(|error| error.to_string())?
+                                .token()
+                                .map(str::to_owned),
+                        }
+                    };
+                    tokio::task::spawn_blocking(move || {
+                        worktree::local_diff_file_count(&path, published_sha, token.as_deref())
+                            .map_err(|error| error.to_string())
                     })
-                }),
-            DiffKind::Summary => {
-                worktree::local_diff_file_count(&path, published_sha, token.as_deref()).map(
-                    |files| {
-                        DiffResponse::Summary(TaskDiffSummaryResponse {
+                    .await
+                    .map_err(|error| error.to_string())?
+                })
+                .await
+                .map_err(|error| DiffFailure::Unobservable(error.into()))?;
+            Ok(DiffResponse::Summary(TaskDiffSummaryResponse {
+                available: true,
+                files,
+            }))
+        }
+        DiffKind::Patch => {
+            let check_path = target.path.clone();
+            let has_published_commit = tokio::task::spawn_blocking(move || {
+                worktree::local_commit_present(&check_path, published_sha)
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(|error| DiffFailure::Internal(Box::new(error)))?
+            .map_err(|error| DiffFailure::Unobservable(error.into()))?;
+            let token = if has_published_commit {
+                None
+            } else {
+                match access_override {
+                    Some(access) => access.token().map(str::to_owned),
+                    None => Access::for_repository(Some(&target.company), &target.repository)
+                        .await
+                        .map_err(DiffFailure::Unobservable)?
+                        .token()
+                        .map(str::to_owned),
+                }
+            };
+            let path = target.path;
+            tokio::task::spawn_blocking(move || {
+                worktree::local_diff_patch(&path, published_sha, token.as_deref())
+                    .map(|patch| {
+                        DiffResponse::Patch(TaskDiffResponse {
                             available: true,
-                            files,
+                            patch,
+                            truncated: false,
                         })
-                    },
-                )
-            }
-        };
-        result.map_err(|error| DiffFailure::Unobservable(error.to_string().into()))
-    })
-    .await
-    .map_err(|error| DiffFailure::Internal(Box::new(error)))?
+                    })
+                    .map_err(|error| DiffFailure::Unobservable(error.to_string().into()))
+            })
+            .await
+            .map_err(|error| DiffFailure::Internal(Box::new(error)))?
+        }
+    }
 }
 
 #[cfg(test)]

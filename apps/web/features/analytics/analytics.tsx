@@ -16,7 +16,8 @@ import { Button } from "../../components/ui/button.js";
 import { Input } from "../../components/ui/input.js";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui/select.js";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../../components/ui/table.js";
-import { readJsonUnchecked, withCompany } from "../../lib/api.js";
+import { readJsonUnchecked, taskPath } from "../../lib/api.js";
+import { isAuthSuspended, useAuthSuspended } from "../../lib/auth-session.js";
 import { compact, duration, latency, tokenRate } from "./lib/analytics.js";
 import { useUsageDisplay } from "./lib/usage-display.js";
 import type { ApiProject } from "../../shell/view-shared.js";
@@ -48,11 +49,13 @@ export function AnalyticsView() {
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState("cost");
   const tokens = useUsageDisplay() === "tokens";
+  const authSuspended = useAuthSuspended();
   useEffect(() => { setData(undefined); setProjects([]); setProject("all"); }, [companyId]);
   useEffect(() => {
-    if (!companyId) return;
+    if (!companyId || authSuspended) return;
     let closed = false;
     const load = async () => {
+      if (isAuthSuspended()) return;
       try {
         const [result, projectResult] = await Promise.all([
           readJsonUnchecked(`/api/companies/${encodeURIComponent(companyId)}/analytics`).then(value => AnalyticsResponseSchema.parse(value)),
@@ -63,7 +66,7 @@ export function AnalyticsView() {
     };
     void load(); const timer = setInterval(() => void load(), 30_000);
     return () => { closed = true; clearInterval(timer); };
-  }, [companyId, refresh]);
+  }, [authSuspended, companyId, refresh]);
   const today = dateInputValue(new Date());
   const createdRange = useMemo(() => resolveDateRange(dateRange, today), [dateRange, today]);
   const tasks = useMemo(() => (data?.tasks ?? []).filter(task => (project === "all" || task.projectId === project)
@@ -151,7 +154,7 @@ export function AnalyticsView() {
       </div>
       <AnalyticsProjects tasks={tasks} projects={projects} onSelect={setProject} />
       <section className="min-w-0 p-4" aria-label="Task analytics"><div className="mb-3 flex flex-wrap items-center gap-3"><h2 className="mr-auto text-sm font-medium">Task ledger <span className="text-muted-foreground">{rows.length}</span></h2><div className="w-52"><Input aria-label="Search analytics tasks" placeholder="Search the tasks" value={query} onChange={event => setQuery(event.target.value)} /></div><Filter label="Sort tasks" value={sort} onChange={setSort} options={[{ value: "cost", label: tokens ? "Most tokens" : "Highest cost" }, { value: "turns", label: "Most turns" }, { value: "duration", label: "Longest agent time" }, { value: "newest", label: "Newest tasks" }]} /></div>
-        <Table><TableHeader><TableRow><TableHead>Task</TableHead><TableHead>Status</TableHead><TableHead>Coordinator / Delegated turns</TableHead>{tokens ? null : <TableHead>Tokens</TableHead>}<TableHead>Agent time</TableHead><TableHead>Output tokens/s</TableHead><TableHead>Median first response</TableHead><TableHead>{tokens ? "Tokens" : "Est. USD"}</TableHead><TableHead>Coverage</TableHead></TableRow></TableHeader><TableBody>{rows.map(({ task, metrics }) => <TableRow key={task.id}><TableCell><a className="block max-w-72 truncate font-medium hover:underline" href={withCompany(`/tasks/${task.id}`, companyId)}>{task.issueKey ? `${task.issueKey} · ` : ""}{task.title}</a><span className="text-xs text-muted-foreground">{projects.find(project => project.id === task.projectId)?.name}{task.archived ? " · Archived" : ""}</span></TableCell><TableCell><TaskStatus status={task.status} pullRequestState={task.pullRequestState} /></TableCell><TableCell>{metrics.rootTurns} / {metrics.workerTurns}</TableCell>{tokens ? null : <TableCell>{!metrics.measuredMessages ? "Not available" : compact(metrics.totalTokens)}</TableCell>}<TableCell>{duration(!metrics.measuredMessages ? null : metrics.durationMs)}</TableCell><TableCell>{tokenRate(metrics.outputTokensPerSecond)}</TableCell><TableCell>{latency(metrics.medianFirstResponseMs)}</TableCell><TableCell><CostValue value={metrics.cost} tokens={metrics.measuredMessages ? metrics.totalTokens : null} subsidized={metrics.subsidized} partial={taskUsageIsPartial(task) || metrics.incompleteMessages > 0} /></TableCell><TableCell>{task.staleSessions ? "Stale" : task.observedSessions < task.sessions || metrics.incompleteMessages ? "Partial" : task.observedSessions ? "Measured" : "No usage"}</TableCell></TableRow>)}{!rows.length ? <TableRow><TableCell colSpan={tokens ? 8 : 9}>No tasks match these filters.</TableCell></TableRow> : null}</TableBody></Table>
+        <Table><TableHeader><TableRow><TableHead>Task</TableHead><TableHead>Status</TableHead><TableHead>Coordinator / Delegated turns</TableHead>{tokens ? null : <TableHead>Tokens</TableHead>}<TableHead>Agent time</TableHead><TableHead>Output tokens/s</TableHead><TableHead>Median first response</TableHead><TableHead>{tokens ? "Tokens" : "Est. USD"}</TableHead><TableHead>Coverage</TableHead></TableRow></TableHeader><TableBody>{rows.map(({ task, metrics }) => <TableRow key={task.id}><TableCell><a className="block max-w-72 truncate font-medium hover:underline" href={taskPath(task)}>{task.issueKey ? `${task.issueKey} · ` : ""}{task.title}</a><span className="text-xs text-muted-foreground">{projects.find(project => project.id === task.projectId)?.name}{task.archived ? " · Archived" : ""}</span></TableCell><TableCell><TaskStatus status={task.status} pullRequestState={task.pullRequestState} /></TableCell><TableCell>{metrics.rootTurns} / {metrics.workerTurns}</TableCell>{tokens ? null : <TableCell>{!metrics.measuredMessages ? "Not available" : compact(metrics.totalTokens)}</TableCell>}<TableCell>{duration(!metrics.measuredMessages ? null : metrics.durationMs)}</TableCell><TableCell>{tokenRate(metrics.outputTokensPerSecond)}</TableCell><TableCell>{latency(metrics.medianFirstResponseMs)}</TableCell><TableCell><CostValue value={metrics.cost} tokens={metrics.measuredMessages ? metrics.totalTokens : null} subsidized={metrics.subsidized} partial={taskUsageIsPartial(task) || metrics.incompleteMessages > 0} /></TableCell><TableCell>{task.staleSessions ? "Stale" : task.observedSessions < task.sessions || metrics.incompleteMessages ? "Partial" : task.observedSessions ? "Measured" : "No usage"}</TableCell></TableRow>)}{!rows.length ? <TableRow><TableCell colSpan={tokens ? 8 : 9}>No tasks match these filters.</TableCell></TableRow> : null}</TableBody></Table>
       </section>
       <footer className="space-y-1 border-t px-4 py-3 text-xs text-muted-foreground"><p>{coverage} / {sessions} native sessions observed{stale ? ` · ${stale} could not be refreshed` : ""}.</p><p>Active usage refreshes every 30 seconds. Completed history refreshes every 15 minutes.</p><p>One turn groups assistant replies to one prompt. Model steps are counted separately.</p><p>OpenCode cost estimates are not bills. Missing history and unpriced usage are excluded from spend.</p><p>Lifecycle durations use observations from this installation. Old delivery and wait times cannot be reconstructed.</p></footer>
       </> : null}

@@ -93,7 +93,12 @@ where
                 )
             }
             (TaskRole::Worker(_), Some(advisor)) => {
-                let binding = advisor_bridge::write_binding(&directory, advisor, suplex)?;
+                let binding = advisor_bridge::write_binding(
+                    &directory,
+                    advisor,
+                    suplex,
+                    scope.evidence_directory,
+                )?;
                 let result = advisor_bridge::advisor_result_path(&directory, turn_id)?;
                 (
                     invocation::Role::Advisor,
@@ -297,6 +302,7 @@ mod tests {
             instance_home_directory: None,
             project_mcp: None,
             project_context_path: None,
+            evidence_directory: None,
             project_environment: &fixture.project,
             excluded_environment_keys: excluded,
             executable: Some(&fixture.pi),

@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useState, type ReactElement } from "react";
 
 import { Button } from "../../components/ui/button.js";
 import { readJsonUnchecked } from "../../lib/api.js";
+import { isAuthSuspended, useAuthSuspended } from "../../lib/auth-session.js";
 
 const PaneTerminal = lazy(() => import("../tasks/task-chat/live-pane-terminal.js").then(module => ({ default: module.PaneTerminal })));
 
@@ -14,14 +15,15 @@ export function useProviderLogin({ reload }: { reload: (silent?: boolean) => Pro
   startInstall: (key: string, label: string, url: string) => Promise<void>;
   closeLogin: () => Promise<void>;
 } {
+  const authSuspended = useAuthSuspended();
   const [login, setLogin] = useState<ProviderLoginSession | null>(null);
   const [loginPending, setLoginPending] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!login) return;
-    const timer = window.setInterval(() => { void reload(true); }, 3_000);
+    if (!login || authSuspended) return;
+    const timer = window.setInterval(() => { if (!isAuthSuspended()) void reload(true); }, 3_000);
     return () => window.clearInterval(timer);
-  }, [login, reload]);
+  }, [authSuspended, login, reload]);
 
   const open = async (kind: ProviderLoginSession["kind"], key: string, label: string, url: string): Promise<void> => {
     setLoginPending(key);

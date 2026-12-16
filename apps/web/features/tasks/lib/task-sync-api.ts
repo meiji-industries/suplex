@@ -1,5 +1,6 @@
 import type { SyncMessage } from "../../../contracts/generated/SyncMessage.js";
 import type { SyncRequest } from "../../../contracts/generated/SyncRequest.js";
+import { isAuthSuspended, subscribeAuthState, verifyAuthStatus } from "../../../lib/auth-session.js";
 import { clientTabId } from "../../../shell/client-lifecycle.js";
 
 const reconnectDelay = (attempt: number): number => Math.min(10_000, 1_000 * 2 ** attempt);
@@ -28,15 +29,28 @@ export function openTaskSync(companyId: string, onMessage: (message: SyncMessage
     source.onclose = null;
     source.close();
   };
-  const down = (source: WebSocket): void => {
+  const down = (source: WebSocket, code?: number, hadTraffic?: boolean): void => {
     if (disposed || source !== socket) return;
     socket = undefined;
     release(source);
     onDown();
+    if (isAuthSuspended()) return;
+    if (code === 4403) {
+      void verifyAuthStatus();
+      return;
+    }
     retry = window.setTimeout(connect, reconnectDelay(attempt++));
+    if (hadTraffic === false) {
+      void verifyAuthStatus().then(authenticated => {
+        if (!authenticated && retry !== undefined) {
+          window.clearTimeout(retry);
+          retry = undefined;
+        }
+      });
+    }
   };
   const connect = (): void => {
-    if (disposed) return;
+    if (disposed || isAuthSuspended()) return;
     let next: WebSocket;
     try {
       const scheme = location.protocol === "https:" ? "wss" : "ws";
@@ -47,25 +61,39 @@ export function openTaskSync(companyId: string, onMessage: (message: SyncMessage
       return;
     }
     socket = next;
+    let hadTraffic = false;
     const heard = (): void => {
       window.clearTimeout(watchdog);
-      watchdog = window.setTimeout(() => down(next), silenceLimit);
+      watchdog = window.setTimeout(() => down(next, undefined, hadTraffic), silenceLimit);
     };
     heard();
-    next.onopen = () => { if (request !== idle) next.send(request); };
+    next.onopen = () => { hadTraffic = true; if (request !== idle) next.send(request); };
     next.onmessage = event => {
+      hadTraffic = true;
       let message: SyncMessage;
-      try { message = JSON.parse(String(event.data)); } catch { down(next); return; }
+      try { message = JSON.parse(String(event.data)); } catch { down(next, undefined, hadTraffic); return; }
       attempt = 0;
       heard();
       onMessage(message);
     };
-    next.onclose = () => down(next);
+    next.onclose = event => down(next, event.code, hadTraffic);
   };
+  const unsubscribeAuth = subscribeAuthState(() => {
+    if (disposed || !isAuthSuspended()) return;
+    window.clearTimeout(retry);
+    retry = undefined;
+    if (socket) {
+      const active = socket;
+      socket = undefined;
+      release(active);
+      onDown();
+    }
+  });
   connect();
   return {
     close: () => {
       disposed = true;
+      unsubscribeAuth();
       window.clearTimeout(retry);
       if (socket) release(socket);
       socket = undefined;

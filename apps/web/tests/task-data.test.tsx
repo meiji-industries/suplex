@@ -4,6 +4,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { TaskSchema, type Task } from "../contracts/tasks.js";
+import { markAuthenticated } from "../lib/auth-session.js";
 import { ServerStateProvider, useSignOut } from "../shell/server-state.js";
 import { TaskDataProvider, taskCostsKey, taskListKey, updateTaskCache, useTaskAgents, useTaskCosts, useTaskData } from "../features/tasks/task-data.js";
 
@@ -49,6 +50,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await act(async () => root.unmount());
+  markAuthenticated();
   client.clear(); container.remove();
   focusManager.setFocused(undefined);
   notifyManager.setScheduler(callback => setTimeout(callback, 0));
@@ -103,6 +105,41 @@ test("a command response does not replace a newer pushed state", async () => {
   expect(client.getQueryData(key)).toMatchObject([{ title: "Pushed" }]);
   await updateTaskCache(client, "user-a", { ...pushed, title: "Newer command", updatedAt: "2026-09-10T00:00:00.000Z" });
   expect(client.getQueryData(key)).toMatchObject([{ title: "Newer command" }]);
+});
+
+test("updateTaskCache projects latestRating for rated workflows and clears or omits it when invalid or unrated", async () => {
+  const key = taskListKey("user-a", "company-a");
+  const sha = "a".repeat(40);
+  const review = (turnId: string, result: unknown) => ({
+    sessionId: "rater", turnId, role: "rater" as const,
+    range: { baseSha: sha, headSha: sha, files: ["src/a.ts"], commits: [sha] },
+    result, invalidReason: result ? null : "malformed", recordedAt: "2026-09-08T00:00:00.000Z",
+  });
+  const raterResult = (rating: number, blockingFindings: string[]) => ({
+    role: "rater", rating, blockingFindings, verification: "passed", verificationSummary: "Checks passed.", summary: "Reviewed.",
+  });
+
+  const base = { ...task("a", "Refine PR"), workflow: "refine_pull_request" as const };
+  client.setQueryData(key, [{ ...base }]);
+
+  // Single valid round projects latestRating.
+  const roundOne = review("t1", raterResult(6, ["Fix bug"]));
+  await updateTaskCache(client, "user-a", { ...base, workflowState: { ...base.workflowState, reviews: [roundOne] } });
+  expect(client.getQueryData<Array<{ latestRating?: number }>>(key)?.[0]?.latestRating).toBe(6);
+
+  // Multiple rounds project the latest valid rating.
+  const roundTwo = review("t2", raterResult(9, []));
+  await updateTaskCache(client, "user-a", { ...base, workflowState: { ...base.workflowState, reviews: [roundOne, roundTwo] } });
+  expect(client.getQueryData<Array<{ latestRating?: number }>>(key)?.[0]?.latestRating).toBe(9);
+
+  // Invalid latest Rater report omits latestRating.
+  const roundThree = review("t3", null);
+  await updateTaskCache(client, "user-a", { ...base, workflowState: { ...base.workflowState, reviews: [roundOne, roundTwo, roundThree] } });
+  expect(client.getQueryData<Array<Record<string, unknown>>>(key)?.[0]).not.toHaveProperty("latestRating");
+
+  // Non-rated workflow omits latestRating even if reviews contain a Rater record.
+  await updateTaskCache(client, "user-a", { ...base, workflow: "standard", workflowState: { ...base.workflowState, reviews: [roundTwo] } });
+  expect(client.getQueryData<Array<Record<string, unknown>>>(key)?.[0]).not.toHaveProperty("latestRating");
 });
 
 test("company and user changes isolate private data and cancel late responses", async () => {

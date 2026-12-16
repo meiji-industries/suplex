@@ -1358,6 +1358,14 @@ impl Github {
         self.access.token()
     }
 
+    pub(crate) fn api_base(&self) -> &str {
+        #[cfg(test)]
+        if let Some(access) = &self.app_override {
+            return access.api_base();
+        }
+        self.access.api_base()
+    }
+
     async fn send(
         &self,
         method: &str,

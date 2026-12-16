@@ -8,7 +8,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from ".
 import { Timeline, TimelineContent, TimelineDate, TimelineHeader, TimelineIndicator, TimelineItem, TimelineSeparator, TimelineTitle } from "../../components/ui/timeline.js";
 import type { TaskLimitDecision } from "../../contracts/task-limits.js";
 import type { Today, TodayTask } from "../../contracts/today.js";
-import { isApiError, withCompany } from "../../lib/api.js";
+import { isApiError, taskPath } from "../../lib/api.js";
+import { isAuthSuspended, useAuthSuspended } from "../../lib/auth-session.js";
 import { ApplicationFrame } from "../../shell/application-frame.js";
 import { useCompanyContext } from "../../shell/company-context.js";
 import { taskDeliveryResultLabels } from "../tasks/task-delivery-target.js";
@@ -24,7 +25,7 @@ function dateTime(value: string): string {
 
 function TaskIdentity({ task }: { task: TodayTask }): ReactElement {
   const { selectCompany } = useCompanyContext();
-  return <div className="min-w-0"><a className="block truncate font-medium hover:underline" href={withCompany(`/tasks/${task.taskId}`, task.companyId)} onClick={() => selectCompany(task.companyId)}>{task.issueKey ? `${task.issueKey} · ` : ""}{task.title}</a><div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"><EntityAvatar kind="company" id={task.companyId} name={task.companyName} size="xs" /><span>{task.companyName}</span><span aria-hidden="true">·</span><span>{task.projectName}</span></div></div>;
+  return <div className="min-w-0"><a className="block truncate font-medium hover:underline" href={taskPath({ id: task.taskId, issueKey: task.issueKey })} onClick={() => selectCompany(task.companyId)}>{task.issueKey ? `${task.issueKey} · ` : ""}{task.title}</a><div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"><EntityAvatar kind="company" id={task.companyId} name={task.companyName} size="xs" /><span>{task.companyName}</span><span aria-hidden="true">·</span><span>{task.projectName}</span></div></div>;
 }
 
 function Empty({ children }: { children: string }): ReactElement {
@@ -55,6 +56,7 @@ function SpendByClient({ spend: rows }: { spend: Today["spendByCompany"] }): Rea
 }
 
 export function TodayView(): ReactElement {
+  const authSuspended = useAuthSuspended();
   const [today, setToday] = useState<Today>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -73,11 +75,12 @@ export function TodayView(): ReactElement {
     }
   }, []);
   useEffect(() => {
+    if (authSuspended) return;
     const controller = new AbortController();
     void load(controller.signal);
-    const timer = window.setInterval(() => void load(controller.signal), 30_000);
+    const timer = window.setInterval(() => { if (!isAuthSuspended()) void load(controller.signal); }, 30_000);
     return () => { controller.abort(); window.clearInterval(timer); };
-  }, [load]);
+  }, [authSuspended, load]);
   const act = async (task: TodayTask, body: unknown): Promise<void> => {
     if (pending.has(task.taskId)) return;
     setPending(current => new Set(current).add(task.taskId));

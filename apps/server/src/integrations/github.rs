@@ -4,7 +4,7 @@ use std::{
     error::Error,
     fs, io,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 use chrono::Utc;
@@ -434,12 +434,18 @@ where
 }
 
 #[derive(Clone)]
-pub struct Access {
-    client: Octocrab,
+struct AccessMeta {
+    api_base: String,
     token: Option<String>,
     source: CredentialSource,
     request_identity: String,
     bot_login: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct Access {
+    client: Octocrab,
+    meta: Arc<AccessMeta>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -610,14 +616,15 @@ impl Access {
         bot_login: Option<String>,
     ) -> AccessResult<Self> {
         let mut access = Self::for_api("https://api.github.com", Some(token))?;
-        access.request_identity = request_identity;
-        access.bot_login = bot_login;
+        let meta = Arc::make_mut(&mut access.meta);
+        meta.request_identity = request_identity;
+        meta.bot_login = bot_login;
         Ok(access)
     }
 
     #[cfg(test)]
     pub(crate) fn with_bot_login(mut self, login: impl Into<String>) -> Self {
-        self.bot_login = Some(login.into());
+        Arc::make_mut(&mut self.meta).bot_login = Some(login.into());
         self
     }
 
@@ -692,7 +699,7 @@ impl Access {
             (token, source)
         };
         let mut access = Self::for_api("https://api.github.com", token)?;
-        access.source = source;
+        Arc::make_mut(&mut access.meta).source = source;
         Ok(access)
     }
 
@@ -701,21 +708,49 @@ impl Access {
         if let Some(value) = &token {
             builder = builder.personal_token(value.clone());
         }
+        let parsed = url::Url::parse(base_uri)?;
+        let api_base = Self::normalize_api_base(base_uri);
         Ok(Self {
             client: builder.build()?,
-            request_identity: format!(
-                "{}:{}",
-                url::Url::parse(base_uri)?.origin().ascii_serialization(),
-                crate::shared::hash::sha256_hex(token.as_deref().unwrap_or_default())
-            ),
-            token,
-            source: CredentialSource::None,
-            bot_login: None,
+            meta: Arc::new(AccessMeta {
+                api_base,
+                request_identity: format!(
+                    "{}:{}",
+                    parsed.origin().ascii_serialization(),
+                    crate::shared::hash::sha256_hex(token.as_deref().unwrap_or_default())
+                ),
+                token,
+                source: CredentialSource::None,
+                bot_login: None,
+            }),
         })
     }
 
+    pub(crate) fn normalize_api_base(base_uri: &str) -> String {
+        match url::Url::parse(base_uri) {
+            Ok(parsed) => format!(
+                "{}{}",
+                parsed.origin().ascii_serialization(),
+                parsed.path().trim_end_matches('/')
+            ),
+            Err(_) => base_uri.trim_end_matches('/').to_owned(),
+        }
+    }
+
+    pub(crate) fn default_api_base() -> String {
+        #[cfg(debug_assertions)]
+        if let Ok(base_uri) = std::env::var("SUPLEX_TEST_GITHUB_API") {
+            return Self::normalize_api_base(&base_uri);
+        }
+        "https://api.github.com".to_owned()
+    }
+
+    pub(crate) fn api_base(&self) -> &str {
+        &self.meta.api_base
+    }
+
     pub fn token(&self) -> Option<&str> {
-        self.token.as_deref()
+        self.meta.token.as_deref()
     }
 
     pub(crate) fn client(&self) -> &Octocrab {
@@ -723,19 +758,19 @@ impl Access {
     }
 
     pub(crate) fn is_app(&self) -> bool {
-        self.request_identity.starts_with("github-app:")
+        self.meta.request_identity.starts_with("github-app:")
     }
 
     pub(crate) fn bot_login(&self) -> Option<&str> {
-        self.bot_login.as_deref()
+        self.meta.bot_login.as_deref()
     }
 
     pub(crate) fn request_identity(&self) -> &str {
-        &self.request_identity
+        &self.meta.request_identity
     }
 
     pub fn source(&self) -> CredentialSource {
-        self.source
+        self.meta.source
     }
 
     pub async fn current_user_login(&self) -> AccessResult<String> {

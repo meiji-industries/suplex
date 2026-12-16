@@ -130,7 +130,18 @@ fn worker_profile(
         Some(id) => read_profile(database, id, "worker")?.ok_or_else(|| {
             CoordinationError::refused("The selected Worker profile does not exist.")
         })?,
-        None => previous_profile,
+        None => {
+            if previous_profile.is_cascading() && previous_profile.has_bound_account() {
+                TaskProfile {
+                    provider_instance_id: None,
+                    instance_home_directory: None,
+                    account_bound: None,
+                    ..previous_profile
+                }
+            } else {
+                previous_profile
+            }
+        }
     };
     require_allowed_profile(database, configuration_json, &profile)?;
     Ok(profile)
@@ -692,5 +703,67 @@ mod answer_history_tests {
                 "Agent note (agent_1) (2026-09-29T00:00:00.000Z):\nSkip the tests",
             ]
         );
+    }
+
+    #[test]
+    fn replacing_a_cascading_worker_unbinds_its_exhausted_account_while_pinned_stays_pinned() {
+        let dir = std::env::temp_dir().join(format!("suplex-replace-worker-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = SuplexDatabase::open(
+            &dir.join("suplex.sqlite"),
+            crate::platform::database::OpenMode::Migrate,
+        )
+        .unwrap();
+        let config = serde_json::json!({}).to_string();
+        let request = TaskWorkerReplacementBody {
+            session_id: "sess_prev".into(),
+            reason: "Rate limited".into(),
+            handoff: None,
+            worker_profile_id: None,
+        };
+
+        let cascading_bound = TaskProfile {
+            profile_id: "profile_worker".into(),
+            provider: HarnessKind::ClaudeCode,
+            model: "claude-opus-4-6".into(),
+            reasoning_level: ReasoningLevel::High,
+            service_tier: ServiceTier::Default,
+            provider_instance_id: Some(Some("inst_exhausted".into())),
+            instance_home_directory: Some(Some("/tmp/exhausted".into())),
+            account_mode: Some(ProviderAccountMode::Cascade),
+            account_bound: Some(true),
+        };
+        let next_cascading = worker_profile(
+            &db,
+            &request,
+            &serde_json::to_string(&cascading_bound).unwrap(),
+            &config,
+        )
+        .unwrap();
+        assert!(next_cascading.is_cascading());
+        assert!(!next_cascading.has_bound_account());
+        assert_eq!(next_cascading.provider_instance_id, None);
+        assert_eq!(next_cascading.instance_home_directory, None);
+
+        let pinned = TaskProfile {
+            account_mode: Some(ProviderAccountMode::Single),
+            account_bound: None,
+            ..cascading_bound
+        };
+        let next_pinned = worker_profile(
+            &db,
+            &request,
+            &serde_json::to_string(&pinned).unwrap(),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(next_pinned.provider_instance_id(), Some("inst_exhausted"));
+        assert_eq!(
+            next_pinned.instance_home_directory(),
+            Some("/tmp/exhausted")
+        );
+
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

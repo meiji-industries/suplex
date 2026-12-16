@@ -172,8 +172,8 @@ test("Team with free seats links an administrator to invite and manage users", a
   api.readJson.mockResolvedValue({ ...team, seatsUsed: 1 });
   const container = await mount();
   const row = container.querySelector('[data-setting-row="Seats"]')!;
-  expect(link(row, "Invite")?.getAttribute("href")).toBe("/admin?invite=1&company=company-1");
-  expect(link(row, "Manage")?.getAttribute("href")).toBe("/admin?company=company-1");
+  expect(link(row, "Invite")?.getAttribute("href")).toBe("/admin?invite=1");
+  expect(link(row, "Manage")?.getAttribute("href")).toBe("/admin");
   expect(row.textContent).toMatch(/InviteManage1 of 4$/);
 });
 
@@ -182,7 +182,7 @@ test("Team with all seats used offers Manage without Invite", async () => {
   const container = await mount();
   const row = container.querySelector('[data-setting-row="Seats"]')!;
   expect(link(row, "Invite")).toBeUndefined();
-  expect(link(row, "Manage")?.getAttribute("href")).toBe("/admin?company=company-1");
+  expect(link(row, "Manage")?.getAttribute("href")).toBe("/admin");
 });
 
 test("a member sees the seat count without Invite or Manage", async () => {

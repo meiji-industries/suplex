@@ -2,7 +2,10 @@
 
 use crate::coordination::{
     advisor_bridge::AdvisorRole,
-    workflows::{Completion, DeliveryWait, PlanApproval, ReviewRecord, Workflow, WorkflowState},
+    workflows::{
+        Completion, DeliveryWait, PlanApproval, ReviewRecord, Workflow, WorkflowState, has_rater,
+        latest_rater_rating,
+    },
 };
 use crate::delivery::inspection::ReviewRange;
 use crate::http::contracts::typed::{
@@ -78,6 +81,9 @@ pub struct TaskListItem {
     blocked_by: Vec<TaskBlockedBy>,
     queue: TaskQueue,
     depends_on: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    latest_rating: Option<u8>,
     created_at: String,
     updated_at: String,
     status_changed_at: String,
@@ -126,6 +132,7 @@ impl From<TaskResponse> for TaskListItem {
             blocked_by: task.blocked_by,
             queue: task.queue,
             depends_on: task.depends_on,
+            latest_rating: latest_rater_rating(task.workflow, &task.workflow_state.reviews),
             created_at: task.created_at,
             updated_at: task.updated_at,
             status_changed_at: task.status_changed_at,
@@ -517,10 +524,20 @@ fn times_from_row(row: &Row<'_>) -> DatabaseResult<TaskTimes> {
     })
 }
 
+fn latest_rating_from_row(row: &Row<'_>) -> DatabaseResult<Option<u8>> {
+    let workflow: Workflow = row.get("workflow")?;
+    if !has_rater(workflow) {
+        return Ok(None);
+    }
+    let state: WorkflowState = typed_column(row, "workflow_state_json")?;
+    Ok(latest_rater_rating(workflow, &state.reviews))
+}
+
 /// A row of the repository's list select.
 pub(crate) fn list_item_from_row(row: &Row<'_>) -> DatabaseResult<TaskListItem> {
     let status = row.get("status")?;
     let (depends_on, blocked_by, queue) = dependencies_from_row(row, status)?;
+    let latest_rating = latest_rating_from_row(row)?;
     Ok(TaskListItem {
         id: row.get("id")?,
         company_id: row.get("company_id")?,
@@ -540,6 +557,7 @@ pub(crate) fn list_item_from_row(row: &Row<'_>) -> DatabaseResult<TaskListItem> 
         blocked_by,
         queue,
         depends_on,
+        latest_rating,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
         status_changed_at: row.get("status_changed_at")?,

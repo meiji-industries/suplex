@@ -2,6 +2,7 @@ import { toast } from "sonner";
 import type { AuthUserResponse, CompanyResponse } from "../contracts/common.js";
 import { clientTabId, reportApiActivity, reportAuthenticatedResume } from "../shell/client-lifecycle.js";
 import { reportApiFailure } from "./analytics-capture.js";
+import { markAuthenticated, markAuthExpired } from "./auth-session.js";
 
 export type ApiUser = AuthUserResponse;
 export type ApiCompany = CompanyResponse;
@@ -88,6 +89,7 @@ export async function readJson(url: string, init?: RequestInit): Promise<unknown
     body = {};
   }
   if (!response.ok) {
+    if (response.status === 401) markAuthExpired();
     const error = errorField(body, "error");
     const findings = errorField(body, "findings");
     const code = errorField(body, "code");
@@ -102,6 +104,9 @@ export async function readJson(url: string, init?: RequestInit): Promise<unknown
       errorField(body, "current"),
       typeof code === "string" ? code : undefined,
     );
+  }
+  if (url === "/api/auth/me" || url.startsWith("/api/auth/me?") || (url.startsWith("/api/auth/") && url.endsWith("/verify"))) {
+    markAuthenticated();
   }
   if (url.startsWith("/api/auth/") && url.endsWith("/verify")) reportAuthenticatedResume(true);
   else if (url.startsWith("/api/")) reportApiActivity();
@@ -120,20 +125,22 @@ export function hasApiFinding(error: unknown, code: string): error is ApiError {
   return error instanceof ApiError && error.findings?.some(finding => finding.code === code) === true;
 }
 
-export function withCompany(path: string, companyId?: string): string {
-  if (!companyId) return path;
-  const [pathnameAndQuery, hash] = path.split("#", 2);
-  const [pathname, query = ""] = pathnameAndQuery!.split("?", 2);
-  const params = new URLSearchParams(query);
-  params.set("company", companyId);
-  const suffix = params.toString();
-  return `${pathname}${suffix ? `?${suffix}` : ""}${hash ? `#${hash}` : ""}`;
+export function taskPath(
+  task: { id: string; issueKey?: string | null | undefined },
+  base: "/tasks" | "/board" = "/tasks",
+): string {
+  const ref = task.issueKey?.trim() || task.id;
+  return `${base}/${encodeURIComponent(ref)}`;
 }
 
-export function billingSettingsPath(companyId: string): string {
-  return withCompany("/billing", companyId);
+export function withCompany(path: string, _companyId?: string): string {
+  return path;
+}
+
+export function billingSettingsPath(_companyId?: string): string {
+  return "/billing";
 }
 
 export function companySettingsPath(companyId: string): string {
-  return withCompany(`/companies/${encodeURIComponent(companyId)}/settings`, companyId);
+  return `/companies/${encodeURIComponent(companyId)}/settings`;
 }

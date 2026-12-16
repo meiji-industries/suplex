@@ -89,6 +89,8 @@ pub struct TaskScope<'a> {
     /// Project `execution.mcp`, when the project configures execution.
     pub project_mcp: Option<&'a Value>,
     pub project_context_path: Option<&'a Path>,
+    /// Pinned evidence directory for an Advisor turn, when available.
+    pub evidence_directory: Option<&'a Path>,
     pub project_environment: &'a HashMap<String, String>,
     pub excluded_environment_keys: &'a [String],
     /// Test override for the native CLI executable.

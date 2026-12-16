@@ -196,6 +196,7 @@ async fn refresh(
     });
     match result {
         Ok(task) => {
+            state.read_cache.invalidate_task(&state, &id);
             waker(&state)(id);
             with_cookies(Json(task).into_response(), cookies)
         }
@@ -239,8 +240,10 @@ async fn archive_pending(
     headers: HeaderMap,
     Valid(request): Valid<Option<TaskArchiveBody>>,
 ) -> Response {
+    let task_id = id.clone();
     cleanup_pending(
         state,
+        task_id,
         headers,
         request,
         move |database_path, user_id, confirm| async move {
@@ -263,8 +266,10 @@ async fn backlog_pending(
     headers: HeaderMap,
     Valid(request): Valid<Option<TaskArchiveBody>>,
 ) -> Response {
+    let task_id = id.clone();
     cleanup_pending(
         state,
+        task_id,
         headers,
         request,
         move |database_path, user_id, confirm| async move {
@@ -286,6 +291,7 @@ type CleanupResult = Result<Result<TaskRecord, Vec<String>>, Box<dyn Error + Sen
 /// Run an archive or backlog operation that removes the task worktree.
 async fn cleanup_pending<F, O>(
     state: AppState,
+    task_id: String,
     headers: HeaderMap,
     request: Option<TaskArchiveBody>,
     operation: F,
@@ -306,6 +312,7 @@ where
             cookies,
         );
     };
+    let before_target = crate::http::read_cache::ReadCache::task_target(&state, &task_id);
     let pending = operation(
         database_path,
         user_id.clone(),
@@ -331,6 +338,10 @@ where
             cookies,
         ),
         Ok(Ok(task)) => {
+            if let Some(target) = before_target {
+                state.read_cache.invalidate_task_target(&target);
+            }
+            state.read_cache.invalidate_task(&state, &task.id);
             state.host_terminals.close_task(&task.id, false);
             let result =
                 state.with_database(|database| -> Result<_, Box<dyn Error + Send + Sync>> {
@@ -436,16 +447,30 @@ async fn list_company(
 
 async fn get_one(
     State(state): State<AppState>,
-    ValidPath(TaskIdParams { task_id: id }): TaskPath,
+    ValidPath(TaskIdParams { task_id: reference }): TaskPath,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
     let (user_id, cookies) = match authorize(&state, &headers) {
         Ok(value) => value,
         Err(response) => return *response,
     };
+    let preferred_company = uri
+        .query()
+        .and_then(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .find(|(key, _)| key == "company")
+                .map(|(_, value)| value.into_owned())
+        })
+        .filter(|value| !value.is_empty());
     let result = state.with_database(|database| -> Result<_, Box<dyn Error + Send + Sync>> {
-        crate::tasks::authorize_task(database, &user_id, &id)?;
-        task_response::get(database, &id)?.ok_or_else(|| TaskError::not_found().into())
+        let (task_id, _) = crate::tasks::resolve_task_reference(
+            database,
+            &user_id,
+            &reference,
+            preferred_company.as_deref(),
+        )?;
+        task_response::get(database, &task_id)?.ok_or_else(|| TaskError::not_found().into())
     });
     let mut response = match result {
         Ok(task) => Json(task).into_response(),
@@ -519,9 +544,13 @@ async fn cancel_pending(
     ValidPath(TaskIdParams { task_id: id }): TaskPath,
     headers: HeaderMap,
 ) -> Response {
-    task_command(&state, &headers, "POST", &id, |database, user_id| {
+    let response = task_command(&state, &headers, "POST", &id, |database, user_id| {
         commands::cancel_user_task(database, user_id, &id, Utc::now(), waker(&state))
-    })
+    });
+    if response.status().is_success() {
+        state.read_cache.invalidate_task(&state, &id);
+    }
+    response
 }
 
 async fn disarm_pending(
@@ -668,9 +697,13 @@ async fn continue_delivery(
     headers: HeaderMap,
     Valid(request): Valid<TaskContinueDeliveryBody>,
 ) -> Response {
-    task_command(&state, &headers, "POST", &id, |database, user_id| {
+    let response = task_command(&state, &headers, "POST", &id, |database, user_id| {
         commands::continue_user_delivery(database, user_id, &id, &request, waker(&state))
-    })
+    });
+    if response.status().is_success() {
+        state.read_cache.invalidate_task(&state, &id);
+    }
+    response
 }
 
 async fn send_note(

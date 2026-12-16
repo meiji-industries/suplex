@@ -7,6 +7,7 @@ import type { ProviderUsageResponse } from "../../contracts/generated/ProviderUs
 import type { UsageWindow } from "../../contracts/generated/UsageWindow.js";
 import { fetchProviderUsage, refreshProviderUsage } from "../../features/settings/lib/provider-usage-api.js";
 import { withCompany } from "../../lib/api.js";
+import { useAuthSuspended } from "../../lib/auth-session.js";
 import { useOptionalCompanyContext } from "../../shell/company-context.js";
 import { relativeTime } from "../../shell/view-shared.js";
 import { ProviderIcon } from "./provider-icons.js";
@@ -34,7 +35,8 @@ const ProviderUsageContext = createContext<ProviderUsageContextValue | undefined
 
 export function ProviderUsageProvider({ children }: { children: ReactNode }): ReactElement {
   const company = useOptionalCompanyContext();
-  const signedIn = Boolean(company?.user);
+  const authSuspended = useAuthSuspended();
+  const signedIn = Boolean(company?.user) && !authSuspended;
   const [data, setData] = useState<ProviderUsageResponse>();
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -103,10 +105,10 @@ export function ProviderUsageProvider({ children }: { children: ReactNode }): Re
 
   // The first read starts missing probes in the background.
   useEffect(() => {
-    if (!data?.providers.some(pool => pool.accounts.some(account => account.status === "loading"))) return;
+    if (!signedIn || !data?.providers.some(pool => pool.accounts.some(account => account.status === "loading"))) return;
     const timer = window.setTimeout(() => void load(), 2_000);
     return () => window.clearTimeout(timer);
-  }, [data, load]);
+  }, [data, load, signedIn]);
 
   const isAdmin = company?.user?.role === "admin";
   const providersHref = withCompany("/admin/providers", company?.currentCompany?.id);

@@ -17,7 +17,7 @@ export const WorktreeReferenceSchema = z.object({
 }).strict();
 
 export const PullRequestReferenceSchema = z.object({
-  repository: z.string().min(1), number: z.number().int().positive(), url: z.string().url(), headSha: z.string().min(1), state: z.string().min(1), mergedAt: z.string().datetime().nullable(),
+  repository: z.string().min(1), number: z.number().int().positive(), url: z.string().url(), headSha: z.string().min(1), state: z.string().min(1), mergedAt: z.string().datetime().nullable(), hasMergeConflicts: z.boolean().optional(),
 }).strict();
 
 export type PullRequestReference = z.infer<typeof PullRequestReferenceSchema>;

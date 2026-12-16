@@ -333,9 +333,28 @@ pub struct ObservedAuthor {
     pub avatar_url: String,
 }
 
+/// Whether GitHub reports merge conflicts on an open pull request.
+pub fn pull_request_has_merge_conflicts(
+    state: Option<&str>,
+    mergeable: Option<&str>,
+    merge_state_status: Option<&str>,
+) -> bool {
+    state.is_some_and(|state| state.eq_ignore_ascii_case("open"))
+        && (mergeable == Some("CONFLICTING") || merge_state_status == Some("DIRTY"))
+}
+
 impl Observation {
     pub fn absent() -> Self {
         Self::default()
+    }
+
+    pub fn has_merge_conflicts(&self) -> bool {
+        self.exists
+            && pull_request_has_merge_conflicts(
+                self.state.as_deref(),
+                self.mergeable.as_deref(),
+                self.merge_state_status.as_deref(),
+            )
     }
 
     pub fn to_value(&self) -> Value {
@@ -1098,6 +1117,10 @@ struct PullState {
     state: Option<String>,
     #[serde(default)]
     merged_at: Option<String>,
+    #[serde(default, deserialize_with = "optional_metadata")]
+    mergeable: Option<String>,
+    #[serde(default, deserialize_with = "optional_metadata")]
+    merge_state_status: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2281,7 +2304,7 @@ impl Github {
         }
         let mergeable = context.mergeable.as_deref();
         let merge_state = context.merge_state_status.as_deref();
-        if mergeable == Some("CONFLICTING") || merge_state == Some("DIRTY") {
+        if pull_request_has_merge_conflicts(Some("open"), mergeable, merge_state) {
             return Ok(blocked(format!(
                 "GitHub refused the merge because the pull request has merge conflicts ({}/{}). {refused}",
                 mergeable.unwrap_or("UNKNOWN"),
@@ -2410,7 +2433,7 @@ impl Github {
             .map(|(index, (repository, number))| {
                 let (owner, name) = repository.split_once('/').expect("validated");
                 format!(
-                    "p{index}: repository(owner: {}, name: {}) {{ pullRequest(number: {number}) {{ number url headRefOid state mergedAt }} }}",
+                    "p{index}: repository(owner: {}, name: {}) {{ pullRequest(number: {number}) {{ number url headRefOid state mergedAt mergeable mergeStateStatus }} }}",
                     json!(owner),
                     json!(name)
                 )
@@ -2474,10 +2497,19 @@ impl Github {
                         "GitHub returned a different pull request number",
                     ));
                 }
-                result.push(json!({
+                let has_merge_conflicts = pull_request_has_merge_conflicts(
+                    Some(state.as_str()),
+                    pull.mergeable.as_deref(),
+                    pull.merge_state_status.as_deref(),
+                );
+                let mut entry = json!({
                     "repository": repository, "number": found, "url": url,
                     "headSha": head, "state": state.to_lowercase(), "mergedAt": merged_at,
-                }));
+                });
+                if has_merge_conflicts {
+                    entry["hasMergeConflicts"] = json!(true);
+                }
+                result.push(entry);
             }
         }
         if groups.len() > 1 {
@@ -3554,6 +3586,73 @@ pub(crate) mod tests {
             }
             server.abort();
         }
+    }
+
+    #[test]
+    fn merge_conflict_derivation_covers_open_conflicting_dirty_resolved_unknown_merged_and_closed()
+    {
+        assert!(pull_request_has_merge_conflicts(
+            Some("open"),
+            Some("CONFLICTING"),
+            Some("CLEAN")
+        ));
+        assert!(pull_request_has_merge_conflicts(
+            Some("OPEN"),
+            Some("MERGEABLE"),
+            Some("DIRTY")
+        ));
+        assert!(pull_request_has_merge_conflicts(
+            Some("open"),
+            Some("CONFLICTING"),
+            Some("DIRTY")
+        ));
+        for (mergeable, merge_state) in [
+            (Some("MERGEABLE"), Some("CLEAN")),
+            (Some("MERGEABLE"), Some("BLOCKED")),
+            (Some("MERGEABLE"), Some("BEHIND")),
+            (Some("MERGEABLE"), Some("HAS_HOOKS")),
+            (Some("MERGEABLE"), Some("UNSTABLE")),
+            (Some("MERGEABLE"), Some("DRAFT")),
+            (Some("UNKNOWN"), Some("UNKNOWN")),
+            (Some("UNKNOWN"), None),
+            (None, None),
+        ] {
+            assert!(
+                !pull_request_has_merge_conflicts(Some("open"), mergeable, merge_state),
+                "expected no conflict for open ({mergeable:?}, {merge_state:?})"
+            );
+        }
+        for state in [
+            Some("merged"),
+            Some("MERGED"),
+            Some("closed"),
+            Some("CLOSED"),
+            None,
+        ] {
+            assert!(
+                !pull_request_has_merge_conflicts(state, Some("CONFLICTING"), Some("DIRTY")),
+                "expected no conflict for non-open state {state:?}"
+            );
+        }
+
+        let mut observation = Observation {
+            exists: true,
+            state: Some("open".into()),
+            mergeable: Some("CONFLICTING".into()),
+            merge_state_status: Some("CLEAN".into()),
+            ..Observation::default()
+        };
+        assert!(observation.has_merge_conflicts());
+        observation.exists = false;
+        assert!(!observation.has_merge_conflicts());
+        observation.exists = true;
+        observation.mergeable = Some("MERGEABLE".into());
+        observation.merge_state_status = Some("DIRTY".into());
+        assert!(observation.has_merge_conflicts());
+        observation.state = Some("merged".into());
+        assert!(!observation.has_merge_conflicts());
+        observation.state = Some("closed".into());
+        assert!(!observation.has_merge_conflicts());
     }
 
     #[test]

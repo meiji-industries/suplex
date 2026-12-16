@@ -4,4 +4,4 @@ import type { PullRequestState } from "./PullRequestState.js";
 /**
  * TypeScript `PullRequestReference`: the pull request GitHub last reported.
  */
-export type PullRequestReference = { repository: string, number: number, url: string, headSha: string, state: PullRequestState, mergedAt: string | null, };
+export type PullRequestReference = { repository: string, number: number, url: string, headSha: string, state: PullRequestState, mergedAt: string | null, hasMergeConflicts?: boolean, };

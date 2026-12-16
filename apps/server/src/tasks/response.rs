@@ -550,7 +550,8 @@ pub(crate) fn list_item_from_row(row: &Row<'_>) -> DatabaseResult<TaskListItem> 
             repository: row.get("repository")?,
             branch: row.get("branch")?,
         },
-        pull_request: nullable_typed_column(row, "pull_request_json")?,
+        pull_request: nullable_typed_column::<PullRequestReference>(row, "pull_request_json")?
+            .map(PullRequestReference::normalized),
         human_question: row
             .get::<_, Option<String>>("question_text")?
             .map(|text| TaskListQuestion { text }),
@@ -590,7 +591,8 @@ pub(crate) fn from_row(row: &Row<'_>) -> DatabaseResult<TaskResponse> {
         depends_on,
         configuration: typed_column(row, "configuration_json")?,
         worktree: nullable_typed_column(row, "worktree_json")?,
-        pull_request: nullable_typed_column(row, "pull_request_json")?,
+        pull_request: nullable_typed_column::<PullRequestReference>(row, "pull_request_json")?
+            .map(PullRequestReference::normalized),
         human_question: question_from_row(row)?,
         blocked_by,
         queue,
@@ -1005,5 +1007,143 @@ mod fixture_tests {
         ))
         .unwrap();
         assert_eq!(serde_json::to_value(&response).unwrap(), expected);
+    }
+
+    #[test]
+    fn read_time_normalization_strips_merge_conflicts_from_non_open_or_false_pull_requests() {
+        let root =
+            std::env::temp_dir().join(format!("suplex-pr-normalize-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("suplex.sqlite");
+        let mut database =
+            SuplexDatabase::open(&path, crate::platform::database::OpenMode::Migrate).unwrap();
+        let now = chrono::Utc::now();
+        let user = crate::identity::auth::development_sign_in(&mut database, now)
+            .unwrap()
+            .user;
+        let stamp = now.to_rfc3339();
+        database
+            .connection()
+            .execute(
+                "INSERT INTO suplex_companies (id,name,status,created_at) VALUES ('norm_co','Norm','active',?1)",
+                [&stamp],
+            )
+            .unwrap();
+        database
+            .connection()
+            .execute(
+                "INSERT INTO suplex_projects (id,company_id,name,repository_path,worktree_root,repository_identity,base_branch,setup_command,verification_command,root_profile_id,worker_profile_id,created_at,updated_at) VALUES ('norm_proj','norm_co','Norm','/tmp/repo','/tmp/worktrees',NULL,'main','','','profile_root','profile_worker',?1,?1)",
+                [&stamp],
+            )
+            .unwrap();
+        let profile: TaskProfile = serde_json::from_value(serde_json::json!({
+            "profileId": "profile_root",
+            "provider": "codex",
+            "model": "gpt-6-sol",
+            "reasoningLevel": "medium",
+            "serviceTier": "default"
+        }))
+        .unwrap();
+        let cases = [
+            ("open_true", "open", Some(true), Some(true)),
+            ("open_false", "open", Some(false), None),
+            ("merged_true", "merged", Some(true), None),
+            ("closed_true", "closed", Some(true), None),
+        ];
+        for (index, (suffix, state, stored_conflict, expected_conflict)) in
+            cases.into_iter().enumerate()
+        {
+            let number = 10 + index as u64;
+            let task = crate::tasks::repository::create(
+                &mut database,
+                &crate::tasks::repository::PreparedTask {
+                    id: crate::tasks::repository::new_task_id(),
+                    company_id: "norm_co".into(),
+                    project_id: "norm_proj".into(),
+                    title: format!("Task {suffix}"),
+                    description: "Normalize".into(),
+                    configuration: serde_json::json!({
+                        "repository": "owner/repo",
+                        "repositoryPath": "/tmp/repo",
+                        "worktreeRoot": "/tmp/worktrees",
+                        "branch": suffix,
+                        "baseBranch": "main",
+                        "baselineSha": "a".repeat(40),
+                        "startingSha": "a".repeat(40),
+                        "source": null,
+                        "capturedAt": stamp
+                    }),
+                    idempotency_key: format!("norm-{suffix}"),
+                    request_hash: format!("hash-{suffix}"),
+                    creator: crate::tasks::repository::TaskCreator::User(user.id.clone()),
+                    delivery_target: "pull_request_ready".into(),
+                    delivery_intent: serde_json::from_value(serde_json::json!({
+                        "repository": "owner/repo",
+                        "headBranch": suffix,
+                        "baseBranch": "main",
+                        "baselineSha": "a".repeat(40),
+                        "pullRequestNumber": number
+                    }))
+                    .unwrap(),
+                    root_profile: profile.clone(),
+                    worker_profile: profile.clone(),
+                    advisor_profiles: BTreeMap::new(),
+                    issue: None,
+                    start_queued: true,
+                    copied_from_task_id: None,
+                    depends_on: vec![],
+                    pull_request_dependencies: vec![],
+                    workflow: Workflow::Standard,
+                },
+                now,
+            )
+            .unwrap()
+            .task;
+            let raw_pull = serde_json::json!({
+                "repository": "owner/repo",
+                "number": number,
+                "url": format!("https://github.com/owner/repo/pull/{number}"),
+                "headSha": "a".repeat(40),
+                "state": state,
+                "mergedAt": if state == "merged" { serde_json::json!("2026-09-26T00:00:00.000Z") } else { serde_json::Value::Null },
+                "hasMergeConflicts": stored_conflict,
+            });
+            database
+                .connection()
+                .execute(
+                    "UPDATE suplex_task_controls SET pull_request_json = ?1 WHERE task_id = ?2",
+                    rusqlite::params![raw_pull.to_string(), task.id],
+                )
+                .unwrap();
+
+            let detail = get(&database, &task.id).unwrap().unwrap();
+            assert_eq!(
+                detail.pull_request.as_ref().unwrap().has_merge_conflicts,
+                expected_conflict,
+                "detail {suffix}"
+            );
+            let detail_json = serde_json::to_value(&detail).unwrap();
+            assert_eq!(
+                detail_json["pullRequest"].get("hasMergeConflicts").cloned(),
+                expected_conflict.map(|v| serde_json::json!(v)),
+                "detail json {suffix}"
+            );
+
+            let list = crate::tasks::repository::list_active(&database, "norm_co").unwrap();
+            let item = list.into_iter().find(|row| row.id == task.id).unwrap();
+            assert_eq!(
+                item.pull_request.as_ref().unwrap().has_merge_conflicts,
+                expected_conflict,
+                "list {suffix}"
+            );
+            let item_json = serde_json::to_value(&item).unwrap();
+            assert_eq!(
+                item_json["pullRequest"].get("hasMergeConflicts").cloned(),
+                expected_conflict.map(|v| serde_json::json!(v)),
+                "list json {suffix}"
+            );
+        }
+        drop(database);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

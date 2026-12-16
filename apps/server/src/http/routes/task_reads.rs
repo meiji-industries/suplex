@@ -149,7 +149,7 @@ async fn checks_with_github(
                 .map(|cached| cached.observation)
         }
     };
-    let value = match observed {
+    let (value, observed_for_store) = match observed {
         Ok(observation) => {
             let pull_request_state = match observation.state.as_deref() {
                 Some("open") if observation.is_draft == Some(false) => json!("ready"),
@@ -162,7 +162,19 @@ async fn checks_with_github(
                 .iter()
                 .map(crate::integrations::merge_block::describe)
                 .collect::<Vec<_>>();
-            json!({"available": observation.exists, "runs": observation.checks.runs, "pullRequestState": pull_request_state, "mergeBlocks": merge_blocks})
+            let has_merge_conflicts = observation.has_merge_conflicts();
+            let value = if observation.exists {
+                json!({
+                    "available": true,
+                    "runs": observation.checks.runs,
+                    "pullRequestState": pull_request_state,
+                    "mergeBlocks": merge_blocks,
+                    "hasMergeConflicts": has_merge_conflicts,
+                })
+            } else {
+                json!({"available": false, "runs": []})
+            };
+            (value, observation.exists.then_some(observation))
         }
         // GitHub owns the checks. When it cannot report them, for example
         // with an unusable credential, an unreachable API, a rate limit, or an
@@ -173,10 +185,20 @@ async fn checks_with_github(
                 "type": "task_checks", "state": "unavailable", "level": 40,
                 "taskId": task_id, "reason": error.to_string(),
             }));
-            json!({"available": false, "runs": []})
+            (json!({"available": false, "runs": []}), None)
         }
     };
-    let scope = state.with_database(|database| read_task(database, &user_id, &task_id));
+    let scope = state.with_database(|database| {
+        let rows = read_task(database, &user_id, &task_id)?;
+        if let Some(observation) = observed_for_store.as_ref() {
+            let _ = crate::delivery::operations::record_pull_request_conflict_observation(
+                database,
+                &task_id,
+                observation,
+            );
+        }
+        Ok(rows)
+    });
     respond(scope.map(|_| value), cookies)
 }
 

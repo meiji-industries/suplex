@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::{
     integrations::{bitbucket::ReleasePort, github_delivery::Github},
     platform::database::{DatabaseResult, OpenMode, SuplexDatabase},
+    tasks::control::{PullRequestReference, PullRequestState},
 };
 
 struct Candidate {
@@ -119,6 +120,7 @@ async fn observe_group(
         .map(|candidate| (candidate.repository.clone(), candidate.number))
         .collect::<Vec<_>>();
     let observed = port.pull_request_states(&identities).await?;
+    let preserve_open_conflict = !matches!(port, ReleasePort::Github(_));
     database.transaction(true, |database| {
         for candidate in candidates {
             let Some(pull) = observed.iter().find(|pull| {
@@ -127,16 +129,59 @@ async fn observe_group(
             }) else {
                 continue;
             };
-            let value = crate::shared::js_json::stringify(pull);
+            let previous = candidate
+                .pull_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<PullRequestReference>(raw).ok());
+            let mut next = pull.clone();
+            if preserve_open_conflict
+                && next["state"].as_str() == Some("open")
+                && next.get("hasMergeConflicts").is_none()
+                && previous.as_ref().is_some_and(|before| {
+                    before.number == candidate.number
+                        && before.state == PullRequestState::Open
+                        && next["headSha"].as_str() == Some(before.head_sha.as_str())
+                        && before.has_merge_conflicts == Some(true)
+                })
+            {
+                next["hasMergeConflicts"] = json!(true);
+            } else if (next["state"].as_str() != Some("open")
+                || next.get("hasMergeConflicts").and_then(Value::as_bool) != Some(true))
+                && let Some(object) = next.as_object_mut()
+            {
+                object.remove("hasMergeConflicts");
+            }
+            let value = crate::shared::js_json::stringify(&next);
             if candidate.pull_json.as_deref() == Some(value.as_str()) {
                 continue;
             }
-            database.connection().execute(
-                "UPDATE suplex_task_controls SET pull_request_json = ?1, updated_at = ?2
-                 WHERE task_id = ?3 AND status = 'delivered' AND pull_request_json IS ?4
-                   AND EXISTS (SELECT 1 FROM suplex_tasks WHERE id = task_id AND archived_at IS NULL)",
-                params![value, now_millis_rfc3339(), candidate.task_id, candidate.pull_json],
-            )?;
+            let conflict_only_change = previous.as_ref().is_some_and(|before| {
+                serde_json::from_value::<PullRequestReference>(next.clone())
+                    .ok()
+                    .is_some_and(|after| {
+                        before.repository == after.repository
+                            && before.number == after.number
+                            && before.url == after.url
+                            && before.head_sha == after.head_sha
+                            && before.state == after.state
+                            && before.merged_at == after.merged_at
+                    })
+            });
+            if conflict_only_change {
+                database.connection().execute(
+                    "UPDATE suplex_task_controls SET pull_request_json = ?1
+                     WHERE task_id = ?2 AND status = 'delivered' AND pull_request_json IS ?3
+                       AND EXISTS (SELECT 1 FROM suplex_tasks WHERE id = task_id AND archived_at IS NULL)",
+                    params![value, candidate.task_id, candidate.pull_json],
+                )?;
+            } else {
+                database.connection().execute(
+                    "UPDATE suplex_task_controls SET pull_request_json = ?1, updated_at = ?2
+                     WHERE task_id = ?3 AND status = 'delivered' AND pull_request_json IS ?4
+                       AND EXISTS (SELECT 1 FROM suplex_tasks WHERE id = task_id AND archived_at IS NULL)",
+                    params![value, now_millis_rfc3339(), candidate.task_id, candidate.pull_json],
+                )?;
+            }
         }
         Ok(())
     })
@@ -273,6 +318,218 @@ mod tests {
                     .starts_with(&format!("https://{host}/"))
             );
         }
+        drop(database);
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn batched_refresh_sets_and_clears_github_conflicts_and_preserves_bitbucket_same_head_conflict()
+     {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let mode = Arc::new(std::sync::Mutex::new("conflicting".to_owned()));
+        let mode_gh = mode.clone();
+        let bb_head = Arc::new(std::sync::Mutex::new("a".repeat(40)));
+        let bb_head_route = bb_head.clone();
+        let app = Router::new()
+            .route(
+                "/graphql",
+                post(move |Json(body): Json<Value>| {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    let current_mode = mode_gh.lock().unwrap().clone();
+                    async move {
+                        let query = body["query"].as_str().unwrap();
+                        assert!(query.contains("mergeable mergeStateStatus"), "{query}");
+                        let (state, mergeable, merge_state, merged_at) = match current_mode.as_str()
+                        {
+                            "conflicting" => ("OPEN", "CONFLICTING", "DIRTY", Value::Null),
+                            "resolved" => ("OPEN", "MERGEABLE", "CLEAN", Value::Null),
+                            "merged" => (
+                                "MERGED",
+                                "CONFLICTING",
+                                "DIRTY",
+                                json!("2026-09-10T02:32:47Z"),
+                            ),
+                            _ => ("CLOSED", "CONFLICTING", "DIRTY", Value::Null),
+                        };
+                        Json(json!({
+                            "data": {
+                                "p0": {
+                                    "pullRequest": {
+                                        "number": 42,
+                                        "url": "https://github.com/owner/repo/pull/42",
+                                        "headRefOid": "a".repeat(40),
+                                        "state": state,
+                                        "mergedAt": merged_at,
+                                        "mergeable": mergeable,
+                                        "mergeStateStatus": merge_state,
+                                    }
+                                }
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/2.0/repositories/owner/repo/pullrequests/42",
+                get(move || {
+                    let head = bb_head_route.lock().unwrap().clone();
+                    async move {
+                        let end = |branch: &str, sha: &str| {
+                            json!({"branch":{"name":branch},"commit":{"hash":sha},"repository":{"full_name":"owner/repo"}})
+                        };
+                        Json(json!({
+                            "id": 42,
+                            "title": "Review",
+                            "state": "OPEN",
+                            "draft": false,
+                            "source": end("task", &head),
+                            "destination": end("main", &"b".repeat(40)),
+                            "links": {"html": {"href": "https://bitbucket.org/owner/repo/pull-requests/42"}}
+                        }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let github = Github::new(Access::for_api(&origin, None).unwrap());
+
+        let root = std::env::temp_dir().join(format!(
+            "suplex-completed-conflicts-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("suplex.sqlite");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/parity/task-agents-native/database.sqlite"),
+            &path,
+        )
+        .unwrap();
+        let mut database = SuplexDatabase::open(&path, OpenMode::ReadWrite).unwrap();
+        database
+            .connection()
+            .execute("UPDATE suplex_task_controls SET status='cancelled'", [])
+            .unwrap();
+        let github_id = "task_1bfa5d693de94807ba20b6dd0f5218e5";
+        let bitbucket_id = "task_db685ad6da4d48309e3f7cce3127578b";
+        // SAFETY: this credential name belongs only to this test.
+        unsafe {
+            std::env::set_var("SUPLEX_TEST_COMPLETED_CONFLICTS_BB_TOKEN", "fixture");
+        }
+        let bitbucket_connection = json!({"kind":"bitbucket","tokenEnvironment":"SUPLEX_TEST_COMPLETED_CONFLICTS_BB_TOKEN"});
+        let initial_updated = "2026-09-08T00:00:00.000Z";
+        let gh_pull = json!({"repository":"owner/repo","number":42,"url":"https://github.com/owner/repo/pull/42","headSha":"a".repeat(40),"state":"open","mergedAt":null});
+        let bb_pull = json!({"repository":"owner/repo","number":42,"url":"https://bitbucket.org/owner/repo/pull-requests/42","headSha":"a".repeat(40),"state":"open","mergedAt":null,"hasMergeConflicts":true});
+        database.connection().execute("UPDATE suplex_tasks SET configuration_json=json_set(configuration_json, '$.integration.repository', json(?1)) WHERE id=?2", params![json!({"kind":"github"}).to_string(), github_id]).unwrap();
+        database.connection().execute("UPDATE suplex_tasks SET configuration_json=json_set(configuration_json, '$.integration.repository', json(?1)) WHERE id=?2", params![bitbucket_connection.to_string(), bitbucket_id]).unwrap();
+        database.connection().execute("UPDATE suplex_task_controls SET status='delivered',pull_request_json=?1,updated_at=?2 WHERE task_id=?3", params![gh_pull.to_string(), initial_updated, github_id]).unwrap();
+        database.connection().execute("UPDATE suplex_task_controls SET status='delivered',pull_request_json=?1,updated_at=?2 WHERE task_id=?3", params![bb_pull.to_string(), initial_updated, bitbucket_id]).unwrap();
+
+        let read_row = |database: &SuplexDatabase, task_id: &str| -> (Value, String) {
+            let (raw, updated_at): (String, String) = database
+                .connection()
+                .query_row(
+                    "SELECT pull_request_json, updated_at FROM suplex_task_controls WHERE task_id=?1",
+                    [task_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            (serde_json::from_str(&raw).unwrap(), updated_at)
+        };
+
+        // 1. GitHub reports CONFLICTING -> sets hasMergeConflicts without bumping updated_at (1 GraphQL call).
+        let gh_candidates = candidates(&database)
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.task_id == github_id)
+            .collect::<Vec<_>>();
+        observe_group(
+            &mut database,
+            &ReleasePort::Github(std::borrow::Cow::Borrowed(&github)),
+            &gh_candidates.iter().collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let (stored, updated_at) = read_row(&database, github_id);
+        assert_eq!(stored["hasMergeConflicts"], json!(true));
+        assert_eq!(updated_at, initial_updated);
+
+        // 2. GitHub reports MERGEABLE/CLEAN -> clears hasMergeConflicts without bumping updated_at.
+        *mode.lock().unwrap() = "resolved".into();
+        let gh_candidates = candidates(&database)
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.task_id == github_id)
+            .collect::<Vec<_>>();
+        observe_group(
+            &mut database,
+            &ReleasePort::Github(std::borrow::Cow::Borrowed(&github)),
+            &gh_candidates.iter().collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+        let (stored, updated_at) = read_row(&database, github_id);
+        assert!(stored.get("hasMergeConflicts").is_none());
+        assert_eq!(updated_at, initial_updated);
+
+        // 3. GitHub reports MERGED (even with stale CONFLICTING/DIRTY fields) -> clears conflict & records merged.
+        *mode.lock().unwrap() = "merged".into();
+        let gh_candidates = candidates(&database)
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.task_id == github_id)
+            .collect::<Vec<_>>();
+        observe_group(
+            &mut database,
+            &ReleasePort::Github(std::borrow::Cow::Borrowed(&github)),
+            &gh_candidates.iter().collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+        let (stored, updated_at) = read_row(&database, github_id);
+        assert_eq!(stored["state"], json!("merged"));
+        assert!(stored.get("hasMergeConflicts").is_none());
+        assert_ne!(updated_at, initial_updated);
+
+        // 4. Bitbucket open PR with unchanged headSha preserves existing hasMergeConflicts; changed headSha clears it.
+        let bb_candidates = candidates(&database)
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.task_id == bitbucket_id)
+            .collect::<Vec<_>>();
+        let bb_port =
+            ReleasePort::Bitbucket(BitbucketClient::with_origin(&bitbucket_connection, &origin));
+        observe_group(
+            &mut database,
+            &bb_port,
+            &bb_candidates.iter().collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+        let (stored, _) = read_row(&database, bitbucket_id);
+        assert_eq!(stored["hasMergeConflicts"], json!(true));
+
+        *bb_head.lock().unwrap() = "c".repeat(40);
+        let bb_candidates = candidates(&database)
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.task_id == bitbucket_id)
+            .collect::<Vec<_>>();
+        observe_group(
+            &mut database,
+            &bb_port,
+            &bb_candidates.iter().collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+        let (stored, _) = read_row(&database, bitbucket_id);
+        assert_eq!(stored["headSha"], json!("c".repeat(40)));
+        assert!(stored.get("hasMergeConflicts").is_none());
+
         drop(database);
         server.abort();
         std::fs::remove_dir_all(root).unwrap();

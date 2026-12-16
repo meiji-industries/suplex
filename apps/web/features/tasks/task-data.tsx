@@ -16,7 +16,7 @@ import { SyncLiveContext, SyncWatchContext, syncedPolling, useSyncLive, useSyncW
 import { archivedMovesKey, movesKey } from "../moves/lib/move-runs.js";
 import { projectsKey } from "../projects/lib/projects.js";
 import { playInputSound, tasksEnteringInput } from "./lib/input-sound.js";
-import { taskObservationKey } from "./lib/task-queries.js";
+import { taskListKey, taskObservationKey } from "./lib/task-queries.js";
 import { readTaskList, showRecentTasks } from "./lib/task-list.js";
 import { openTaskSync } from "./lib/task-sync-api.js";
 import type { TaskHealth } from "./task-health.js";
@@ -26,7 +26,7 @@ const emptyCosts = new Map<string, TaskCostsResponse["tasks"][number]>();
 const TaskCostsContext = createContext<{ companyId: string | undefined; costs: typeof emptyCosts }>({ companyId: undefined, costs: emptyCosts });
 export const taskCostsKey = (userId: string | undefined, companyId: string | undefined) => ["task-costs", userId, companyId] as const;
 const TaskDataContext = createContext<UseQueryResult<TaskListTask[]> | null>(null);
-export const taskListKey = (userId: string | undefined, companyId: string | undefined, archived = false) => ["tasks", userId, companyId, archived ? "archived" : "active"] as const;
+export { taskListKey };
 
 /** Applies the tasks of one sync frame to the cached list. The list keeps the server order: newest `updatedAt` first, then id. */
 export function applyTaskSync(current: TaskListTask[] | undefined, message: Extract<SyncMessage, { type: "snapshot" | "changes" }>): TaskListTask[] | undefined {

@@ -18,6 +18,7 @@ import { EntityAvatar } from "../../components/app/entity-avatar.js";
 import { RootPlan, TaskTools, useTaskExecution } from "./task-execution.js";
 import { WorkflowPlan } from "./workflow-plan.js";
 import { TaskCheckResults } from "./task-check-results.js";
+import { pullRequestHasMergeConflicts } from "./merge-conflict-badge.js";
 import { TaskActivityTimeline } from "./task-activity-timeline.js";
 import { activityRows, TaskActionRow } from "./task-activity-actions.js";
 import { PromptInput, PromptInputButton, PromptInputFooter, PromptInputSubmit, PromptInputTextarea } from "../../components/ai-elements/prompt-input.js";
@@ -135,7 +136,7 @@ export function TaskWork({ task, activity, onChange, current }: { task: Task; ac
     </div></TabsContent>
     <TabsContent value="activity"><section aria-label="Task activity" className="grid min-w-0 gap-0 pt-3">{activity.dispatchNotice ? <DispatchNoticeAlert notice={activity.dispatchNotice} /> : null}{activityRows(activity.turns, activity.actions).map(row => row.kind === "action" ? <TaskActionRow key={row.action.id} action={row.action} /> : <div key={row.turn.id} className="flex gap-3 border-b py-3 text-xs"><CircleDashed className="size-4 shrink-0 text-muted-foreground" /><span className="font-medium">{activity.sessions.find(session => session.id === row.turn.sessionId)?.label ?? "Coordinator"}</span><span className="text-muted-foreground"><TurnLabel turn={row.turn} /></span></div>)}{!activity.turns.length && !activity.actions.length && !execution?.sessions.some(session => session.tools.length) ? <p className="text-xs text-muted-foreground">No activity yet.</p> : null}<TaskTools execution={execution} error={executionError} /></section></TabsContent>
     <TabsContent value="diffs">{tab === "diffs" ? <TaskDiff task={task} /> : null}</TabsContent>
-    <TabsContent value="checks">{tab === "checks" ? <TaskChecks taskId={task.id} checksKey={checksKey} /> : null}</TabsContent>
+    <TabsContent value="checks">{tab === "checks" ? <TaskChecks task={task} checksKey={checksKey} /> : null}</TabsContent>
     <TabsContent value="other"><div className="grid min-w-0 gap-4 pt-3 text-xs"><details><summary className="cursor-pointer font-medium">Runtime diagnostics</summary><section aria-label="Sessions" className="grid gap-3 pt-3">{activity.sessions.map(session => <div key={session.id}><p>{session.label} {session.generation}</p><code className="break-all text-muted-foreground">{session.nativeSessionId ?? "Not started"}</code></div>)}</section>{activity.turns.map(turn => <details key={turn.id} className="border-b py-2"><summary className="cursor-pointer"><TurnLabel turn={turn} /> · Prompt</summary><Markdown source={turn.prompt} /></details>)}</details></div></TabsContent>
   </Tabs>;
 }
@@ -197,7 +198,28 @@ function TaskDiff({ task }: { task: Task }) {
   return <div className="min-w-0 space-y-3 pt-3" data-task-diff-panel>{error ? <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert> : !diff ? <p className="flex items-center gap-2 text-xs text-muted-foreground" aria-busy="true"><Spinner /><span>Loading changes…</span></p> : !diff.available ? <p className="text-xs text-muted-foreground">The worktree is not available.</p> : <Suspense fallback={null}><DeveloperDiff patch={diff.patch} /></Suspense>}</div>;
 }
 
-function TaskChecks({ taskId, checksKey }: { taskId: string; checksKey: string | null }) {
-  const { checks, error } = useTaskChecks(taskId, checksKey);
-  return <section aria-label="GitHub checks" className="space-y-3 pt-3">{error ? <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert> : !checks ? <p className="flex items-center gap-2 text-xs text-muted-foreground" aria-busy="true"><Spinner /><span>Loading checks…</span></p> : !checks.runs.length ? <p className="text-xs text-muted-foreground">{checks.available ? "GitHub has no checks for this pull request." : "No pull request checks are available."}</p> : <TaskCheckResults runs={checks.runs} mergeBlocks={checks.mergeBlocks ?? []} />}</section>;
+function TaskChecks({ task, checksKey }: { task: Task; checksKey: string | null }) {
+  const { checks, error } = useTaskChecks(task.id, checksKey);
+  const hasMergeConflicts = checks?.available
+    ? checks.pullRequestState !== "merged" && checks.pullRequestState !== "closed" && Boolean(checks.hasMergeConflicts)
+    : pullRequestHasMergeConflicts(task.pullRequest);
+  const mergeBlocks = checks?.available && checks.pullRequestState !== "merged" ? checks.mergeBlocks ?? [] : [];
+  if (error) {
+    return <section aria-label="GitHub checks" className="space-y-3 pt-3">
+      <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>
+      {hasMergeConflicts ? <TaskCheckResults runs={[]} hasMergeConflicts /> : null}
+    </section>;
+  }
+  return <section aria-label="GitHub checks" className="space-y-3 pt-3">
+    {!checks ? (
+      <>
+        {hasMergeConflicts ? <TaskCheckResults runs={[]} hasMergeConflicts /> : null}
+        <p className="flex items-center gap-2 text-xs text-muted-foreground" aria-busy="true"><Spinner /><span>Loading checks…</span></p>
+      </>
+    ) : !checks.runs.length && !hasMergeConflicts && !mergeBlocks.length ? (
+      <p className="text-xs text-muted-foreground">{checks.available ? "GitHub has no checks for this pull request." : "No pull request checks are available."}</p>
+    ) : (
+      <TaskCheckResults runs={checks.runs} mergeBlocks={mergeBlocks} hasMergeConflicts={hasMergeConflicts} />
+    )}
+  </section>;
 }

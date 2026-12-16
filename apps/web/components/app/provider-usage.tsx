@@ -101,6 +101,13 @@ export function ProviderUsageProvider({ children }: { children: ReactNode }): Re
     };
   }, [signedIn, load]);
 
+  // The first read starts missing probes in the background.
+  useEffect(() => {
+    if (!data?.providers.some(pool => pool.accounts.some(account => account.status === "loading"))) return;
+    const timer = window.setTimeout(() => void load(), 2_000);
+    return () => window.clearTimeout(timer);
+  }, [data, load]);
+
   const isAdmin = company?.user?.role === "admin";
   const providersHref = withCompany("/admin/providers", company?.currentCompany?.id);
   const pools = data?.providers ?? [];
@@ -205,7 +212,7 @@ function statusBadge(account: AccountUsageSnapshot): ReactElement | null {
     case "signed-out":
       return <Badge variant="outline">Not signed in</Badge>;
     case "unsupported":
-      return <Badge variant="secondary">{account.plan ?? "API"}</Badge>;
+      return <Badge variant="secondary">{account.plan ?? "Not available"}</Badge>;
     case "loading":
       return <Badge variant="outline">Checking…</Badge>;
     case "unavailable":
@@ -224,12 +231,13 @@ export function QuotaWindowRow({
   const used = Math.round(window.usedPercent);
   const reset = formatResetCountdown(window.resetsAt);
   const pace = elapsedWindowPercent(window);
+  const fullLabel = !compact && window.kind === "model";
   return (
     <div
-      className={compact ? "grid grid-cols-[3.5rem_minmax(0,1fr)_2.5rem] items-center gap-2 text-xs" : "grid grid-cols-[3.75rem_minmax(0,1fr)_2.5rem_4.5rem] items-center gap-2 text-xs sm:grid-cols-[5rem_minmax(0,1fr)_2.75rem_5.5rem]"}
+      className={fullLabel ? "grid grid-cols-[minmax(0,1fr)_2.5rem_5.5rem] items-center gap-x-2 text-xs" : compact ? "grid grid-cols-[3.5rem_minmax(0,1fr)_2.5rem] items-center gap-2 text-xs" : "grid grid-cols-[3.75rem_minmax(0,1fr)_2.5rem_4.5rem] items-center gap-2 text-xs sm:grid-cols-[5rem_minmax(0,1fr)_2.75rem_5.5rem]"}
       title={`${window.label}: ${used}% used (${Math.round(window.remainingPercent)}% left)${reset ? ` · ${reset}` : ""}`}
     >
-      <span className="truncate text-muted-foreground">{window.label}</span>
+      <span className={fullLabel ? "col-span-full break-words text-muted-foreground" : "truncate text-muted-foreground"}>{window.label}</span>
       <div className="relative">
         <Progress
           value={Math.max(0, Math.min(100, window.usedPercent))}
@@ -254,11 +262,17 @@ export function QuotaWindowRow({
   );
 }
 
-/** Inline 5-hour and Weekly bars for Settings -> Providers table cells. */
+function primaryWindows(windows: UsageWindow[], provider: ProviderPoolSummary["provider"]): UsageWindow[] {
+  const general = windows.filter(w => w.kind === "session" || w.kind === "weekly" || w.kind === "monthly");
+  if (provider !== "antigravity" && general.length > 0) return general;
+  return [...windows].sort((a, b) => b.usedPercent - a.usedPercent);
+}
+
+/** Inline quota bars for Settings -> Providers table cells. */
 export function InlineQuotaBars({ account }: { account: AccountUsageSnapshot | undefined }): ReactElement {
   if (!account) return <span className="text-xs text-muted-foreground">Not available</span>;
-  const primaryWindows = account.windows.filter((w) => w.kind === "session" || w.kind === "weekly" || w.kind === "monthly").slice(0, 2);
-  if (primaryWindows.length === 0) {
+  const windows = primaryWindows(account.windows, account.provider).slice(0, 2);
+  if (windows.length === 0) {
     return (
       <span className="flex items-center gap-1.5 text-xs text-muted-foreground" title={account.summary ?? undefined}>
         {statusBadge(account) ?? "No windows"}
@@ -267,7 +281,7 @@ export function InlineQuotaBars({ account }: { account: AccountUsageSnapshot | u
   }
   return (
     <div className="space-y-1 py-0.5" data-provider-quota-bars>
-      {primaryWindows.map((window) => (
+      {windows.map((window) => (
         <QuotaWindowRow key={window.id} window={window} compact />
       ))}
     </div>
@@ -402,7 +416,7 @@ export function ProviderQuotaOverview({ compact = false, className = "" }: { com
           <RefreshCw aria-hidden="true" className={usage.refreshing ? "size-3.5 animate-spin" : "size-3.5"} />
         </Button>
       </div>
-      <div className={compact ? "grid gap-3 md:grid-cols-2" : "grid gap-3 lg:grid-cols-2"}>
+      <div className={compact ? "grid gap-3 grid-cols-[repeat(auto-fit,minmax(min(100%,19rem),1fr))]" : "grid gap-3 grid-cols-[repeat(auto-fit,minmax(min(100%,22rem),1fr))]"}>
         {pools.map((pool) => (
           <ProviderPoolCard key={pool.provider} pool={pool} />
         ))}
@@ -412,10 +426,10 @@ export function ProviderQuotaOverview({ compact = false, className = "" }: { com
 }
 
 function tightestWindow(pool: ProviderPoolSummary): UsageWindow | undefined {
-  const source = pool.pooledWindows.length > 0
+  const source = pool.accountCount > 1 && pool.pooledWindows.length > 0
     ? pool.pooledWindows
     : pool.accounts.flatMap((account) => account.windows);
-  const general = source.filter((window) => window.kind === "session" || window.kind === "weekly" || window.kind === "monthly");
+  const general = primaryWindows(source, pool.provider);
   if (general.length === 0) return undefined;
   return general.reduce((worst, current) => (current.usedPercent > worst.usedPercent ? current : worst));
 }
@@ -465,9 +479,9 @@ export function ProviderUsageIndicator(): ReactElement | null {
               if (!tightest) return null;
               const used = Math.round(tightest.usedPercent);
               return (
-                <div key={pool.provider} className="grid grid-cols-[3.25rem_minmax(0,1fr)_2.25rem] items-center gap-1.5 text-[11px]">
+                <div key={pool.provider} className="grid grid-cols-[4.5rem_minmax(0,1fr)_2.25rem] items-center gap-1.5 text-[11px]">
                   <span className="truncate text-muted-foreground">
-                    {pool.provider === "claude-code" ? "Claude" : "Codex"}
+                    {pool.provider === "claude-code" ? "Claude" : pool.provider === "codex" ? "Codex" : pool.label}
                   </span>
                   <Progress
                     value={Math.max(0, Math.min(100, tightest.usedPercent))}

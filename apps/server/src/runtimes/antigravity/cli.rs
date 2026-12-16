@@ -51,6 +51,9 @@ pub const EXECUTABLE: ExecutableSpec = ExecutableSpec {
 
 /// `agy acp`: the ACP server on stdin and stdout.
 pub const ACP_ARGS: &[&str] = &["acp"];
+/// The non-interactive account quota command first shipped in 1.5.22.
+pub const USAGE_MINIMUM_VERSION: (u64, u64, u64) = (1, 5, 22);
+pub const USAGE_ARGS: &[&str] = &["usage", "--json"];
 /// Needed when the client passes an HTTP MCP server.
 pub const PROCESS_PER_SESSION_ARG: &str = "--process-per-session";
 pub const INSTALL_COMMAND: &str = "curl -fsSL https://antigravity.google/cli/install.sh | bash";

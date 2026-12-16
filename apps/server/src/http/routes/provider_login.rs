@@ -508,6 +508,7 @@ async fn close_login(
     let response = if let Some(session) = closed {
         if let Some(key) = session.connection_key {
             connection_cache::HOST.invalidate(&key);
+            crate::profiles::provider_usage::HOST.invalidate_login(&key);
         }
         StatusCode::NO_CONTENT.into_response()
     } else {

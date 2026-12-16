@@ -1,7 +1,7 @@
 //! Host-wide read-only provider quota and rate-limit observation cache.
 //!
 //! Fetches subscription utilization windows (for example 5-hour and weekly
-//! limits) for Claude Code and Codex CLI using existing CLI credentials
+//! limits) for Claude Code, Codex CLI, and Antigravity using existing CLI credentials
 //! strictly read-only: Suplex never refreshes OAuth tokens, never alters CLI
 //! auth files, and caches results for at least 5 minutes per account to avoid
 //! upstream throttling.
@@ -27,14 +27,14 @@ use sha2::{Digest, Sha256};
 use ts_rs::TS;
 
 use crate::{
-    platform::database::SuplexDatabase,
     profiles::{
         agent_profiles::home_directory,
         connection_cache::{self, ConnectionKey},
         provider_auth::provider_label,
-        provider_instances::{self, ProviderInstanceRecord},
+        provider_instances::ProviderInstanceRecord,
         provider_readiness,
     },
+    runtimes::antigravity::cli as agy,
     shared::time::rfc3339_millis,
     tasks::control::HarnessKind,
 };
@@ -176,6 +176,7 @@ struct CacheEntry {
     backoff_until: Option<Instant>,
     cooldown: Option<RuntimeCooldown>,
     probing: bool,
+    login_generation: u64,
     /// When the last full quota probe finished. A partial stream event never advances it, so
     /// it alone decides when the next full probe runs.
     probed_at: Option<Instant>,
@@ -284,6 +285,7 @@ impl ProviderUsageCache {
         key: ConnectionKey,
     ) -> tokio::task::JoinHandle<()> {
         entry.probing = true;
+        let login_generation = entry.login_generation;
         let guard = ProbingGuard {
             cache: self.clone(),
             key: key.clone(),
@@ -297,6 +299,10 @@ impl ProviderUsageCache {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let entry = entries.entry(guard.key.clone()).or_default();
+            if entry.login_generation != login_generation {
+                // The old login finished probing after the sign-in pane closed.
+                return;
+            }
             if observed.rate_limited_http {
                 entry.backoff_until = Some(Instant::now() + RATE_LIMIT_BACKOFF);
             } else {
@@ -408,7 +414,7 @@ impl ProviderUsageCache {
         // the account's availability.
         let current_window_ids: Vec<String> = windows
             .iter()
-            .filter(|window| self.window_is_fresh(entry, window))
+            .filter(|window| !stale && self.window_is_fresh(entry, window))
             .map(|window| window.id.clone())
             .collect();
         let stale = stale
@@ -549,6 +555,9 @@ impl ProviderUsageCache {
             .into_iter()
             .flat_map(|(_, observed)| observed.windows.iter())
             .filter(|window| self.window_is_fresh(entry, window))
+            .filter(|window| {
+                key.provider != HarnessKind::Antigravity || window.kind != UsageWindowKind::Model
+            })
             .filter(|window| window.used_percent >= EXHAUSTED_USED_PERCENT)
             .filter_map(|window| {
                 window
@@ -605,6 +614,24 @@ impl ProviderUsageCache {
                 rate_limited_http: false,
             },
         ));
+    }
+
+    /// A login may have changed. Retain runtime cooldowns and probe backoff.
+    pub fn invalidate_login(&self, key: &ConnectionKey) {
+        if let Some(entry) = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(key)
+        {
+            entry.login_generation += 1;
+            entry.probed_at = None;
+            entry.observed = None;
+            entry.last_good_windows.clear();
+            entry.last_good_plan = None;
+            entry.last_good_account = None;
+            entry.window_seen.clear();
+        }
     }
 
     /// Injects a test observation directly.
@@ -665,23 +692,50 @@ fn window_reset_in_future(resets_at: Option<&str>, now: DateTime<Utc>) -> bool {
     }
 }
 
-/// Builds the full `ProviderUsageResponse` for every quota-capable provider
-/// (`claude-code`, `codex`) installed on this host or having dedicated instances.
+fn tracked_providers(
+    instances: &[ProviderInstanceRecord],
+    antigravity_enabled: bool,
+    installed: impl Fn(HarnessKind) -> bool,
+) -> Vec<HarnessKind> {
+    [
+        HarnessKind::ClaudeCode,
+        HarnessKind::Codex,
+        HarnessKind::Antigravity,
+    ]
+    .into_iter()
+    .filter(|&provider| {
+        if provider == HarnessKind::Antigravity {
+            antigravity_enabled && installed(provider)
+        } else {
+            installed(provider)
+                || instances
+                    .iter()
+                    .any(|instance| instance.provider == provider)
+        }
+    })
+    .collect()
+}
+
+fn quota_providers(
+    instances: &[ProviderInstanceRecord],
+    antigravity_enabled: bool,
+) -> Vec<HarnessKind> {
+    tracked_providers(instances, antigravity_enabled, |provider| {
+        provider_readiness::resolve_executable(provider.as_str()).is_ok()
+    })
+}
+
 pub fn build_response(
     cache: &Arc<ProviderUsageCache>,
     instances: &[ProviderInstanceRecord],
+    antigravity_enabled: bool,
     now: DateTime<Utc>,
 ) -> ProviderUsageResponse {
     let mut providers = Vec::new();
-    for provider in [HarnessKind::ClaudeCode, HarnessKind::Codex] {
-        let provider_instances: Vec<&ProviderInstanceRecord> = instances
+    for provider in quota_providers(instances, antigravity_enabled) {
+        let provider_instances = instances
             .iter()
-            .filter(|instance| instance.provider == provider)
-            .collect();
-        let installed = provider_readiness::resolve_executable(provider.as_str()).is_ok();
-        if !installed && provider_instances.is_empty() {
-            continue;
-        }
+            .filter(|instance| instance.provider == provider);
         let mut accounts = Vec::new();
         let mut available_accounts = 0_u32;
         // System login (sort_order = 0)
@@ -729,18 +783,15 @@ pub fn build_response(
 }
 
 /// Lists every `ConnectionKey` tracked by the provider usage view.
-pub fn tracked_keys(database: &SuplexDatabase) -> Vec<ConnectionKey> {
-    let instances = provider_instances::list_all(database).unwrap_or_default();
+pub fn tracked_keys(
+    instances: &[ProviderInstanceRecord],
+    antigravity_enabled: bool,
+) -> Vec<ConnectionKey> {
     let mut keys = Vec::new();
-    for provider in [HarnessKind::ClaudeCode, HarnessKind::Codex] {
-        let provider_instances: Vec<&ProviderInstanceRecord> = instances
+    for provider in quota_providers(instances, antigravity_enabled) {
+        let provider_instances = instances
             .iter()
-            .filter(|instance| instance.provider == provider)
-            .collect();
-        let installed = provider_readiness::resolve_executable(provider.as_str()).is_ok();
-        if !installed && provider_instances.is_empty() {
-            continue;
-        }
+            .filter(|instance| instance.provider == provider);
         keys.push(ConnectionKey {
             provider,
             home_directory: None,
@@ -896,20 +947,262 @@ async fn fetch_account_quota(key: ConnectionKey) -> AccountQuotaObservation {
     match key.provider {
         HarnessKind::ClaudeCode => fetch_claude_quota(key.home_directory.as_deref()).await,
         HarnessKind::Codex => fetch_codex_quota(key.home_directory.as_deref()).await,
-        HarnessKind::Opencode
-        | HarnessKind::Devin
-        | HarnessKind::Pi
-        | HarnessKind::Omp
-        | HarnessKind::Antigravity => AccountQuotaObservation {
-            status: ProviderQuotaStatus::Unsupported,
-            summary: Some("This provider does not report quota windows.".into()),
-            account: None,
-            plan: None,
-            windows: Vec::new(),
-            checked_at: rfc3339_millis(Utc::now()),
-            rate_limited_http: false,
-        },
+        HarnessKind::Antigravity => fetch_antigravity_quota().await,
+        HarnessKind::Opencode | HarnessKind::Devin | HarnessKind::Pi | HarnessKind::Omp => {
+            AccountQuotaObservation {
+                status: ProviderQuotaStatus::Unsupported,
+                summary: Some("This provider does not report quota windows.".into()),
+                account: None,
+                plan: None,
+                windows: Vec::new(),
+                checked_at: rfc3339_millis(Utc::now()),
+                rate_limited_http: false,
+            }
+        }
     }
+}
+
+#[derive(Deserialize)]
+struct AgyUsage {
+    status: String,
+    command: Option<AgyCommand>,
+    response: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct AgyCommand {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    data: Option<AgyQuota>,
+}
+
+#[derive(Default, Deserialize)]
+struct AgyQuota {
+    account: Option<String>,
+    plan: Option<String>,
+    #[serde(default)]
+    groups: Vec<AgyGroup>,
+}
+
+#[derive(Default, Deserialize)]
+struct AgyGroup {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    buckets: Vec<AgyBucket>,
+}
+
+#[derive(Default, Deserialize)]
+struct AgyBucket {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    window: String,
+    remaining_fraction: Option<f64>,
+    remaining_amount: Option<f64>,
+    reset_time: Option<Value>,
+}
+
+fn agy_status(status: ProviderQuotaStatus, summary: &str) -> AccountQuotaObservation {
+    AccountQuotaObservation {
+        status,
+        summary: Some(summary.into()),
+        account: None,
+        plan: None,
+        windows: vec![],
+        checked_at: rfc3339_millis(Utc::now()),
+        rate_limited_http: false,
+    }
+}
+
+fn agy_failure(message: &str) -> AccountQuotaObservation {
+    use ProviderQuotaStatus::*;
+    // Never expose CLI diagnostics, which can contain credentials or account details.
+    let text = message.to_ascii_lowercase();
+    let has = |terms: &[&str]| terms.iter().any(|term| text.contains(term));
+    if has(&[
+        "429",
+        "too many requests",
+        "rate limit",
+        "resource_exhausted",
+    ]) {
+        AccountQuotaObservation {
+            rate_limited_http: true,
+            ..agy_status(
+                Unavailable,
+                "Antigravity limited usage checks. Suplex waits before retrying.",
+            )
+        }
+    } else if has(&[
+        "api key",
+        "google_cloud_project",
+        "unknown command",
+        "unknown subcommand",
+        "unknown flag",
+        "not supported",
+    ]) {
+        agy_status(
+            Unsupported,
+            "Antigravity does not report usage for this configuration.",
+        )
+    } else if has(&["expired", "invalid_grant"]) {
+        agy_status(TokenExpired, "The Antigravity sign-in expired.")
+    } else if has(&["stale", "401", "unauthenticated", "refresh token"]) {
+        agy_status(TokenStale, "Antigravity could not verify the token.")
+    } else if has(&[
+        "sign in",
+        "not signed in",
+        "not logged in",
+        "authentication required",
+    ]) {
+        agy_status(SignedOut, "Sign in to Antigravity.")
+    } else {
+        agy_status(Unavailable, "Suplex could not check Antigravity usage.")
+    }
+}
+
+fn parse_agy_usage(stdout: &[u8]) -> AccountQuotaObservation {
+    let Ok(payload) = serde_json::from_slice::<AgyUsage>(stdout) else {
+        return agy_failure("");
+    };
+    if payload.status != "SUCCESS" {
+        return agy_failure(payload.response.as_deref().unwrap_or_default());
+    }
+    let Some(command) = payload.command.filter(|command| command.name == "usage") else {
+        return agy_failure("");
+    };
+    let data = command.data.unwrap_or_default();
+    let grouped = data.groups.len() > 1;
+    let mut windows = Vec::new();
+    let mut missing = false;
+    for (group_index, mut group) in data.groups.into_iter().enumerate() {
+        group
+            .buckets
+            .sort_by_key(|bucket| match bucket.window.as_str() {
+                "5h" => 0,
+                "weekly" => 1,
+                "monthly" => 2,
+                _ => 3,
+            });
+        for (bucket_index, bucket) in group.buckets.into_iter().enumerate() {
+            // A count without a limit cannot be converted into a percentage.
+            let Some(fraction) = bucket
+                .remaining_fraction
+                .filter(|v| (0.0..=1.0).contains(v))
+            else {
+                missing |= bucket.remaining_amount.is_none() || bucket.remaining_fraction.is_some();
+                continue;
+            };
+            let (kind, label, window_minutes) = match bucket.window.as_str() {
+                "5h" => (UsageWindowKind::Session, "5-hour", Some(300)),
+                "weekly" => (UsageWindowKind::Weekly, "Weekly", Some(10_080)),
+                "monthly" => (UsageWindowKind::Monthly, "Monthly", None),
+                _ => (UsageWindowKind::Other, bucket.name.as_str(), None),
+            };
+            // Exhausting one model group says nothing about the other models.
+            windows.push(UsageWindow {
+                id: if group.name.is_empty() || bucket.id.is_empty() {
+                    format!("agy:{group_index}:{bucket_index}")
+                } else {
+                    format!("{}:{}", group.name, bucket.id)
+                },
+                kind: if grouped {
+                    UsageWindowKind::Model
+                } else {
+                    kind
+                },
+                label: if grouped && !group.name.is_empty() {
+                    format!("{label} · {}", group.name)
+                } else {
+                    label.into()
+                },
+                used_percent: normalize_percent((1.0 - fraction) * 100.0),
+                remaining_percent: normalize_percent(fraction * 100.0),
+                resets_at: parse_reset_timestamp(bucket.reset_time.as_ref()),
+                window_minutes,
+            });
+        }
+    }
+    if windows.is_empty() && missing {
+        return agy_failure("");
+    }
+    let mut result = agy_status(
+        ProviderQuotaStatus::Unsupported,
+        "Antigravity does not report usage percentages for this plan.",
+    );
+    result.account = data.account;
+    result.plan = data.plan;
+    if !windows.is_empty() {
+        result.status = ProviderQuotaStatus::Ready;
+        result.summary = None;
+        result.windows = windows;
+    }
+    result
+}
+
+async fn run_agy_usage(path: &Path, timeout: Duration) -> AccountQuotaObservation {
+    let run = |args: &'static [&'static str]| {
+        tokio::process::Command::new(path)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output()
+    };
+    let probe = async {
+        // Older versions can interpret an unknown subcommand as interactive input.
+        let version = run(&["--version"]).await.ok()?;
+        if !version.status.success() {
+            return None;
+        }
+        if agy::parse_version(&String::from_utf8_lossy(&version.stdout))?
+            < agy::USAGE_MINIMUM_VERSION
+        {
+            return Some(agy_status(
+                ProviderQuotaStatus::Unsupported,
+                "Antigravity reports usage from version 1.5.22.",
+            ));
+        }
+        let output = run(agy::USAGE_ARGS).await.ok()?;
+        Some(if output.status.success() {
+            parse_agy_usage(&output.stdout)
+        } else {
+            agy_failure(&format!(
+                "{} {}",
+                String::from_utf8_lossy(&output.stderr),
+                String::from_utf8_lossy(&output.stdout)
+            ))
+        })
+    };
+    tokio::time::timeout(timeout, probe)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| agy_failure(""))
+}
+
+#[cfg(not(test))]
+async fn fetch_antigravity_quota() -> AccountQuotaObservation {
+    if let Some(unsupported) = unsupported_agy_auth(&|key| std::env::var(key).ok()) {
+        return unsupported;
+    }
+    let Ok(path) = provider_readiness::resolve_executable(agy::PROVIDER) else {
+        return agy_failure("");
+    };
+    run_agy_usage(&path, HTTP_TIMEOUT).await
+}
+
+fn unsupported_agy_auth(
+    environment: &dyn Fn(&str) -> Option<String>,
+) -> Option<AccountQuotaObservation> {
+    (agy::auth_method(environment) != "oauth-personal").then(|| {
+        agy_status(
+            ProviderQuotaStatus::Unsupported,
+            "Antigravity does not report usage for API keys or Google Cloud projects.",
+        )
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -1810,6 +2103,255 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    fn agy_payload(groups: Value) -> AccountQuotaObservation {
+        parse_agy_usage(
+            &serde_json::to_vec(
+                &json!({"status":"SUCCESS","command":{"name":"usage","data":{
+                    "account":"user@example.invalid","plan":"Example","groups":groups
+                }}}),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn antigravity_requires_experiment_and_installation() {
+        let ag = HarnessKind::Antigravity;
+        assert!(
+            !tracked_providers(&[], false, |provider| {
+                assert_ne!(provider, ag);
+                true
+            })
+            .contains(&ag)
+        );
+        assert!(!tracked_providers(&[], true, |_| false).contains(&ag));
+        assert_eq!(
+            tracked_providers(&[], true, |_| true),
+            [HarnessKind::ClaudeCode, HarnessKind::Codex, ag]
+        );
+        assert!(
+            !tracked_keys(&[], false)
+                .iter()
+                .any(|key| key.provider == ag)
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_throttling_keeps_stale_windows_without_excluding_the_login() {
+        let key = ConnectionKey {
+            provider: HarnessKind::Antigravity,
+            home_directory: None,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let cache = ProviderUsageCache::new(
+            FRESH_FOR,
+            Duration::ZERO,
+            Arc::new(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { agy_failure("HTTP 429") })
+            }),
+        );
+        cache.seed_for_test(
+            &key,
+            agy_payload(json!([{"name":"Alpha","buckets":[
+                {"id":"a","name":"Hours","window":"5h","remaining_fraction":0}
+            ]}])),
+        );
+        let now = Utc::now();
+        assert!(cache.is_exhausted(&key, now));
+        for _ in 0..2 {
+            cache
+                .refresh_keys(std::slice::from_ref(&key), Duration::from_secs(1))
+                .await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let snapshot = cache.read(&key, now);
+        assert!(snapshot.stale);
+        assert_eq!(snapshot.windows[0].used_percent, 100.0);
+        assert!(!cache.is_exhausted(&key, now));
+        assert!(!cache.is_rate_limited(&key, now));
+        cache.invalidate_login(&key);
+        let cleared = cache.read(&key, now);
+        assert!(cleared.windows.is_empty());
+        assert!(cleared.account.is_none());
+    }
+
+    #[test]
+    fn antigravity_classifies_partial_commands_before_reading_windows() {
+        let error = parse_agy_usage(br#"{"status":"ERROR","response":"Too many requests","command":{"name":"usage","data":{}}}"#);
+        assert!(error.rate_limited_http);
+        for command in [
+            json!({"name":"usage","data":{"description":"Shared quota"}}),
+            json!({"name":"usage","data":null}),
+            json!({"name":"usage"}),
+        ] {
+            let response = json!({"status":"SUCCESS","command":command});
+            assert_eq!(
+                parse_agy_usage(&serde_json::to_vec(&response).unwrap()).status,
+                ProviderQuotaStatus::Unsupported
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_orders_each_group_and_keeps_percentages_without_valid_resets() {
+        let observation = agy_payload(json!([
+            {"name":"Alpha","buckets":[
+                {"window":"daily","name":"Daily","remaining_fraction":0.9,"reset_time":"bad"},
+                {"window":"monthly","remaining_fraction":0.8,"reset_time":1893456000000_i64},
+                {"window":"weekly","remaining_fraction":0.7,"reset_time":1893456000},
+                {"window":"5h","remaining_fraction":0.25,"reset_time":""}
+            ]},
+            {"name":"Beta","buckets":[
+                {"window":"weekly","remaining_fraction":1},
+                {"window":"5h","remaining_fraction":0}
+            ]}
+        ]));
+        assert_eq!(observation.status, ProviderQuotaStatus::Ready);
+        let windows = observation.windows;
+        assert_eq!(
+            windows.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(),
+            [
+                "5-hour · Alpha",
+                "Weekly · Alpha",
+                "Monthly · Alpha",
+                "Daily · Alpha",
+                "5-hour · Beta",
+                "Weekly · Beta"
+            ]
+        );
+        assert_ne!(windows[0].id, windows[1].id);
+        assert_eq!(windows[0].used_percent, 75.0);
+        assert_eq!(windows[0].resets_at, None);
+        assert_eq!(
+            windows[1].resets_at.as_deref(),
+            Some("2030-01-01T00:00:00.000Z")
+        );
+        assert_eq!(windows[2].resets_at, windows[1].resets_at);
+        assert_eq!(windows[3].resets_at, None);
+    }
+
+    #[test]
+    fn antigravity_preserves_durations_resets_and_group_scope() {
+        let group = json!({"name":"Alpha","buckets":[
+            {"id":"a","name":"Hours","window":"5h","remaining_fraction":0.125,"reset_time":"2030-01-01T01:00:00Z"},
+            {"id":"b","name":"Week","window":"weekly","remaining_fraction":1},
+            {"id":"c","name":"Month","window":"monthly","remaining_fraction":0},
+            {"id":"d","name":"Daily","window":"daily","remaining_fraction":0.3}
+        ]});
+        let single = agy_payload(json!([group]));
+        assert_eq!(single.status, ProviderQuotaStatus::Ready);
+        assert_eq!(single.account.as_deref(), Some("user@example.invalid"));
+        assert_eq!(single.plan.as_deref(), Some("Example"));
+        assert_eq!(
+            single.windows.iter().map(|w| w.kind).collect::<Vec<_>>(),
+            [
+                UsageWindowKind::Session,
+                UsageWindowKind::Weekly,
+                UsageWindowKind::Monthly,
+                UsageWindowKind::Other
+            ]
+        );
+        assert_eq!(single.windows[0].used_percent, 87.5);
+        assert_eq!(
+            single.windows[0].resets_at.as_deref(),
+            Some("2030-01-01T01:00:00.000Z")
+        );
+        assert_eq!(single.windows[1].resets_at, None);
+        assert_eq!(single.windows[1].window_minutes, Some(10080));
+        let grouped = agy_payload(
+            json!([group,{"name":"Beta","buckets":[{"id":"a","name":"Hours","window":"5h","remaining_fraction":0,"reset_time":"2099-01-01T00:00:00Z"}]}]),
+        );
+        assert_eq!(grouped.windows.len(), 5);
+        assert_ne!(grouped.windows[0].id, grouped.windows[4].id);
+        assert!(grouped.windows[4].label.contains("Beta"));
+        assert_eq!(grouped.windows[4].window_minutes, Some(300));
+        let key = ConnectionKey {
+            provider: HarnessKind::Antigravity,
+            home_directory: None,
+        };
+        let cache = ProviderUsageCache::new(
+            FRESH_FOR,
+            MANUAL_REFRESH_FLOOR,
+            Arc::new(|key| Box::pin(fetch_account_quota(key))),
+        );
+        cache.seed_for_test(&key, grouped);
+        assert!(!cache.is_exhausted(&key, Utc::now()));
+        assert_eq!(cache.earliest_reset(&key, Utc::now()), None);
+    }
+
+    #[test]
+    fn antigravity_never_invents_a_percentage_or_displays_diagnostics() {
+        use ProviderQuotaStatus::*;
+        assert_eq!(
+            agy_payload(json!([{"name":"Shared","description":"Shared quota"}])).status,
+            Unsupported
+        );
+        assert_eq!(agy_payload(json!([{"name":"Count","buckets":[{"id":"a","name":"Requests","remaining_amount":3}]}])).status,Unsupported);
+        for fraction in [json!(null), json!(-0.1), json!(1.1)] {
+            assert_eq!(agy_payload(json!([{"name":"Group","buckets":[{"id":"a","name":"Hours","remaining_fraction":fraction}]}])).status,Unavailable);
+        }
+        assert_eq!(parse_agy_usage(b"{").status, Unavailable);
+        for (error, status) in [
+            ("Please sign in to view account usage", SignedOut),
+            ("API key", Unsupported),
+            ("unknown command", Unsupported),
+            ("token expired", TokenExpired),
+            ("401", TokenStale),
+            ("connection failed", Unavailable),
+        ] {
+            let observation = agy_failure(&format!("{error} private-detail"));
+            assert_eq!(observation.status, status);
+            assert!(!observation.summary.unwrap().contains("private-detail"));
+        }
+        assert!(agy_failure("HTTP 429").rate_limited_http);
+        assert!(
+            parse_agy_usage(br#"{"status":"ERROR","response":"Too many requests"}"#)
+                .rate_limited_http
+        );
+        for variable in ["GEMINI_API_KEY", "GOOGLE_CLOUD_PROJECT"] {
+            assert_eq!(
+                unsupported_agy_auth(&|name| (name == variable).then(|| "example".into()))
+                    .unwrap()
+                    .status,
+                Unsupported
+            );
+        }
+        assert!(unsupported_agy_auth(&|_| None).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_runner_uses_only_supported_read_only_commands() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("quota-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("agy");
+        for (version, command, status) in [
+            ("1.5.21", "exit 2", ProviderQuotaStatus::Unsupported),
+            (
+                "1.5.31",
+                "echo 'Please sign in' >&2; exit 1",
+                ProviderQuotaStatus::SignedOut,
+            ),
+            (
+                "1.5.31",
+                r#"echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Group","buckets":[{"name":"Weekly","id":"w","window":"weekly","remaining_fraction":1}]}]}}}'"#,
+                ProviderQuotaStatus::Ready,
+            ),
+            ("1.5.31", "exec sleep 5", ProviderQuotaStatus::Unavailable),
+        ] {
+            fs::write(&path,format!("#!/bin/sh\ncase \"$*\" in\n--version) echo {version} ;;\n'usage --json') {command} ;;\n*) exit 2 ;;\nesac\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(
+                run_agy_usage(&path, Duration::from_secs(1)).await.status,
+                status
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn dedicated_claude_home_without_identity_reports_unknown_identity() {
         let dir = std::env::temp_dir().join(format!("suplex-claude-meta-{}", uuid::Uuid::new_v4()));
@@ -2259,6 +2801,7 @@ mod tests {
         let (fresh, _) = row(&build_response(
             &cache,
             std::slice::from_ref(&instance),
+            false,
             now,
         ));
         assert!(!fresh.stale);
@@ -2279,7 +2822,7 @@ mod tests {
         let before = cache.read(&key, now);
         assert!(before.stale);
         assert_eq!(before.current_window_ids, vec!["five_hour".to_owned()]);
-        let response = build_response(&cache, std::slice::from_ref(&instance), now);
+        let response = build_response(&cache, std::slice::from_ref(&instance), false, now);
         let (account, available) = row(&response);
         assert!(account.stale);
         assert_eq!(account.status, ProviderQuotaStatus::Ready);

@@ -168,7 +168,7 @@ export function ProviderSettingsView(): ReactElement {
           <SettingsTableCell>{provider.status === "configured"
             ? <Badge variant="secondary">Configured</Badge>
             : <div className="flex min-w-0 items-center gap-2"><Badge variant="destructive">Not installed</Badge><ProviderInstallCommand provider={provider.id} /></div>}</SettingsTableCell>
-          <SettingsTableCell>{provider.id === "claude-code" || provider.id === "codex" ? <InlineQuotaBars account={accountUsageMap.get(`provider:${provider.id}`)} /> : <span className="text-xs text-muted-foreground">None</span>}</SettingsTableCell>
+          <SettingsTableCell>{provider.id === "claude-code" || provider.id === "codex" || provider.id === "antigravity" ? <InlineQuotaBars account={accountUsageMap.get(`provider:${provider.id}`)} /> : <span className="text-xs text-muted-foreground">None</span>}</SettingsTableCell>
           <SettingsTableCell className="text-center tabular-nums">{provider.modelCount}</SettingsTableCell>
           <SettingsTableCell><ConnectionBadge connection={provider.connection} /></SettingsTableCell>
           <SettingsTableCell>{provider.status !== "configured" ? installButton(provider) : provider.connection.status !== "connected" ? loginButton(`provider:${provider.id}`, provider.label, `/api/admin/providers/${encodeURIComponent(provider.id)}/login`) : null}</SettingsTableCell>
@@ -241,6 +241,6 @@ export function ProviderSettingsView(): ReactElement {
      </Dialog>
     {view.status === "failed" ? <p role="alert" className="mt-3 text-xs text-muted-foreground">{view.message}</p> : null}
     </SettingsContent>
-    <ProviderLoginTerminal login={login} onClose={() => void closeLogin()} />
+    <ProviderLoginTerminal login={login} onClose={() => void closeLogin().then(() => usage?.refresh())} />
   </SettingsLayout>;
 }

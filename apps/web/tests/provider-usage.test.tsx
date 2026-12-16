@@ -1,8 +1,15 @@
+// @vitest-environment happy-dom
+import { act, type ReactNode } from "react";
+import { createRoot } from "react-dom/client";
+import { fetchProviderUsage } from "../features/settings/lib/provider-usage-api.js";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import {
   InlineQuotaBars,
+  ProviderQuotaOverview,
+  ProviderUsageIndicator,
+  ProviderUsageProvider,
   QuotaWindowRow,
   TaskStickyAccountNotice,
   elapsedWindowPercent,
@@ -14,7 +21,48 @@ import { isProfileAllowed } from "../features/projects/lib/provider-policy.js";
 import type { AccountUsageSnapshot } from "../contracts/generated/AccountUsageSnapshot.js";
 import type { UsageWindow } from "../contracts/generated/UsageWindow.js";
 
+vi.mock("../features/settings/lib/provider-usage-api.js", () => ({ fetchProviderUsage: vi.fn() }));
+vi.mock("../shell/company-context.js", () => ({ useOptionalCompanyContext: () => ({ user: { role: "admin" } }) }));
+vi.mock("../components/ui/sidebar.js", () => ({
+  useSidebar: () => ({ setOpenMobile: vi.fn() }),
+  SidebarMenuButton: (props: { children: ReactNode }) => <button {...props} />,
+}));
+
 describe("provider usage presentation and cascade helpers", () => {
+  test("shows the tightest Antigravity group in the sidebar and all groups in the overview and dialog", async () => {
+    const windows: UsageWindow[] = [
+      { id: "a", kind: "session", label: "5-hour", usedPercent: 10, remainingPercent: 90 },
+      { id: "b", kind: "other", label: "Daily", usedPercent: 70, remainingPercent: 30 },
+      { id: "c", kind: "model", label: "Weekly · Alpha", usedPercent: 95, remainingPercent: 5 },
+    ];
+    const account: AccountUsageSnapshot = { provider: "antigravity", label: "System", sortOrder: 0, status: "ready", windows, stale: false };
+    const inline = renderToStaticMarkup(<InlineQuotaBars account={account} />);
+    expect(inline).toContain("95%");
+    expect(inline).toContain("70%");
+    vi.mocked(fetchProviderUsage).mockResolvedValue({
+      observedAt: new Date().toISOString(),
+      providers: [{ provider: "antigravity", label: "Antigravity", accountCount: 1, availableAccounts: 1, pooledWindows: [windows[0]!], accounts: [account] }],
+    });
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<ProviderUsageProvider><ProviderQuotaOverview compact /><ProviderUsageIndicator /></ProviderUsageProvider>));
+      const overview = container.querySelector('[data-provider-pool="antigravity"]');
+      expect(overview?.textContent).toContain("Weekly · Alpha");
+      expect(overview?.textContent).toContain("Daily");
+      const trigger = container.querySelector<HTMLButtonElement>("[data-provider-usage-trigger]")!;
+      expect(trigger.textContent).toContain("Antigravity");
+      expect(trigger.textContent).not.toContain("Codex");
+      expect(trigger.textContent).toContain("95% peak");
+      await act(async () => trigger.click());
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Antigravity");
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
   test("formats reset countdowns and elapsed window pacing", () => {
     const now = Date.parse("2026-12-15T18:00:00Z");
     expect(formatResetCountdown("2026-12-15T20:15:00Z", now)).toBe("Resets in 2h 15m");

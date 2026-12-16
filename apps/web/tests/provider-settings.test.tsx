@@ -6,10 +6,11 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 const api = vi.hoisted(() => ({ readJsonUnchecked: vi.fn(), withCompany: (path: string) => path }));
 vi.mock("../lib/api.js", () => api);
-vi.mock("../shell/company-context.js", () => ({ useCompanyContext: () => ({ currentCompany: { id: "company-1", status: "active" } }) }));
+vi.mock("../shell/company-context.js", () => ({ useOptionalCompanyContext: () => ({ user: { role: "admin" } }), useCompanyContext: () => ({ currentCompany: { id: "company-1", status: "active" } }) }));
 vi.mock("../features/settings/settings-layout.js", () => ({ SettingsLayout: ({ children }: { children: ReactNode }) => children, SettingsContent: ({ actions, children }: { actions?: ReactNode; children: ReactNode }) => <>{actions}{children}</> }));
 vi.mock("../features/tasks/task-chat/live-pane-terminal.js", () => ({ PaneTerminal: (props: { path: string; paneId: string; label: string }) => <div data-pane-terminal={props.path} data-pane-id={props.paneId} aria-label={props.label} /> }));
 
+import { ProviderUsageProvider } from "../components/app/provider-usage.js";
 import { ProviderSettingsView } from "../features/settings/provider-settings.js";
 
 const providersResponse = {
@@ -26,6 +27,13 @@ function mockReads(overrides: { providers?: typeof providersResponse; instances?
     if (init?.method === "POST" && (url.endsWith("/login") || url.endsWith("/install"))) return { paneId: "pane-9" };
     if (init?.method === "POST" && url === "/api/admin/provider-instances") return { id: "instance_new" };
     if (init?.method === "DELETE") return {};
+    if (url === "/api/provider-usage") return {
+      observedAt: new Date().toISOString(),
+      providers: [{ provider: "antigravity", label: "Antigravity", accountCount: 1, availableAccounts: 1, pooledWindows: [], accounts: [{
+        provider: "antigravity", label: "System", status: "ready", sortOrder: 0, stale: false,
+        windows: [{ id: "a", kind: "model", label: "Alpha", usedPercent: 42, remainingPercent: 58 }],
+      }] }],
+    };
     if (url === "/api/admin/providers") return overrides.providers ?? providersResponse;
     if (url === "/api/admin/provider-instances") return { instances: overrides.instances ?? [instance] };
     return {};
@@ -276,4 +284,17 @@ test("Add Provider checks and adds a local endpoint", async () => {
   await act(async () => { submit!.click(); });
   expect(api.readJsonUnchecked).toHaveBeenCalledWith("/api/admin/local-endpoints", { method: "POST", body });
   expect(document.body.querySelector("#provider-endpoint-url")).toBeNull();
+});
+
+test("Antigravity shows quota bars in the system provider row", async () => {
+  mockReads({ providers: { ...providersResponse, providers: [
+    { ...providersResponse.providers[0]!, id: "antigravity", label: "Antigravity" },
+  ] }, instances: [] });
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  await act(async () => root.render(<ProviderUsageProvider><ProviderSettingsView /></ProviderUsageProvider>));
+  expect(container.querySelector("table [data-provider-quota-bars]")?.textContent).toContain("42%");
+  expect(container.querySelector('[data-provider-pool="antigravity"]')?.textContent).toContain("Alpha");
+  await act(async () => root.unmount());
 });

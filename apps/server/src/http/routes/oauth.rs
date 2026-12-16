@@ -19,6 +19,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use base64::Engine;
 use chrono::Utc;
 use serde_json::{Map, Value, json};
 
@@ -126,8 +127,15 @@ fn form(
     headers: &HeaderMap,
     body: &Bytes,
 ) -> Result<HashMap<String, String>, Box<dyn std::error::Error + Send + Sync>> {
-    if content_type(headers) != "application/x-www-form-urlencoded" || body.len() > 16 * 1024 {
-        return Err(failure("invalid_request", "Form body is invalid", 400));
+    if content_type(headers) != "application/x-www-form-urlencoded" {
+        return Err(failure(
+            "invalid_request",
+            "Content type must be application/x-www-form-urlencoded",
+            400,
+        ));
+    }
+    if body.len() > 16 * 1024 {
+        return Err(failure("invalid_request", "Form body is too large", 400));
     }
     let mut values = HashMap::new();
     for (name, value) in url::form_urlencoded::parse(body) {
@@ -143,6 +151,111 @@ fn form(
         }
     }
     Ok(values)
+}
+
+/// A required form field; the description names the parameter, never a value.
+fn required<'a>(
+    fields: &'a HashMap<String, String>,
+    name: &str,
+) -> Result<&'a str, Box<dyn std::error::Error + Send + Sync>> {
+    fields.get(name).map(String::as_str).ok_or_else(|| {
+        failure(
+            "invalid_request",
+            &format!("Missing parameter: {name}"),
+            400,
+        )
+    })
+}
+
+/// `application/x-www-form-urlencoded` decoding of one Basic credential part.
+fn form_decode(part: &str) -> Option<String> {
+    let bytes = part.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => decoded.push(b' '),
+            b'%' => {
+                let hex = bytes.get(index + 1..index + 3)?;
+                if !hex.iter().all(u8::is_ascii_hexdigit) {
+                    return None;
+                }
+                decoded.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
+                index += 2;
+            }
+            byte => decoded.push(byte),
+        }
+        index += 1;
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// The client identifier from the form, an `Authorization: Basic` header
+/// (RFC 6749 section 2.3.1), or both when they agree. Suplex registers only
+/// public clients, so a Basic header carries an empty secret. Other
+/// authorization schemes do not authenticate a client here and are rejected.
+fn client_id(
+    headers: &HeaderMap,
+    fields: &HashMap<String, String>,
+) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+    let malformed = || {
+        failure(
+            "invalid_request",
+            "Authorization header is not valid Basic client authentication",
+            400,
+        )
+    };
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let from_header = match (values.next(), values.next()) {
+        (None, _) => None,
+        (Some(_), Some(_)) => {
+            return Err(failure(
+                "invalid_request",
+                "Request contains more than one Authorization header",
+                400,
+            ));
+        }
+        (Some(value), None) => {
+            let value = value.to_str().map_err(|_| malformed())?.trim();
+            let (scheme, credentials) = value.split_once(' ').unwrap_or((value, ""));
+            if !scheme.eq_ignore_ascii_case("basic") {
+                return Err(failure(
+                    "invalid_request",
+                    "Authorization scheme is not supported; use Basic or the client_id parameter",
+                    400,
+                ));
+            }
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(credentials.trim())
+                .map_err(|_| malformed())?;
+            let decoded = String::from_utf8(decoded).map_err(|_| malformed())?;
+            let (id, secret) = decoded.split_once(':').ok_or_else(malformed)?;
+            let id = form_decode(id).ok_or_else(malformed)?;
+            if id.is_empty() {
+                return Err(malformed());
+            }
+            if !form_decode(secret).ok_or_else(malformed)?.is_empty() {
+                return Err(failure(
+                    "invalid_request",
+                    "Client secret is not supported for public clients",
+                    400,
+                ));
+            }
+            Some(id)
+        }
+    };
+    let from_form = fields
+        .get("client_id")
+        .filter(|value| !value.is_empty())
+        .cloned();
+    match (from_header, from_form) {
+        (Some(header), Some(form)) if header != form => Err(failure(
+            "invalid_request",
+            "client_id in the Authorization header and the form body differ",
+            400,
+        )),
+        (header, form) => Ok(header.or(form)),
+    }
 }
 
 fn source_address(request: &Request) -> String {
@@ -457,32 +570,22 @@ async fn token(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -
     let result = (|| {
         let fields = form(&headers, &body)?;
         let get = |name: &str| fields.get(name).map(String::as_str);
-        let invalid = || failure("invalid_request", "Form body is invalid", 400);
-        let tokens = match get("grant_type") {
-            Some("authorization_code") => {
-                let [
-                    Some(code),
-                    Some(client_id),
-                    Some(redirect_uri),
-                    Some(resource),
-                    Some(verifier),
-                ] = [
-                    "code",
-                    "client_id",
-                    "redirect_uri",
-                    "resource",
-                    "code_verifier",
-                ]
-                .map(get)
-                else {
-                    return Err(invalid());
-                };
+        let tokens = match required(&fields, "grant_type")? {
+            "authorization_code" => {
+                let client_id = client_id(&headers, &fields)?;
+                let code = required(&fields, "code")?;
+                let client_id = client_id.ok_or_else(|| {
+                    failure("invalid_request", "Missing parameter: client_id", 400)
+                })?;
+                let redirect_uri = required(&fields, "redirect_uri")?;
+                let resource = required(&fields, "resource")?;
+                let verifier = required(&fields, "code_verifier")?;
                 state.with_database(|database| {
                     oauth.exchange_code(
                         database,
                         oauth::CodeExchange {
                             code,
-                            client_id,
+                            client_id: &client_id,
                             redirect_uri,
                             resource,
                             verifier,
@@ -491,26 +594,29 @@ async fn token(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -
                     )
                 })?
             }
-            Some("refresh_token") => {
-                let [Some(refresh_token), Some(client_id), Some(resource)] =
-                    ["refresh_token", "client_id", "resource"].map(get)
-                else {
-                    return Err(invalid());
-                };
+            "refresh_token" => {
+                let client_id = client_id(&headers, &fields)?;
+                let refresh_token = required(&fields, "refresh_token")?;
                 state.with_database(|database| {
                     oauth.refresh(
                         database,
                         oauth::Refresh {
                             refresh_token,
-                            client_id,
-                            resource,
+                            client_id: client_id.as_deref(),
+                            resource: get("resource"),
                             scope: get("scope"),
                         },
                         Utc::now(),
                     )
                 })?
             }
-            _ => return Err(invalid()),
+            _ => {
+                return Err(failure(
+                    "unsupported_grant_type",
+                    "Grant type is not supported",
+                    400,
+                ));
+            }
         };
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(serde_json::to_value(tokens)?)
     })();
@@ -535,16 +641,10 @@ async fn revoke(State(state): State<AppState>, headers: HeaderMap, body: Bytes) 
         Err(error) => return ApiError::response(error),
     };
     let result = form(&headers, &body).and_then(|fields| {
-        let token = fields
-            .get("token")
-            .ok_or_else(|| failure("invalid_request", "Form body is invalid", 400))?;
+        let client_id = client_id(&headers, &fields)?;
+        let token = required(&fields, "token")?;
         state.with_database(|database| {
-            oauth.revoke(
-                database,
-                token,
-                fields.get("client_id").map(String::as_str),
-                Utc::now(),
-            )
+            oauth.revoke(database, token, client_id.as_deref(), Utc::now())
         })
     });
     match result {

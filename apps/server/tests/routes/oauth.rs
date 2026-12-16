@@ -115,21 +115,36 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn form(server: &Server, path: &str, fields: &[(&str, &str)]) -> (u16, Value) {
+        form_with(
+            server,
+            path,
+            &[("content-type", "application/x-www-form-urlencoded")],
+            fields,
+        )
+        .await
+    }
+
+    /// Posts urlencoded `fields` with extra `headers`; a repeated name is sent twice.
+    async fn form_with(
+        server: &Server,
+        path: &str,
+        headers: &[(&str, &str)],
+        fields: &[(&str, &str)],
+    ) -> (u16, Value) {
         let body = url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs(fields)
             .finish();
-        let response = server
+        let mut request = server
             .client
             .post(format!("{}{path}", server.base))
             .header("host", "suplex.example.test:4111")
             .header("x-forwarded-host", "suplex.example.test:4111")
             .header("x-forwarded-proto", "https")
-            .header("host", HOST)
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(body)
-            .send()
-            .await
-            .unwrap();
+            .header("host", HOST);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = request.body(body).send().await.unwrap();
         let status = response.status().as_u16();
         (
             status,
@@ -709,5 +724,527 @@ pub(crate) mod tests {
         for leak in ["secret", token.as_str(), "Claude"] {
             assert!(!text.contains(leak), "{leak} in {text}");
         }
+    }
+
+    const FORM: (&str, &str) = ("content-type", "application/x-www-form-urlencoded");
+
+    fn basic(credentials: &str) -> String {
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(credentials)
+        )
+    }
+
+    async fn issued(server: &Server, client: &str, state: &str) -> String {
+        let verifier = "g".repeat(43);
+        let code = authorize(server, client, &verifier, state).await;
+        let (status, tokens) = exchange(server, client, &code, &verifier).await;
+        assert_eq!(status, 200, "{tokens}");
+        tokens["refresh_token"].as_str().unwrap().to_owned()
+    }
+
+    fn token_counts(server: &Server) -> (i64, i64) {
+        server.state.with_database(|database| {
+            let count = |table: &str| {
+                database
+                    .connection()
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap()
+            };
+            (
+                count("suplex_oauth_access_tokens"),
+                count("suplex_oauth_refresh_tokens"),
+            )
+        })
+    }
+
+    fn assert_error(response: &(u16, Value), status: u16, error: &str) {
+        assert_eq!(
+            (response.0, response.1["error"].as_str()),
+            (status, Some(error)),
+            "{}",
+            response.1
+        );
+    }
+
+    /// A Go oauth2 client omits `resource` on refresh and may name itself only
+    /// in a Basic header; each accepted form stays bound to the grant.
+    #[tokio::test]
+    async fn refresh_accepts_omitted_resource_and_basic_or_omitted_client_id() {
+        let server = server(None).await;
+        let client = register(&server, "Go client").await;
+        let refresh = issued(&server, &client, "go").await;
+
+        let (status, rotated) = form(
+            &server,
+            "/oauth/token",
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &refresh),
+                ("client_id", &client),
+            ],
+        )
+        .await;
+        assert_eq!(status, 200, "{rotated}");
+        let refresh = rotated["refresh_token"].as_str().unwrap().to_owned();
+        assert_eq!(
+            mcp_status(&server, rotated["access_token"].as_str().unwrap()).await,
+            200
+        );
+
+        let header = basic(&format!("{client}:"));
+        let (status, rotated) = form_with(
+            &server,
+            "/oauth/token",
+            &[FORM, ("authorization", &header)],
+            &[("grant_type", "refresh_token"), ("refresh_token", &refresh)],
+        )
+        .await;
+        assert_eq!(status, 200, "{rotated}");
+        let refresh = rotated["refresh_token"].as_str().unwrap().to_owned();
+
+        // The same value in the header and the form body is not a conflict.
+        let (status, rotated) = form_with(
+            &server,
+            "/oauth/token",
+            &[FORM, ("authorization", &header)],
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &refresh),
+                ("client_id", &client),
+                ("resource", RESOURCE),
+            ],
+        )
+        .await;
+        assert_eq!(status, 200, "{rotated}");
+        let refresh = rotated["refresh_token"].as_str().unwrap().to_owned();
+
+        let (status, rotated) = form(
+            &server,
+            "/oauth/token",
+            &[("grant_type", "refresh_token"), ("refresh_token", &refresh)],
+        )
+        .await;
+        assert_eq!(status, 200, "{rotated}");
+        assert_eq!(
+            mcp_status(&server, rotated["access_token"].as_str().unwrap()).await,
+            200
+        );
+        let refresh = rotated["refresh_token"].as_str().unwrap().to_owned();
+
+        // A confidential client must name itself; the omitted form then fails.
+        // The schema allows only public clients today, so the check is lifted to simulate one.
+        server.state.with_database(|database| {
+            database
+                .connection()
+                .execute_batch("PRAGMA ignore_check_constraints = ON")
+                .unwrap();
+            database
+                .connection()
+                .execute(
+                    "UPDATE suplex_oauth_clients SET token_endpoint_auth_method = 'client_secret_basic' WHERE id = ?1",
+                    [&client],
+                )
+                .unwrap()
+        });
+        let before = token_counts(&server);
+        assert_error(
+            &form(
+                &server,
+                "/oauth/token",
+                &[("grant_type", "refresh_token"), ("refresh_token", &refresh)],
+            )
+            .await,
+            400,
+            "invalid_grant",
+        );
+        assert_eq!(token_counts(&server), before);
+        server.state.with_database(|database| {
+            database
+                .connection()
+                .execute(
+                    "UPDATE suplex_oauth_clients SET token_endpoint_auth_method = 'none' WHERE id = ?1",
+                    [&client],
+                )
+                .unwrap();
+            database
+                .connection()
+                .execute_batch("PRAGMA ignore_check_constraints = OFF")
+                .unwrap();
+        });
+        let (status, rotated) = form(
+            &server,
+            "/oauth/token",
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &refresh),
+                ("client_id", &client),
+            ],
+        )
+        .await;
+        assert_eq!(status, 200, "{rotated}");
+
+        // Reuse of a consumed token with neither field still revokes its family.
+        let (status, _) = form(
+            &server,
+            "/oauth/token",
+            &[("grant_type", "refresh_token"), ("refresh_token", &refresh)],
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            mcp_status(&server, rotated["access_token"].as_str().unwrap()).await,
+            401
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_rejects_supplied_values_that_do_not_match_the_grant() {
+        let server = server(None).await;
+        let client = register(&server, "Go client").await;
+        let other = register(&server, "Other client").await;
+        let refresh = issued(&server, &client, "mismatch").await;
+        let before = token_counts(&server);
+        let refresh_with = |headers: Vec<(&'static str, String)>, extra: Vec<(&'static str, String)>| {
+            let server = &server;
+            let refresh = refresh.clone();
+            async move {
+                let headers = std::iter::once(FORM)
+                    .chain(headers.iter().map(|(name, value)| (*name, value.as_str())))
+                    .collect::<Vec<_>>();
+                let mut fields = vec![
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", refresh.as_str()),
+                ];
+                fields.extend(extra.iter().map(|(name, value)| (*name, value.as_str())));
+                form_with(server, "/oauth/token", &headers, &fields).await
+            }
+        };
+
+        let wrong_resource = refresh_with(
+            vec![],
+            vec![
+                ("client_id", client.clone()),
+                ("resource", "https://other.example.test/mcp".into()),
+            ],
+        )
+        .await;
+        assert_error(&wrong_resource, 400, "invalid_target");
+        assert!(!wrong_resource.1.to_string().contains("other.example.test"));
+        assert_error(
+            &refresh_with(vec![], vec![("client_id", other.clone())]).await,
+            400,
+            "invalid_grant",
+        );
+        assert_error(
+            &refresh_with(vec![("authorization", basic(&format!("{other}:")))], vec![]).await,
+            400,
+            "invalid_grant",
+        );
+        let conflict = refresh_with(
+            vec![("authorization", basic(&format!("{other}:")))],
+            vec![("client_id", client.clone())],
+        )
+        .await;
+        assert_error(&conflict, 400, "invalid_request");
+        assert_eq!(
+            conflict.1["error_description"],
+            "client_id in the Authorization header and the form body differ"
+        );
+        assert_eq!(token_counts(&server), before);
+
+        // None of the rejected attempts consumed the token.
+        let (status, rotated) = refresh_with(vec![], vec![("client_id", client.clone())]).await;
+        assert_eq!(status, 200, "{rotated}");
+
+        // An unknown token stays generic whatever the client fields say.
+        let unknown = form(
+            &server,
+            "/oauth/token",
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", "for_unknown"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            unknown.1,
+            json!({"error": "invalid_grant", "error_description": "Refresh token is invalid"})
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_authorization_headers_answer_oauth_errors() {
+        let server = server(None).await;
+        let client = register(&server, "Go client").await;
+        let refresh = issued(&server, &client, "malformed").await;
+        let secret_header = basic(&format!("{client}:hidden-secret-value"));
+        let cases = [
+            (
+                "Basic !!!not-base64!!!".to_owned(),
+                "Authorization header is not valid Basic client authentication",
+            ),
+            (
+                format!(
+                    "Basic {}",
+                    base64::engine::general_purpose::STANDARD.encode([0xff, 0xfe, b':'])
+                ),
+                "Authorization header is not valid Basic client authentication",
+            ),
+            (
+                basic("no-colon"),
+                "Authorization header is not valid Basic client authentication",
+            ),
+            (
+                basic(":"),
+                "Authorization header is not valid Basic client authentication",
+            ),
+            (
+                basic("bad%zz:"),
+                "Authorization header is not valid Basic client authentication",
+            ),
+            (
+                secret_header.clone(),
+                "Client secret is not supported for public clients",
+            ),
+            (
+                format!("Bearer {refresh}"),
+                "Authorization scheme is not supported; use Basic or the client_id parameter",
+            ),
+        ];
+        for (header, description) in cases {
+            for (path, fields) in [
+                (
+                    "/oauth/token",
+                    vec![("grant_type", "refresh_token"), ("refresh_token", refresh.as_str())],
+                ),
+                ("/oauth/revoke", vec![("token", refresh.as_str())]),
+            ] {
+                let response =
+                    form_with(&server, path, &[FORM, ("authorization", &header)], &fields).await;
+                assert_eq!(
+                    response,
+                    (
+                        400,
+                        json!({"error": "invalid_request", "error_description": description})
+                    ),
+                    "{path} {header}"
+                );
+            }
+        }
+        // Multiple Authorization headers are ambiguous.
+        let first = basic(&format!("{client}:"));
+        let response = form_with(
+            &server,
+            "/oauth/token",
+            &[FORM, ("authorization", &first), ("authorization", &first)],
+            &[("grant_type", "refresh_token"), ("refresh_token", &refresh)],
+        )
+        .await;
+        assert_eq!(
+            response,
+            (
+                400,
+                json!({"error": "invalid_request", "error_description": "Request contains more than one Authorization header"})
+            )
+        );
+        // A client_id that is form-urlencoded inside the Basic credentials decodes first.
+        let (status, rotated) = form_with(
+            &server,
+            "/oauth/token",
+            &[FORM, ("authorization", &basic(&format!("{}:", client.replace('_', "%5F"))))],
+            &[("grant_type", "refresh_token"), ("refresh_token", &refresh)],
+        )
+        .await;
+        assert_eq!(status, 200, "{rotated}");
+    }
+
+    #[tokio::test]
+    async fn form_failures_name_the_problem_without_echoing_values() {
+        let server = server(None).await;
+        let client = register(&server, "Go client").await;
+        let verifier = "c".repeat(43);
+        let code = authorize(&server, &client, &verifier, "errors").await;
+        let described = |response: (u16, Value), status: u16, error: &str, description: &str| {
+            assert_eq!(
+                response,
+                (
+                    status,
+                    json!({"error": error, "error_description": description})
+                )
+            );
+        };
+
+        let mut exchange_fields = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("client_id", client.as_str()),
+            ("redirect_uri", REDIRECT),
+            ("code_verifier", verifier.as_str()),
+        ];
+        described(
+            form(&server, "/oauth/token", &exchange_fields).await,
+            400,
+            "invalid_request",
+            "Missing parameter: resource",
+        );
+        exchange_fields.retain(|(name, _)| *name != "client_id");
+        exchange_fields.push(("resource", RESOURCE));
+        described(
+            form(&server, "/oauth/token", &exchange_fields).await,
+            400,
+            "invalid_request",
+            "Missing parameter: client_id",
+        );
+        described(
+            form(&server, "/oauth/token", &[("refresh_token", "for_secret_value")]).await,
+            400,
+            "invalid_request",
+            "Missing parameter: grant_type",
+        );
+        described(
+            form(
+                &server,
+                "/oauth/token",
+                &[("grant_type", "password_secret_value"), ("password", "hunter2")],
+            )
+            .await,
+            400,
+            "unsupported_grant_type",
+            "Grant type is not supported",
+        );
+        described(
+            form(
+                &server,
+                "/oauth/token",
+                &[("grant_type", "refresh_token"), ("client_id", &client)],
+            )
+            .await,
+            400,
+            "invalid_request",
+            "Missing parameter: refresh_token",
+        );
+        described(
+            form(&server, "/oauth/revoke", &[("client_id", &client)]).await,
+            400,
+            "invalid_request",
+            "Missing parameter: token",
+        );
+        for path in ["/oauth/token", "/oauth/revoke"] {
+            described(
+                form_with(
+                    &server,
+                    path,
+                    &[("content-type", "application/json")],
+                    &[("token", "for_secret_value")],
+                )
+                .await,
+                400,
+                "invalid_request",
+                "Content type must be application/x-www-form-urlencoded",
+            );
+            let large = "x".repeat(17 * 1024);
+            described(
+                form(&server, path, &[("token", &large)]).await,
+                400,
+                "invalid_request",
+                "Form body is too large",
+            );
+            described(
+                form(&server, path, &[("token", "a"), ("token", "b")]).await,
+                400,
+                "invalid_request",
+                "Form body contains duplicate fields",
+            );
+        }
+
+        // An authorization code exchange may name its client in a Basic header.
+        let (status, tokens) = form_with(
+            &server,
+            "/oauth/token",
+            &[FORM, ("authorization", &basic(&format!("{client}:")))],
+            &exchange_fields,
+        )
+        .await;
+        assert_eq!(status, 200, "{tokens}");
+    }
+
+    #[tokio::test]
+    async fn revoke_reads_client_id_from_the_form_or_a_basic_header() {
+        let server = server(None).await;
+        let client = register(&server, "Go client").await;
+        let other = register(&server, "Other client").await;
+        let header = basic(&format!("{client}:"));
+        let verifier = "r".repeat(43);
+        let access = |state: &'static str| {
+            let server = &server;
+            let client = client.clone();
+            let verifier = verifier.clone();
+            async move {
+                let code = authorize(server, &client, &verifier, state).await;
+                exchange(server, &client, &code, &verifier).await.1["access_token"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            }
+        };
+
+        let token = access("revoke-basic").await;
+        let conflict = form_with(
+            &server,
+            "/oauth/revoke",
+            &[FORM, ("authorization", &header)],
+            &[("token", &token), ("client_id", &other)],
+        )
+        .await;
+        assert_eq!(
+            conflict,
+            (
+                400,
+                json!({"error": "invalid_request", "error_description": "client_id in the Authorization header and the form body differ"})
+            )
+        );
+        assert_eq!(mcp_status(&server, &token).await, 200);
+        // Another client's revocation is acknowledged but changes nothing.
+        let foreign = basic(&format!("{other}:"));
+        assert_eq!(
+            form_with(
+                &server,
+                "/oauth/revoke",
+                &[FORM, ("authorization", &foreign)],
+                &[("token", &token)],
+            )
+            .await
+            .0,
+            200
+        );
+        assert_eq!(mcp_status(&server, &token).await, 200);
+        assert_eq!(
+            form_with(
+                &server,
+                "/oauth/revoke",
+                &[FORM, ("authorization", &header)],
+                &[("token", &token)],
+            )
+            .await
+            .0,
+            200
+        );
+        assert_eq!(mcp_status(&server, &token).await, 401);
+
+        let token = access("revoke-form").await;
+        assert_eq!(
+            form(
+                &server,
+                "/oauth/revoke",
+                &[("token", &token), ("client_id", &client)]
+            )
+            .await
+            .0,
+            200
+        );
+        assert_eq!(mcp_status(&server, &token).await, 401);
     }
 }

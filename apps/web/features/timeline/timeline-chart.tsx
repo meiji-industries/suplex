@@ -5,7 +5,7 @@ import {
   TooltipTrigger,
 } from "../../components/ui/tooltip.js";
 import { TimelineAgentLabel } from "./timeline-agent-label.js";
-import { withCompany } from "../../lib/api.js";
+import { taskPath } from "../../lib/api.js";
 import {
   clampTimelineRange,
   type TimelineRange,
@@ -57,7 +57,6 @@ export function WorkChart({
   overview,
   range,
   fullRange,
-  companyId,
   now,
   onRangeChange,
 }: {
@@ -65,7 +64,7 @@ export function WorkChart({
   overview: WorkTimelineSummary;
   range: TimelineRange;
   fullRange: TimelineRange;
-  companyId: string;
+  companyId?: string;
   now: number;
   onRangeChange: (range: TimelineRange) => void;
 }): ReactElement {
@@ -242,10 +241,10 @@ export function WorkChart({
                               <a
                                 aria-label={`${interval.agentName} worked on ${interval.issueKey ? `${interval.issueKey} ` : ""}${interval.taskTitle} for ${formatDuration(interval.durationMs)}`}
                                 className={`block h-full w-full rounded-sm border border-background/80 ${roleColors[interval.role]} ${inactive ? "opacity-45" : "opacity-85"} hover:opacity-100 focus-visible:outline-2 focus-visible:outline-ring`}
-                                href={withCompany(
-                                  `/tasks/${encodeURIComponent(interval.taskId)}`,
-                                  companyId,
-                                )}
+                                href={taskPath({
+                                  id: interval.taskId,
+                                  issueKey: interval.issueKey,
+                                })}
                               />
                             }
                           />

@@ -1,6 +1,6 @@
 import { useState, type ReactElement } from "react";
 import { Zap } from "lucide-react";
-import { withCompany } from "../../lib/api.js";
+import { taskPath, withCompany } from "../../lib/api.js";
 import { showRecentTasks } from "./lib/task-list.js";
 import { useTaskAgents, useTaskCache, useTaskData } from "./task-data.js";
 import type { TaskListTask } from "../../contracts/task-responses.js";
@@ -60,14 +60,16 @@ function RecentTasksContent({ close, costs }: { close?: () => void; costs: Retur
       </SidebarMenuItem>;
     }
     const cost = costs.get(task.id);
+    const href = taskPath(task);
+    const active = window.location.pathname === href || window.location.pathname === `/tasks/${encodeURIComponent(task.id)}`;
     return <SidebarMenuItem key={task.id}>
-      <SidebarMenuButton render={<a href={withCompany(`/tasks/${task.id}`, companyId)} onClick={close} aria-label={`${task.title}, ${taskStatusLabel(task)}${task.blockedBy.length ? `, ${blockedByLabel(task.blockedBy)}` : ""}${task.pullRequest ? `, pull request ${task.pullRequest.state}` : ""}`}>
+      <SidebarMenuButton render={<a href={href} onClick={close} aria-label={`${task.title}, ${taskStatusLabel(task)}${task.blockedBy.length ? `, ${blockedByLabel(task.blockedBy)}` : ""}${task.pullRequest ? `, pull request ${task.pullRequest.state}` : ""}`}>
         <span className="flex min-w-0 flex-1 items-center gap-2">
           <span data-recent-task-status={task.status} className={`inline-flex shrink-0${task.status === "active" ? " animate-spin" : ""}`}><TaskStatusIcon status={task.status} pullRequestState={task.pullRequest?.state} /></span>
           <span className="min-w-0 flex-1 truncate text-sm">{task.title}{task.blockedBy.length ? <span data-recent-task-blocked-by className="text-muted-foreground"> · {blockedByLabel(task.blockedBy)}</span> : null}</span>
           {cost && hasUsageValue(cost, display) ? <CostValue value={cost.cost} tokens={cost.totalTokens} subsidized={cost.subsidized} partial={cost.partial} className="shrink-0 text-xs tabular-nums text-muted-foreground" suffix={cost.partial ? "+" : ""} /> : null}
         </span>
-      </a>} isActive={window.location.pathname === `/tasks/${task.id}`} tooltip={`${task.title}${task.blockedBy.length ? ` · ${blockedByLabel(task.blockedBy)}` : ""}`} />
+      </a>} isActive={active} tooltip={`${task.title}${task.blockedBy.length ? ` · ${blockedByLabel(task.blockedBy)}` : ""}`} />
       {task.pullRequest ? <RecentPullRequest taskId={task.id} title={task.title} issueKey={task.issueKey} number={task.pullRequest.number} state={task.pullRequest.state} headSha={task.pullRequest.headSha} status={task.status} archivedAt={task.archivedAt} onArchived={cacheTask} /> : null}
       <RecentTaskAgents setup={agents.data?.find(row => row.taskId === task.id)?.setup} agents={(agents.data?.find(row => row.taskId === task.id)?.agents ?? []).map(agent => agents.isError ? { ...agent, status: "unknown" } : agent)} />
     </SidebarMenuItem>;

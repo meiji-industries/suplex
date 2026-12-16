@@ -8,7 +8,7 @@ import type { TaskUsage } from "../contracts/usage.js";
 import type * as usageMetricsModule from "../features/analytics/lib/usage-metrics.js";
 
 const api = vi.hoisted(() => ({ readJsonUnchecked: vi.fn(), withCompany: (path: string) => path }));
-vi.mock("../lib/api.js", () => api);
+vi.mock("../lib/api.js", async importOriginal => ({ ...await importOriginal<object>(), readJsonUnchecked: api.readJsonUnchecked, withCompany: api.withCompany }));
 vi.mock("../shell/company-context.js", () => ({ useCompanyContext: () => ({ currentCompany: { id: "company-1" } }), useOptionalCompanyContext: () => null }));
 vi.mock("../shell/application-frame.js", () => ({ ApplicationFrame: ({ children, headerRight }: { children: ReactNode; headerRight?: ReactNode }) => <>{headerRight}{children}</> }));
 vi.mock("../features/tasks/task-status.js", () => ({ TaskStatus: ({ status }: { status: string }) => status, taskStatusLabels: { delivered: "Delivered", active: "Active" } }));

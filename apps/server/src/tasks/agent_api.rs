@@ -16,15 +16,16 @@ use crate::tasks::control::{
 };
 use crate::tasks::response::VisualEvidence;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     error::Error,
     fmt,
     path::PathBuf,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
+use futures::stream::{self, StreamExt};
 use rusqlite::{OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -43,9 +44,13 @@ use crate::{
             task_templates,
             tasks::{self as task_contracts, TaskImage},
         },
+        read_cache::{CachedObservation, PullRequestObservationKey},
     },
     identity::external_agents::{self, Principal},
-    integrations::github_delivery::{Github, Observation},
+    integrations::{
+        github::Access,
+        github_delivery::{Github, GithubFailure},
+    },
     platform::{
         artifacts,
         database::{DatabaseResult, SuplexDatabase},
@@ -1115,56 +1120,9 @@ fn summary(task: &AgentTaskProjection) -> AgentTaskSummary {
 }
 
 // Integration health: `withAgentApiIntegration` over `tasks/integration.rs`
-// with live GitHub observations taken outside the database lock.
+// with coalesced short-TTL/SWR GitHub observations taken outside the database lock.
 
-struct Observed {
-    observation: Option<Observation>,
-    failure: Option<String>,
-}
-
-async fn observe(
-    github: &mut Option<Result<Github, String>>,
-    task: &response::TaskResponse,
-) -> Observed {
-    if !integration::observable_delivery(task) {
-        return Observed {
-            observation: None,
-            failure: None,
-        };
-    }
-    if github.is_none() {
-        *github = Some(
-            Github::load()
-                .await
-                .map_err(|failure| failure.code.to_owned()),
-        );
-    }
-    let client = match github.as_ref().expect("GitHub client loaded") {
-        Ok(client) => client,
-        Err(code) => {
-            return Observed {
-                observation: None,
-                failure: Some(code.clone()),
-            };
-        }
-    };
-    let client = client.clone().for_company(&task.company_id);
-    let configuration = &task.configuration;
-    let number = task.pull_request.as_ref().map(|pull| pull.number);
-    match client
-        .observe_pull_request(&configuration.repository, &configuration.branch, number)
-        .await
-    {
-        Ok(observation) => Observed {
-            observation: Some(observation),
-            failure: None,
-        },
-        Err(failure) => Observed {
-            observation: None,
-            failure: Some(failure.code.to_owned()),
-        },
-    }
-}
+const MAX_CONCURRENT_OBSERVATIONS: usize = 8;
 
 /// The stored facts integration reads: each target row and task, and the agent's upstream pool.
 struct Targets {
@@ -1216,12 +1174,13 @@ pub struct AgentImplementation {
 }
 
 async fn with_integration(
+    state: &AppState,
     projections: Vec<AgentTaskProjection>,
     stored: Targets,
-    mut github: Option<Result<Github, String>>,
+    github: Option<Result<Github, String>>,
 ) -> Vec<AgentTask> {
     let Targets { targets, pool } = stored;
-    let observed_at = crate::shared::time::now_millis_rfc3339();
+    let fallback_observed_at = crate::shared::time::now_millis_rfc3339();
     let upstreams = targets
         .iter()
         .map(|task| {
@@ -1230,20 +1189,138 @@ async fn with_integration(
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
-    let mut integrations = std::collections::HashMap::new();
+
+    let mut unique_tasks = Vec::new();
+    let mut seen_ids = HashSet::new();
     for task in targets.iter().chain(upstreams.iter().flatten().copied()) {
-        if integrations.contains_key(&task.id) {
-            continue;
+        if seen_ids.insert(task.id.as_str()) {
+            unique_tasks.push(task);
         }
-        let observed = observe(&mut github, task).await;
-        let value = integration::derive_task_integration(
-            task,
-            observed.observation.as_ref(),
-            observed.failure.as_deref(),
-            &observed_at,
-        );
+    }
+
+    let observable_tasks = unique_tasks
+        .iter()
+        .copied()
+        .filter(|task| integration::observable_delivery(task))
+        .collect::<Vec<_>>();
+
+    let mut observed_by_key: HashMap<PullRequestObservationKey, Result<CachedObservation, String>> =
+        HashMap::new();
+    let mut override_error: Option<String> = None;
+    let mut api_base_for_lookup: Option<String> = None;
+
+    if !observable_tasks.is_empty() {
+        match github {
+            Some(Err(code)) => {
+                override_error = Some(code);
+            }
+            github_source => {
+                let api_base = match &github_source {
+                    Some(Ok(client)) => client.api_base().to_owned(),
+                    _ => Access::default_api_base(),
+                };
+                let shared_github: Arc<tokio::sync::OnceCell<Result<Github, GithubFailure>>> =
+                    Arc::new(tokio::sync::OnceCell::new());
+                if let Some(Ok(client)) = github_source {
+                    let _ = shared_github.set(Ok(client));
+                }
+
+                let mut seen_keys = HashSet::new();
+                let mut unique_keys = Vec::new();
+                for task in &observable_tasks {
+                    let key = PullRequestObservationKey::new(
+                        &api_base,
+                        &task.company_id,
+                        &task.configuration.repository,
+                        &task.configuration.branch,
+                        task.pull_request.as_ref().map(|pull| pull.number),
+                    );
+                    if seen_keys.insert(key.clone()) {
+                        unique_keys.push((key, task.configuration.repository.clone()));
+                    }
+                }
+                api_base_for_lookup = Some(api_base);
+
+                let read_cache = Arc::clone(&state.read_cache);
+                observed_by_key = stream::iter(unique_keys)
+                    .map(|(key, repository)| {
+                        let read_cache = Arc::clone(&read_cache);
+                        let shared_github = Arc::clone(&shared_github);
+                        async move {
+                            let loader_key = key.clone();
+                            let outcome = read_cache
+                                .get_or_load_pull_request_observation(
+                                    key.clone(),
+                                    move || async move {
+                                        let client = shared_github
+                                            .get_or_init(|| async { Github::load().await })
+                                            .await
+                                            .clone()?
+                                            .for_company(&loader_key.company_id);
+                                        let observation = client
+                                            .observe_pull_request(
+                                                &repository,
+                                                &loader_key.branch,
+                                                loader_key.pull_request_number,
+                                            )
+                                            .await?;
+                                        Ok(CachedObservation {
+                                            observation,
+                                            observed_at: crate::shared::time::now_millis_rfc3339(),
+                                        })
+                                    },
+                                )
+                                .await
+                                .map_err(|failure| failure.code.to_owned());
+                            (key, outcome)
+                        }
+                    })
+                    .buffer_unordered(MAX_CONCURRENT_OBSERVATIONS)
+                    .collect()
+                    .await;
+            }
+        }
+    }
+
+    let mut integrations = HashMap::new();
+    for task in unique_tasks {
+        let value = if !integration::observable_delivery(task) {
+            integration::derive_task_integration(task, None, None, &fallback_observed_at)
+        } else if let Some(code) = override_error.as_deref() {
+            integration::derive_task_integration(task, None, Some(code), &fallback_observed_at)
+        } else {
+            let api_base = api_base_for_lookup.as_deref().unwrap_or_default();
+            let key = PullRequestObservationKey::new(
+                api_base,
+                &task.company_id,
+                &task.configuration.repository,
+                &task.configuration.branch,
+                task.pull_request.as_ref().map(|pull| pull.number),
+            );
+            match observed_by_key.get(&key) {
+                Some(Ok(cached)) => integration::derive_task_integration(
+                    task,
+                    Some(&cached.observation),
+                    None,
+                    &cached.observed_at,
+                ),
+                Some(Err(code)) => integration::derive_task_integration(
+                    task,
+                    None,
+                    Some(code.as_str()),
+                    &fallback_observed_at,
+                ),
+                None => integration::derive_task_integration(
+                    task,
+                    None,
+                    Some("provider-unavailable"),
+                    &fallback_observed_at,
+                ),
+            }
+        };
         integrations.insert(task.id.clone(), value);
     }
+
     projections
         .into_iter()
         .zip(targets.iter().zip(&upstreams))
@@ -1290,7 +1367,7 @@ pub(crate) async fn read_with_github(
         Ok::<_, Box<dyn Error + Send + Sync>>((projection, stored))
     })?;
     Ok(serde_json::to_value(
-        with_integration(vec![projection], stored, github)
+        with_integration(state, vec![projection], stored, github)
             .await
             .remove(0),
     )?)
@@ -1303,6 +1380,17 @@ pub async fn read_list(
     query: &TaskListQuery,
     view: &str,
 ) -> DatabaseResult<Value> {
+    read_list_with_github(state, principal, query, view, None).await
+}
+
+/// `read_list` with a GitHub client the caller supplies; `None` loads the host's client.
+pub(crate) async fn read_list_with_github(
+    state: &AppState,
+    principal: &Principal,
+    query: &TaskListQuery,
+    view: &str,
+    github: Option<Result<Github, String>>,
+) -> DatabaseResult<Value> {
     let (tasks, next) = state.with_database(|database| list_page(database, principal, query))?;
     if view == "summary" && query.filter.is_none() {
         return Ok(
@@ -1310,7 +1398,7 @@ pub async fn read_list(
         );
     }
     let stored = state.with_database(|database| targets(database, principal, &tasks))?;
-    let tasks = with_integration(tasks, stored, None).await;
+    let tasks = with_integration(state, tasks, stored, github).await;
     // Integration health comes from GitHub, not the query, so the filter narrows a page already drawn.
     let tasks = tasks
         .into_iter()
@@ -3505,9 +3593,23 @@ pub async fn command(
     task_id: &str,
     input: &TaskCommandBody,
 ) -> DatabaseResult<Value> {
-    apply_command(state, principal, task_id, input)
+    let should_invalidate = matches!(
+        input.command.as_str(),
+        "recheck_delivery_wait" | "cancel_task" | "archive_task"
+    );
+    let before_target = should_invalidate
+        .then(|| crate::http::read_cache::ReadCache::task_target(state, task_id))
+        .flatten();
+    let result = apply_command(state, principal, task_id, input)
         .await
-        .map_err(|error| naming_command(error, &input.command))
+        .map_err(|error| naming_command(error, &input.command))?;
+    if should_invalidate {
+        if let Some(target) = before_target {
+            state.read_cache.invalidate_task_target(&target);
+        }
+        state.read_cache.invalidate_task(state, task_id);
+    }
+    Ok(result)
 }
 
 async fn apply_command(

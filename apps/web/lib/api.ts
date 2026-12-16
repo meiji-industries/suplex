@@ -125,20 +125,22 @@ export function hasApiFinding(error: unknown, code: string): error is ApiError {
   return error instanceof ApiError && error.findings?.some(finding => finding.code === code) === true;
 }
 
-export function withCompany(path: string, companyId?: string): string {
-  if (!companyId) return path;
-  const [pathnameAndQuery, hash] = path.split("#", 2);
-  const [pathname, query = ""] = pathnameAndQuery!.split("?", 2);
-  const params = new URLSearchParams(query);
-  params.set("company", companyId);
-  const suffix = params.toString();
-  return `${pathname}${suffix ? `?${suffix}` : ""}${hash ? `#${hash}` : ""}`;
+export function taskPath(
+  task: { id: string; issueKey?: string | null | undefined },
+  base: "/tasks" | "/board" = "/tasks",
+): string {
+  const ref = task.issueKey?.trim() || task.id;
+  return `${base}/${encodeURIComponent(ref)}`;
 }
 
-export function billingSettingsPath(companyId: string): string {
-  return withCompany("/billing", companyId);
+export function withCompany(path: string, _companyId?: string): string {
+  return path;
+}
+
+export function billingSettingsPath(_companyId?: string): string {
+  return "/billing";
 }
 
 export function companySettingsPath(companyId: string): string {
-  return withCompany(`/companies/${encodeURIComponent(companyId)}/settings`, companyId);
+  return `/companies/${encodeURIComponent(companyId)}/settings`;
 }

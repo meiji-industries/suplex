@@ -76,7 +76,7 @@ test("personal connection without company app offers Workspace GitHub App link t
   expect(container.textContent).toContain("This repository uses your personal GitHub sign-in.");
   const addLink = container.querySelector<HTMLAnchorElement>("a");
   expect(addLink?.textContent).toBe("Add a company GitHub App");
-  expect(addLink?.getAttribute("href")).toBe("/companies/company-1/settings?company=company-1#github-app");
+  expect(addLink?.getAttribute("href")).toBe("/companies/company-1/settings#github-app");
   expect(container.querySelector('button[aria-label="Disconnect GitHub"]')).not.toBeNull();
 
   await act(async () => root!.render(

@@ -82,7 +82,10 @@ async fn disconnect(State(state): State<AppState>, headers: HeaderMap) -> Respon
     };
     state.github_device.cancel_all().await;
     let response = match github::disconnect().await {
-        Ok(()) => Json(json!({"status": "sign_in_required"})).into_response(),
+        Ok(()) => {
+            state.read_cache.invalidate_all_github();
+            Json(json!({"status": "sign_in_required"})).into_response()
+        }
         Err(_) => auth::error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Suplex could not disconnect GitHub.",
@@ -118,17 +121,25 @@ async fn poll(
     let Ok(flow_id) = Uuid::parse_str(&request.flow_id) else {
         return no_store(Json(Poll::Expired).into_response(), cookies);
     };
+    let read_cache = Arc::clone(&state.read_cache);
     // The owned operation keeps polling and storing a granted token even if
     // the HTTP waiter disconnects after admission.
-    let result = tokio::spawn(poll_and_store(device, flow_id, |grant| async move {
-        github::save_device_grant(&grant).await.map_err(|error| {
+    let result = tokio::spawn(poll_and_store(device, flow_id, move |grant| async move {
+        let saved = github::save_device_grant(&grant).await.map_err(|error| {
             eprintln!(
                 "{}",
                 json!({"event": "github.credential.save_failed", "error": error.to_string()})
             );
-        })
+        });
+        if saved.is_ok() {
+            read_cache.invalidate_all_github();
+        }
+        saved
     }))
     .await;
+    if matches!(&result, Ok(Ok(Poll::Connected { .. }))) {
+        state.read_cache.invalidate_all_github();
+    }
     let response = match result {
         Ok(Ok(result)) => Json(result).into_response(),
         Ok(Err(error)) if error == "GitHub credential store failed" => auth::error(

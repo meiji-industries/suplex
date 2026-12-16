@@ -17,12 +17,13 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from ".
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../../components/ui/card.js";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../components/ui/dropdown-menu.js";
 import { boardMove, boardMovesFrom, type BoardAction } from "./lib/task-board-transitions.js";
-import { ApiConnectionError, billingSettingsPath, withCompany } from "../../lib/api.js";
+import { ApiConnectionError, billingSettingsPath, taskPath, withCompany } from "../../lib/api.js";
 import type { TaskListTask } from "../../contracts/task-responses.js";
 import type { MoveResponse } from "../../contracts/generated/MoveResponse.js";
 import type { MoveRunResponse } from "../../contracts/generated/MoveRunResponse.js";
 import { TaskControlStatusSchema, type TaskControlStatus } from "../../contracts/task-control.js";
 import { requestNewTask, useHasProjects } from "../../shell/global-new-task-dialog.js";
+import { RatingBadge } from "./rating-badge.js";
 import { TaskCardDuration } from "./task-card-duration.js";
 import { TaskOptions } from "./task-options.js";
 import { TaskDetailsPage } from "./task-details.js";
@@ -62,7 +63,9 @@ export function TasksView({ mode = "list" }: { mode?: "list" | "board" }): React
   const { currentCompany, user, loading: companyLoading } = useCompanyContext();
   const companyId = currentCompany?.id;
   const hasProjects = useHasProjects(companyId);
-  const selectedId = /^\/(?:tasks|board)\/([^/]+)$/.exec(window.location.pathname)?.[1]; const [initialFilters] = useState(readTaskListFilters);
+  const rawSelectedId = /^\/(?:tasks|board)\/([^/]+)$/.exec(window.location.pathname)?.[1];
+  const selectedId = rawSelectedId ? (() => { try { return decodeURIComponent(rawSelectedId); } catch { return rawSelectedId; } })() : undefined;
+  const [initialFilters] = useState(readTaskListFilters);
   const taskList = useTaskData();
   const cacheTask = useTaskCache();
   const [error, setError] = useState<string | Error>("");
@@ -71,6 +74,14 @@ export function TasksView({ mode = "list" }: { mode?: "list" | "board" }): React
   const taskQuery = useTask(selectedId);
   const archivedList = useQuery({ queryKey: taskListKey(user?.id, companyId, true), queryFn: companyId ? ({ signal }) => listTasks(companyId, { archived: true, signal }) : skipToken, enabled: archived, ...syncedPolling(useSyncLive()) });
   const selected = taskQuery.data ?? null;
+  useEffect(() => {
+    if (!selected?.issueKey || !selectedId) return;
+    const canonical = taskPath(selected, mode === "board" ? "/board" : "/tasks");
+    if (window.location.pathname === canonical) return;
+    const url = new URL(window.location.href);
+    url.pathname = canonical;
+    window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+  }, [mode, selected, selectedId]);
   const tasks = archived ? archivedList.data ?? [] : taskList.data ?? [];
   const projectList = useProjects(companyId);
   const projects = projectList.data ?? noProjects;
@@ -179,7 +190,7 @@ function PlanLimitCard({ queued, billingHref }: { queued: number; billingHref: s
 const boardCardClass = "block min-w-0 rounded-md border bg-card p-3 text-xs";
 
 function BoardTaskCardContent({ task, project, pending, health }: { task: TaskListTask; project: ApiProject | undefined; pending: boolean; health: TaskHealth | undefined }): ReactElement {
-  return <><span className="flex min-w-0 items-center gap-2 font-medium leading-5">{pending ? <Spinner /> : <TaskStatusIcon status={task.status} pullRequestState={task.pullRequest?.state} />}<span className="min-w-0 truncate">{task.issueKey ? <span className="mr-2 text-muted-foreground">{task.issueKey}</span> : null}{task.title}</span></span>{task.blockedBy.length ? <p data-task-blocked-by className="mt-1 truncate text-muted-foreground">{blockedByLabel(task.blockedBy)}</p> : null}{task.humanQuestion ? <p className="mt-1 truncate text-muted-foreground">{task.humanQuestion.text}</p> : null}<TaskHealthBadges health={health} className="mt-2" /><span className="mt-2 flex min-w-0 items-center gap-1.5 text-muted-foreground"><ProjectLabel project={project} fallback={task.configuration.repository} />{task.status === "active" || task.status === "delivered" ? <TaskCardDuration key={task.statusChangedAt} task={task} /> : null}</span></>;
+  return <><span className="flex min-w-0 items-center gap-2 font-medium leading-5">{pending ? <Spinner /> : <TaskStatusIcon status={task.status} pullRequestState={task.pullRequest?.state} />}<span className="min-w-0 truncate">{task.issueKey ? <span className="mr-2 text-muted-foreground">{task.issueKey}</span> : null}{task.title}</span></span>{task.blockedBy.length ? <p data-task-blocked-by className="mt-1 truncate text-muted-foreground">{blockedByLabel(task.blockedBy)}</p> : null}{task.humanQuestion ? <p className="mt-1 truncate text-muted-foreground">{task.humanQuestion.text}</p> : null}<TaskHealthBadges health={health} className="mt-2" /><span className="mt-2 flex min-w-0 items-center gap-1.5 text-muted-foreground"><span className="flex min-w-0 flex-1 items-center gap-1.5"><ProjectLabel project={project} fallback={task.configuration.repository} /></span><RatingBadge rating={task.latestRating} />{task.status === "active" || task.status === "delivered" ? <TaskCardDuration key={task.statusChangedAt} task={task} /> : null}</span></>;
 }
 
 const BoardTaskCard = memo(function BoardTaskCard({ task, project, pending, health, lifted, animated, onDragStart, onDragEnd, onMove }: { task: TaskListTask; project: ApiProject | undefined; pending: boolean; health: TaskHealth | undefined; lifted: boolean; animated: boolean; onDragStart: (lift: BoardLift) => void; onDragEnd: () => void; onMove: (id: string, action: BoardAction) => Promise<void> }): ReactElement {
@@ -187,7 +198,7 @@ const BoardTaskCard = memo(function BoardTaskCard({ task, project, pending, heal
   const ref = useRef<HTMLLIElement>(null);
   useBoardLanding(ref, task.id, lifted, task.status);
   // While you hold the card, its slot stays as a faint outline.
-  return <li ref={ref} className={`relative min-w-0${lifted ? " opacity-30" : ""}`} aria-busy={pending || undefined}><a data-shortcut-item href={withCompany(`/board/${task.id}`, task.companyId)} {...moves.length && !pending ? { onDragStart: event => {
+  return <li ref={ref} className={`relative min-w-0${lifted ? " opacity-30" : ""}`} aria-busy={pending || undefined}><a data-shortcut-item href={taskPath(task, "/board")} {...moves.length && !pending ? { onDragStart: event => {
     event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", task.id);
     if (animated) hideNativeDragImage(event.dataTransfer);
     const rect = event.currentTarget.getBoundingClientRect();
@@ -203,7 +214,7 @@ export const TaskRow = memo(function TaskRow({ task, project, cost }: { task: Ta
   const settled = task.status === "delivered" || task.status === "cancelled";
   const display = useUsageDisplay();
   return <DataListRow data-task-row>
-    <a data-shortcut-item className="col-span-full row-start-1 grid min-w-0 grid-cols-subgrid items-center focus-visible:outline-2 focus-visible:outline-ring" href={withCompany(`/tasks/${task.id}`, task.companyId)}>
+    <a data-shortcut-item className="col-span-full row-start-1 grid min-w-0 grid-cols-subgrid items-center focus-visible:outline-2 focus-visible:outline-ring" href={taskPath(task)}>
       <span data-task-title className="flex min-w-0 items-center gap-2.5"><TaskStatusIcon status={task.status} pullRequestState={task.pullRequest?.state} /><span className="flex min-w-0 flex-col"><span className="flex min-w-0 items-baseline gap-2">{task.issueKey ? <span className="shrink-0 text-muted-foreground">{task.issueKey}</span> : null}<span className={`truncate ${settled ? "text-muted-foreground" : "text-foreground"} not-dark:font-medium`}>{task.title}</span></span></span></span>
       <span data-task-project className="hidden min-w-0 items-center gap-2 text-muted-foreground lg:flex"><ProjectLabel project={project} fallback="Not available" /></span>
       <span data-task-status className="hidden lg:block"><TaskStatus status={task.status} pullRequestState={task.pullRequest?.state} /></span>

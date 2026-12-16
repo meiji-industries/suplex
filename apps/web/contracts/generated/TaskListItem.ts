@@ -9,4 +9,4 @@ import type { TaskStatus } from "./TaskStatus.js";
 /**
  * Fields used by task lists, the board, and recent activity.
  */
-export type TaskListItem = { id: string, companyId: string, projectId: string, issueKey: string | null, title: string, status: TaskStatus, queuePriority: number, configuration: TaskListConfiguration, pullRequest: PullRequestReference | null, humanQuestion: TaskListQuestion | null, blockedBy: Array<TaskBlockedBy>, queue: TaskQueue, dependsOn: Array<string>, createdAt: string, updatedAt: string, statusChangedAt: string, startedAt?: string, archivedAt: string | null, };
+export type TaskListItem = { id: string, companyId: string, projectId: string, issueKey: string | null, title: string, status: TaskStatus, queuePriority: number, configuration: TaskListConfiguration, pullRequest: PullRequestReference | null, humanQuestion: TaskListQuestion | null, blockedBy: Array<TaskBlockedBy>, queue: TaskQueue, dependsOn: Array<string>, latestRating?: number, createdAt: string, updatedAt: string, statusChangedAt: string, startedAt?: string, archivedAt: string | null, };

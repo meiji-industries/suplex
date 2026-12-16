@@ -28,6 +28,11 @@ use crate::{
 /// The MCP servers of a turn, in the private session runtime directory.
 pub const MCP_FILE: &str = "antigravity-mcp.json";
 
+/// Antigravity ACP read-only sessions have `read_file` and `run_command` (no
+/// built-in grep tool), and any rejected tool permission ends the turn. Guide
+/// Coordinators and Advisors to stay within the read-only shell allowlist.
+pub(crate) const ANTIGRAVITY_READ_ONLY_SHELL_GUIDANCE: &str = "In this Antigravity read-only session, use read_file for files and simple read-only shell commands (such as rg, grep, ls, find, fd, head, tail, sed -n, and read-only git status/diff/log/show) without redirections, chaining (&&, ||, ;), or command substitution. Never run builds, tests, edits, or mutating commands; a rejected permission ends the turn.";
+
 pub fn resolve_agy(
     override_path: Option<&Path>,
     environment: &HashMap<String, String>,
@@ -220,7 +225,13 @@ where
     );
     // The host already prepended the project context to `prompt`. Antigravity
     // reads AGENTS.md itself, and the role prompt leads the prompt.
-    let prompt = format!("{}\n\n{prompt}", scope.workflow.role_prompt(scope.role));
+    let role_prompt = scope.workflow.role_prompt(scope.role);
+    let prompt = match role {
+        Role::Root | Role::Advisor => {
+            format!("{role_prompt}\n\n{ANTIGRAVITY_READ_ONLY_SHELL_GUIDANCE}\n\n{prompt}")
+        }
+        Role::Worker => format!("{role_prompt}\n\n{prompt}"),
+    };
     display::show(
         scope.database_path,
         scope.session_id,

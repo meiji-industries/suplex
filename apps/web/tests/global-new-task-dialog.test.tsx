@@ -82,6 +82,6 @@ test("without projects the request opens Projects instead of the dialog", async 
 
   await act(async () => requestNewTask());
   expect(view.dialogs()).toBe(0);
-  expect(navigate).toHaveBeenCalledWith("/projects?company=company-empty");
+  expect(navigate).toHaveBeenCalledWith("/projects");
   await act(async () => view.root.unmount());
 });

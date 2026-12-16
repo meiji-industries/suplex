@@ -21,6 +21,7 @@ pub struct Subscription {
 #[derive(Debug, PartialEq)]
 pub struct Due {
     pub task_id: String,
+    pub issue_key: Option<String>,
     pub company_id: String,
     pub title: String,
     pub recipients: Vec<Subscription>,
@@ -85,24 +86,30 @@ pub fn claim_due(
     let connection = database.connection();
     let candidates = connection
         .prepare(
-            "SELECT t.id, t.company_id, t.title, t.creator_user_id, c.status_changed_at \
-             FROM suplex_task_controls c JOIN suplex_tasks t ON t.id = c.task_id \
+            "SELECT t.id, t.company_id, t.title, t.creator_user_id, c.status_changed_at, t.issue_number, cpy.issue_code \
+             FROM suplex_task_controls c JOIN suplex_tasks t ON t.id = c.task_id JOIN suplex_companies cpy ON cpy.id = t.company_id \
              WHERE c.status = 'waiting_human' AND t.archived_at IS NULL AND c.status_changed_at >= ?1 \
                AND NOT EXISTS (SELECT 1 FROM suplex_web_push_sent s \
                                WHERE s.task_id = c.task_id AND s.status_changed_at = c.status_changed_at)",
         )?
         .query_map([rfc3339_millis(since)], |row| {
+            let issue_number: Option<i64> = row.get(5)?;
+            let issue_code: Option<String> = row.get(6)?;
+            let issue_key = issue_code
+                .zip(issue_number)
+                .map(|(code, number)| format!("{code}-{number}"));
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, String>(4)?,
+                issue_key,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut due = Vec::new();
-    for (task_id, company_id, title, creator, status_changed_at) in candidates {
+    for (task_id, company_id, title, creator, status_changed_at, issue_key) in candidates {
         // Another process that claimed this episode first sends it.
         if connection.execute(
             "INSERT OR IGNORE INTO suplex_web_push_sent (task_id, status_changed_at, sent_at) VALUES (?1, ?2, ?3)",
@@ -132,6 +139,7 @@ pub fn claim_due(
             .collect();
         due.push(Due {
             task_id,
+            issue_key,
             company_id,
             title,
             recipients,

@@ -803,7 +803,10 @@ pub fn inspect_task(
                         rusqlite::types::ValueRef::Text(value) => {
                             json!(String::from_utf8_lossy(value))
                         }
-                        rusqlite::types::ValueRef::Blob(_) => Value::Null,
+                        rusqlite::types::ValueRef::Blob(bytes) => {
+                            crate::coordination::persistence::decode_turn_blob(bytes)
+                                .map_or(Value::Null, Value::String)
+                        }
                     };
                     object.insert(name.clone(), value);
                 }

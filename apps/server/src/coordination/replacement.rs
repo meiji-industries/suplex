@@ -1,5 +1,5 @@
 //! Durable Coordinator and Worker replacement.
-use super::persistence::new_turn_id;
+use super::persistence::{decode_opt_turn_text, decode_turn_text, new_turn_id};
 use super::root_session_store::*;
 use crate::{
     coordination::CoordinationError,
@@ -103,7 +103,7 @@ fn worker_assignment(
     let assignment = database.connection().query_row(
         "SELECT prompt_text,workflow_input_json FROM suplex_task_turns WHERE session_id = ?1 ORDER BY created_at DESC,id DESC LIMIT 1",
         [session_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((decode_turn_text(row, 0)?, row.get(1)?)),
     ).optional()?;
     assignment.map_or_else(|| refuse("The Worker has no saved assignment."), Ok)
 }
@@ -114,8 +114,8 @@ fn latest_worker_result(
 ) -> DatabaseResult<Option<String>> {
     Ok(database.connection().query_row(
         "SELECT terminal_observation FROM suplex_task_turns WHERE session_id = ?1 AND terminal_observation IS NOT NULL ORDER BY created_at DESC,id DESC LIMIT 1",
-        [session_id], |row| row.get(0),
-    ).optional()?)
+        [session_id], |row| decode_opt_turn_text(row, 0),
+    ).optional()?.flatten())
 }
 
 /// The selected Worker profile, or the retired Worker's own profile.
@@ -402,7 +402,7 @@ struct RootTurn {
 fn root_turns(database: &SuplexDatabase, task_id: &str) -> DatabaseResult<Vec<RootTurn>> {
     Ok(database.connection()
         .prepare("SELECT t.id,t.prompt_text,t.terminal_observation,t.created_at,s.generation FROM suplex_task_turns t JOIN suplex_task_sessions s ON s.id = t.session_id WHERE t.task_id = ?1 AND s.kind = 'root' ORDER BY t.rowid")?
-        .query_map([task_id], |row| Ok(RootTurn { id: row.get(0)?, prompt: row.get(1)?, observation: row.get(2)?, created_at: row.get(3)?, generation: row.get(4)? }))?
+        .query_map([task_id], |row| Ok(RootTurn { id: row.get(0)?, prompt: decode_turn_text(row, 1)?, observation: decode_opt_turn_text(row, 2)?, created_at: row.get(3)?, generation: row.get(4)? }))?
         .collect::<Result<Vec<_>, _>>()?)
 }
 

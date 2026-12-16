@@ -16,6 +16,9 @@ pub const DEFAULT_TASK_MAX_TURNS: i64 = 40;
 /// Days after its last activity that a delivered or cancelled task is archived
 /// automatically.
 pub const DEFAULT_AUTO_ARCHIVE_AFTER_DAYS: i64 = 30;
+/// Days after a task is archived that its runtime directories are pruned and
+/// its per-message usage rows are rolled up.
+pub const DEFAULT_ARCHIVE_RETENTION_DAYS: i64 = 30;
 
 crate::shared::wire_enum! {
     /// The release feed that the host and `suplex update` read (docs/updates.md).
@@ -56,6 +59,9 @@ pub struct EnvironmentSettings {
     /// Archive delivered and cancelled tasks this many days after their last
     /// activity. 0 turns automatic archiving off.
     pub auto_archive_after_days: i64,
+    /// Prune runtime directories and roll up per-message usage this many days
+    /// after a task is archived. 0 turns retention sweeping off.
+    pub archive_retention_days: i64,
     /// The release feed for host updates. Stable by default.
     pub update_channel: UpdateChannel,
 }
@@ -73,7 +79,7 @@ pub fn read(database: &SuplexDatabase) -> DatabaseResult<EnvironmentSettings> {
     Ok(database
         .connection()
         .query_row(
-            "SELECT min_free_disk_gb, default_budget_usd, default_max_turns, host_terminal_enabled, telemetry_enabled, auto_archive_after_days, update_channel FROM suplex_environment_settings WHERE id = 'host'",
+            "SELECT min_free_disk_gb, default_budget_usd, default_max_turns, host_terminal_enabled, telemetry_enabled, auto_archive_after_days, archive_retention_days, update_channel FROM suplex_environment_settings WHERE id = 'host'",
             [],
             |row| {
                 Ok(EnvironmentSettings {
@@ -83,7 +89,8 @@ pub fn read(database: &SuplexDatabase) -> DatabaseResult<EnvironmentSettings> {
                     host_terminal_enabled: row.get(3)?,
                     telemetry_enabled: row.get(4)?,
                     auto_archive_after_days: row.get(5)?,
-                    update_channel: row.get(6)?,
+                    archive_retention_days: row.get(6)?,
+                    update_channel: row.get(7)?,
                 })
             },
         )
@@ -95,6 +102,7 @@ pub fn read(database: &SuplexDatabase) -> DatabaseResult<EnvironmentSettings> {
             host_terminal_enabled: false,
             telemetry_enabled: true,
             auto_archive_after_days: DEFAULT_AUTO_ARCHIVE_AFTER_DAYS,
+            archive_retention_days: DEFAULT_ARCHIVE_RETENTION_DAYS,
             update_channel: UpdateChannel::Stable,
         }))
 }
@@ -124,9 +132,14 @@ pub fn update(
             "Automatic archive days must be a whole number greater than or equal to 0".into(),
         );
     }
+    if settings.archive_retention_days < 0 {
+        return Err(
+            "Archive retention days must be a whole number greater than or equal to 0".into(),
+        );
+    }
     database.transaction(false, |database| {
         database.connection().execute(
-            "INSERT INTO suplex_environment_settings (id, min_free_disk_gb, default_budget_usd, default_max_turns, host_terminal_enabled, telemetry_enabled, auto_archive_after_days, update_channel, updated_at) VALUES ('host', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(id) DO UPDATE SET min_free_disk_gb = excluded.min_free_disk_gb, default_budget_usd = excluded.default_budget_usd, default_max_turns = excluded.default_max_turns, host_terminal_enabled = excluded.host_terminal_enabled, telemetry_enabled = excluded.telemetry_enabled, auto_archive_after_days = excluded.auto_archive_after_days, update_channel = excluded.update_channel, updated_at = excluded.updated_at",
+            "INSERT INTO suplex_environment_settings (id, min_free_disk_gb, default_budget_usd, default_max_turns, host_terminal_enabled, telemetry_enabled, auto_archive_after_days, archive_retention_days, update_channel, updated_at) VALUES ('host', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(id) DO UPDATE SET min_free_disk_gb = excluded.min_free_disk_gb, default_budget_usd = excluded.default_budget_usd, default_max_turns = excluded.default_max_turns, host_terminal_enabled = excluded.host_terminal_enabled, telemetry_enabled = excluded.telemetry_enabled, auto_archive_after_days = excluded.auto_archive_after_days, archive_retention_days = excluded.archive_retention_days, update_channel = excluded.update_channel, updated_at = excluded.updated_at",
             params![
                 settings.min_free_disk_gb,
                 settings.default_budget_usd,
@@ -134,6 +147,7 @@ pub fn update(
                 settings.host_terminal_enabled,
                 settings.telemetry_enabled,
                 settings.auto_archive_after_days,
+                settings.archive_retention_days,
                 settings.update_channel,
                 now_millis_rfc3339()
             ],
@@ -197,6 +211,45 @@ mod tests {
                 .connection()
                 .execute(
                     "UPDATE suplex_environment_settings SET auto_archive_after_days = -1",
+                    []
+                )
+                .is_err()
+        );
+        // Archive retention days defaults to 30 and rejects negatives.
+        assert_eq!(
+            read(&database).unwrap().archive_retention_days,
+            DEFAULT_ARCHIVE_RETENTION_DAYS
+        );
+        for days in [0, 7, 365] {
+            let current = read(&database).unwrap();
+            let updated = update(
+                &mut database,
+                EnvironmentSettings {
+                    archive_retention_days: days,
+                    ..current
+                },
+            )
+            .unwrap();
+            assert_eq!(updated.archive_retention_days, days);
+            assert_eq!(read(&database).unwrap().archive_retention_days, days);
+        }
+        let current = read(&database).unwrap();
+        assert!(
+            update(
+                &mut database,
+                EnvironmentSettings {
+                    archive_retention_days: -1,
+                    ..current
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(read(&database).unwrap().archive_retention_days, 365);
+        assert!(
+            database
+                .connection()
+                .execute(
+                    "UPDATE suplex_environment_settings SET archive_retention_days = -1",
                     []
                 )
                 .is_err()

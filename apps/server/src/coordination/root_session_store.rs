@@ -1273,7 +1273,7 @@ pub fn complete_root_turn(
         let time = rfc3339_millis(now);
         let previous: Option<(String, String, i64)> = database.connection().query_row(
             "UPDATE suplex_task_turns SET status = 'completed', terminal_observation = ?1, completed_at = ?2, updated_at = ?2 WHERE id = ?3 AND status IN ('pending_prompt','unknown','prompted') RETURNING task_id,session_id,generation",
-            params![observation, time, turn_id],
+            params![EncodedTurnText(observation), time, turn_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).optional()?;
         let Some((task_id, session_id, generation)) = previous else {
@@ -1507,7 +1507,11 @@ fn planner_pair_prompt(
             "SELECT s.id,(SELECT t.terminal_observation FROM suplex_task_turns t WHERE t.session_id = s.id AND t.generation = s.generation AND t.status = 'completed' LIMIT 1),EXISTS(SELECT 1 FROM suplex_task_turns t WHERE t.session_id = s.id AND t.generation = s.generation AND t.status = 'completed') FROM suplex_task_sessions s WHERE s.task_id = ?1 AND s.kind = 'worker' AND s.is_current = 1 AND json_extract(s.workflow_input_json,'$.plannerPairId') = ?2 ORDER BY CASE s.advisor_role WHEN 'planner_a' THEN 0 ELSE 1 END",
         )?
         .query_map(params![input.task_id, pair_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, bool>(2)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                decode_opt_turn_text(row, 1)?,
+                row.get::<_, bool>(2)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if pair.len() != 2 || !pair.iter().all(|(_, _, completed)| *completed) {
@@ -1602,7 +1606,7 @@ pub fn record_delegate_result(
         let time = rfc3339_millis(now);
         database.connection().execute(
             "UPDATE suplex_task_turns SET status = 'completed', result_receipt_id = ?1, terminal_observation = ?2, native_turn_id = ?3, completed_at = ?4, updated_at = ?4 WHERE id = ?5",
-            params![receipt_id, observation, native_turn_id, time, target.turn_id],
+            params![receipt_id, EncodedTurnText(observation), native_turn_id, time, target.turn_id],
         )?;
         let workflow_input = target
             .turn_input
@@ -2039,7 +2043,7 @@ fn idle_wake_deferral(
     )?;
     let recent = statement
         .query_map([session_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((decode_turn_text(row, 0)?, row.get::<_, String>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let streak = recent.iter().take_while(|(prompt, _)| idle(prompt)).count() as u32;
@@ -2142,7 +2146,7 @@ pub fn coalesce_unadmitted_idle_root_turn(
     database.transaction(false, |database| {
         let candidate: Option<(String, String, String)> = database.connection().query_row(
             "SELECT t.task_id, t.session_id, t.prompt_text FROM suplex_task_turns t JOIN suplex_task_sessions s ON s.id = t.session_id WHERE t.id = ?1 AND t.status = 'pending_prompt' AND s.kind = 'root'",
-            [turn_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            [turn_id], |row| Ok((row.get(0)?, row.get(1)?, decode_turn_text(row, 2)?)),
         ).optional()?;
         let Some((task_id, session_id, prompt)) = candidate else { return Ok(false); };
         if !idle(&prompt) { return Ok(false); }
@@ -2150,7 +2154,7 @@ pub fn coalesce_unadmitted_idle_root_turn(
             "SELECT prompt_text FROM suplex_task_turns WHERE task_id = ?1 AND session_id = ?2 AND id <> ?3 AND status = 'pending_prompt'",
         )?;
         let others = statement
-            .query_map(params![task_id, session_id, turn_id], |row| row.get::<_, String>(0))?
+            .query_map(params![task_id, session_id, turn_id], |row| decode_turn_text(row, 0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(statement);
         if !others.iter().any(|other| !idle(other)) { return Ok(false); }
@@ -2184,7 +2188,7 @@ pub fn refresh_pending_root_dependency_context(
                         let hash = sha256_hex(prompt.as_bytes());
                 database.connection().execute(
                     "UPDATE suplex_task_turns SET prompt_text = ?1, prompt_hash = ?2, updated_at = ?3 WHERE id = ?4 AND status = 'pending_prompt'",
-                    params![prompt, hash, rfc3339_millis(now), turn_id],
+                    params![EncodedTurnText(&prompt), hash, rfc3339_millis(now), turn_id],
                 )?;
             }
         }
@@ -2504,7 +2508,7 @@ fn replace_unfinished_delegate(
     let latest = database.connection().query_row(
         "SELECT status, terminal_observation, prompt_text, workflow_input_json FROM suplex_task_turns WHERE session_id = ?1 AND generation = ?2 ORDER BY created_at DESC, id DESC LIMIT 1",
         params![current.id, current.generation],
-        |row| Ok((row.get::<_, TurnStatus>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?)),
+        |row| Ok((row.get::<_, TurnStatus>(0)?, decode_opt_turn_text(row, 1)?, decode_turn_text(row, 2)?, row.get::<_, Option<String>>(3)?)),
     ).optional()?;
     let Some((turn_status, observation, assignment, turn_input)) = latest else {
         return Ok(None);
@@ -2806,11 +2810,11 @@ pub(crate) use super::persistence::new_turn_id;
 
 #[cfg(test)]
 pub use super::persistence::task_control;
+use super::persistence::{EncodedTurnText, decode_opt_turn_text, decode_turn_text, session, turn};
 pub use super::persistence::{
     NewTurn, RootObservationRows, TaskArtifact, cancel_open_turns, insert_pending_turn,
     root_observation_rows, set_turn_author, task_artifact,
 };
-use super::persistence::{session, turn};
 pub use super::replacement::{replace_coordinator, replace_worker, worker_replacement_ready};
 use super::root_prompts::without_current_dependency_status;
 pub use super::root_prompts::{IDLE_ROOT_PROMPT, with_current_dependency_status};

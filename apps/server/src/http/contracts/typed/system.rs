@@ -228,6 +228,10 @@ pub struct EnvironmentSettingsResponse {
     /// archived. 0 turns automatic archiving off.
     #[ts(type = "number")]
     pub auto_archive_after_days: i64,
+    /// Days after a task is archived that its runtime directories are pruned
+    /// and its usage rows are rolled up. 0 turns retention sweeping off.
+    #[ts(type = "number")]
+    pub archive_retention_days: i64,
     pub update_channel: UpdateChannel,
 }
 
@@ -245,6 +249,7 @@ impl From<EnvironmentSettings> for EnvironmentSettingsResponse {
             host_terminal_enabled: settings.host_terminal_enabled,
             telemetry_enabled: settings.telemetry_enabled,
             auto_archive_after_days: settings.auto_archive_after_days,
+            archive_retention_days: settings.archive_retention_days,
             update_channel: settings.update_channel,
         }
     }
@@ -260,6 +265,7 @@ pub struct EnvironmentPatch {
     pub host_terminal_enabled: Option<bool>,
     pub telemetry_enabled: Option<bool>,
     pub auto_archive_after_days: Option<i64>,
+    pub archive_retention_days: Option<i64>,
     pub update_channel: Option<UpdateChannel>,
 }
 
@@ -272,6 +278,7 @@ impl Contract for EnvironmentPatch {
             .opt("hostTerminalEnabled", flag)
             .opt("telemetryEnabled", flag)
             .opt("autoArchiveAfterDays", int(0.0, f64::MAX))
+            .opt("archiveRetentionDays", int(0.0, f64::MAX))
             .opt("updateChannel", choice::<UpdateChannel>);
         if fields.refinable()
             && [
@@ -281,6 +288,7 @@ impl Contract for EnvironmentPatch {
                 "hostTerminalEnabled",
                 "telemetryEnabled",
                 "autoArchiveAfterDays",
+                "archiveRetentionDays",
                 "updateChannel",
             ]
             .iter()

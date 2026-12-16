@@ -16,7 +16,7 @@ use rusqlite::{OptionalExtension, params};
 use crate::{
     coordination::{
         dispatch_notice::{self, DispatchAgent, DispatchNotice, DispatchNoticeKind},
-        persistence::new_turn_id,
+        persistence::{EncodedTurnText, new_turn_id},
         root_session_store::{self, NewTurn, RootObservationRows},
     },
     platform::database::{DatabaseResult, SuplexDatabase},
@@ -490,7 +490,7 @@ pub fn handle_rate_limit(
         if let Some(obs) = terminal_observation_json {
             let completed = database.connection().execute(
                 "UPDATE suplex_task_turns SET status = 'completed', terminal_observation = ?1, completed_at = ?2, updated_at = ?2 WHERE id = ?3 AND status IN ('pending_prompt','prompted','unknown')",
-                params![obs, time, turn.id],
+                params![EncodedTurnText(obs), time, turn.id],
             )?;
             if completed != 1 {
                 return Ok(RateLimitOutcome::Superseded);

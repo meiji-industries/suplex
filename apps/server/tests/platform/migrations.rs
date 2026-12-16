@@ -646,4 +646,45 @@ mod migration_regressions {
             );
         }
     }
+
+    #[test]
+    fn archive_retention_migration_adds_setting_column_swept_marker_and_partial_index() {
+        let mut db = memory_database();
+        db.apply_migrations(MIGRATIONS).unwrap();
+        let days: i64 = db
+            .connection
+            .query_row(
+                "SELECT archive_retention_days FROM suplex_environment_settings WHERE id = 'host'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(days, 30);
+        assert!(
+            db.connection
+                .execute(
+                    "UPDATE suplex_environment_settings SET archive_retention_days = -1",
+                    []
+                )
+                .is_err()
+        );
+        let has_swept_col: bool = db
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('suplex_tasks') WHERE name = 'retention_swept_at')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(has_swept_col);
+        let index_sql: String = db
+            .connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'suplex_tasks_archived_at_idx'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(index_sql.contains("archived_at IS NOT NULL"), "{index_sql}");
+    }
 }

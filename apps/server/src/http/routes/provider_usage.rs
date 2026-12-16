@@ -18,6 +18,7 @@ use crate::{
         access::{authorize, with_cookies},
         error::ApiError,
     },
+    platform::experiments::{self, Experiment},
     profiles::{provider_instances, provider_usage},
 };
 
@@ -30,40 +31,36 @@ pub fn router() -> Router<AppState> {
 }
 
 async fn read_usage(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let (_, cookies) = match authorize(&state, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
-    };
-    let instances = match state.with_database(|database| provider_instances::list_all(database)) {
-        Ok(instances) => instances,
-        Err(error) => return with_cookies(ApiError::response(error), cookies),
-    };
-    let body = provider_usage::build_response(&provider_usage::HOST, &instances, Utc::now());
-    let mut response = Json(body).into_response();
-    response.headers_mut().insert(
-        CACHE_CONTROL,
-        "private, no-store".parse().expect("cache header"),
-    );
-    with_cookies(response, cookies)
+    usage(state, headers, false).await
 }
 
 async fn refresh_usage(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    usage(state, headers, true).await
+}
+
+async fn usage(state: AppState, headers: HeaderMap, refresh: bool) -> Response {
     let (_, cookies) = match authorize(&state, &headers) {
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let (instances, keys) = match state.with_database(|database| {
+    let (instances, enabled) = match state.with_database(|database| {
         let instances = provider_instances::list_all(database)?;
-        let keys = provider_usage::tracked_keys(database);
-        Ok((instances, keys))
+        Ok((
+            instances,
+            experiments::is_enabled(database, Experiment::Antigravity),
+        ))
     }) {
         Ok(value) => value,
         Err(error) => return with_cookies(ApiError::response(error), cookies),
     };
-    provider_usage::HOST
-        .refresh_keys(&keys, REFRESH_WAIT_TIMEOUT)
-        .await;
-    let body = provider_usage::build_response(&provider_usage::HOST, &instances, Utc::now());
+    if refresh {
+        let keys = provider_usage::tracked_keys(&instances, enabled);
+        provider_usage::HOST
+            .refresh_keys(&keys, REFRESH_WAIT_TIMEOUT)
+            .await;
+    }
+    let body =
+        provider_usage::build_response(&provider_usage::HOST, &instances, enabled, Utc::now());
     let mut response = Json(body).into_response();
     response.headers_mut().insert(
         CACHE_CONTROL,

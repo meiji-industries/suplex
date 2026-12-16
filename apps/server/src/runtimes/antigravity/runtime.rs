@@ -79,8 +79,10 @@ pub fn observe(
         // A tool's command can outlive the agent; stop it either way.
         headless::stop_execution(directory, &record.generation)?;
     }
-    (result.state, result.reason) = if transcript::failure(&events).is_some() {
+    (result.state, result.reason) = if transcript::explicit_failure(&events).is_some() {
         (PromptState::Error, "native_error")
+    } else if transcript::permission_rejection_abort(&events).is_some() {
+        (PromptState::Error, "permission_rejected")
     } else if transcript::aborted(&events) {
         (PromptState::Interrupted, "native_turn_aborted")
     } else if completed {
@@ -160,6 +162,9 @@ where
 
 pub fn result_text(directory: &Path, turn_id: &str) -> io::Result<String> {
     let events = read_events(directory, turn_id)?;
+    if let Some(failure) = transcript::permission_rejection_abort(&events) {
+        return Ok(failure);
+    }
     let result = transcript::result_text(&events);
     if !result.is_empty() {
         return Ok(result);
@@ -312,6 +317,23 @@ mod tests {
             result_text(&directory, "msg_1").unwrap(),
             "Antigravity is not signed in."
         );
+        let denied_turn = format!(
+            "{header}\n{{\"type\":\"update\",\"update\":{{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_deny\",\"kind\":\"execute\",\"title\":\"Run cargo test\",\"status\":\"pending\",\"rawInput\":{{\"CommandLine\":\"cargo test\"}}}}}}\n{{\"type\":\"permission\",\"toolCallId\":\"call_deny\",\"kind\":\"execute\",\"title\":\"Run cargo test\",\"command\":\"cargo test\",\"outcome\":\"reject_once\"}}\n{{\"type\":\"prompt_result\",\"stopReason\":\"end_turn\"}}\n",
+        );
+        fs::write(
+            headless::turn_file(&directory, "msg_1", "jsonl"),
+            denied_turn,
+        )
+        .unwrap();
+        fs::write(headless::turn_file(&directory, "msg_1", "exit"), "0").unwrap();
+        let denied_observation = observed(&directory);
+        assert_eq!(
+            (denied_observation.state, denied_observation.reason),
+            (PromptState::Error, "permission_rejected")
+        );
+        let denied_text = result_text(&directory, "msg_1").unwrap();
+        assert!(denied_text.contains("reject_once"), "{denied_text}");
+        assert!(denied_text.contains("cargo test"), "{denied_text}");
         fs::remove_dir_all(directory).unwrap();
     }
 }

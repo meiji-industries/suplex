@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::{
     acp::{self, AcpError, AcpProcess, Client},
-    cli,
+    cli, readonly_shell,
     transcript::Tools,
 };
 
@@ -203,7 +203,8 @@ pub fn now_ms() -> i64 {
 
 /// The permission option to choose for a request, by the role's policy.
 /// A Worker may do anything the agent asks; a Coordinator or Advisor only
-/// reads, and calls its bridge and its granted project MCP tools.
+/// reads, runs strictly allowlisted read-only shell inspection commands, and
+/// calls its bridge and its granted project MCP tools.
 pub fn permission_choice(role: Role, grants: &[String], params: &Value) -> Value {
     let call = &params["toolCall"];
     let options = params["options"].as_array().cloned().unwrap_or_default();
@@ -227,7 +228,10 @@ pub fn permission_choice(role: Role, grants: &[String], params: &Value) -> Value
     let allowed = match role {
         Role::Worker => true,
         Role::Root | Role::Advisor => {
-            read_only_kind(call["kind"].as_str()) || mcp_allowed(role, grants, call)
+            read_only_kind(call["kind"].as_str())
+                || mcp_allowed(role, grants, call)
+                || (call["kind"].as_str() == Some("execute")
+                    && readonly_shell::is_allowed_execute_call(call))
         }
     };
     let chosen = if allowed {
@@ -384,13 +388,17 @@ impl<W: Write> Client for TurnClient<'_, W> {
                         update
                     });
                 }
-                self.emit(json!({
+                let mut event = json!({
                     "type": "permission",
                     "toolCallId": call["toolCallId"],
                     "kind": call["kind"],
                     "title": call["title"],
                     "outcome": chosen,
-                }));
+                });
+                if let Some(command) = readonly_shell::command_display(call) {
+                    event["command"] = json!(command);
+                }
+                self.emit(event);
                 Ok(choice)
             }
             _ => Err((-32601, format!("Suplex does not offer {method}"))),

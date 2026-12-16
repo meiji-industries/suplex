@@ -393,7 +393,7 @@ pub fn validate_report(
 
 pub type AdvisorReportOutcome = Result<Value, String>;
 
-const SUBMIT_REPORT_TOOL_NAMES: [&str; 3] = [
+pub(crate) const SUBMIT_REPORT_TOOL_NAMES: [&str; 3] = [
     "submit_report",
     "suplex_advisor_submit_report",
     "mcp__suplex_advisor__submit_report",

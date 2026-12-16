@@ -149,8 +149,10 @@ pub struct CodeExchange<'a> {
 
 pub struct Refresh<'a> {
     pub refresh_token: &'a str,
-    pub client_id: &'a str,
-    pub resource: &'a str,
+    /// Omitted only by a public client; the grant then supplies it.
+    pub client_id: Option<&'a str>,
+    /// RFC 8707 makes `resource` optional on refresh; the grant then supplies it.
+    pub resource: Option<&'a str>,
     pub scope: Option<&'a str>,
 }
 
@@ -687,6 +689,19 @@ impl OAuth {
         Ok(())
     }
 
+    /// A public client may omit `client_id` on refresh; a confidential one must name itself.
+    fn public_client(database: &SuplexDatabase, client_id: &str) -> DatabaseResult<bool> {
+        let method: Option<String> = database
+            .connection()
+            .query_row(
+                "SELECT token_endpoint_auth_method FROM suplex_oauth_clients WHERE id = ?1",
+                [client_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(method.as_deref() == Some("none"))
+    }
+
     fn insert_tokens(
         database: &SuplexDatabase,
         family_id: &str,
@@ -787,6 +802,16 @@ impl OAuth {
                 400,
             ));
         }
+        if input
+            .resource
+            .is_some_and(|resource| resource != self.resource)
+        {
+            return Err(OAuthFailure::boxed(
+                "invalid_target",
+                "Requested resource is not available",
+                400,
+            ));
+        }
         let access_token = crate::shared::ids::random_secret("foa")?;
         let refresh_token = crate::shared::ids::random_secret("for")?;
         let now_iso = rfc3339_millis(now);
@@ -803,11 +828,15 @@ impl OAuth {
             let Some((grant, refresh_id, generation, expires_at, consumed_at, family_id, family_revoked_at)) = row else {
                 return Ok(false);
             };
+            let client_matches = match input.client_id {
+                Some(client_id) => client_id == grant.client_id,
+                None => Self::public_client(database, &grant.client_id)?,
+            };
             if family_revoked_at.is_some()
                 || grant.revoked_at.is_some()
-                || grant.client_id != input.client_id
-                || grant.resource != input.resource
-                || input.resource != self.resource
+                || !client_matches
+                || input.resource.is_some_and(|resource| resource != grant.resource)
+                || grant.resource != self.resource
                 || expired(&expires_at, now)
             {
                 return Ok(false);

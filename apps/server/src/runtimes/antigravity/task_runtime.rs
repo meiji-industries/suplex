@@ -161,7 +161,12 @@ where
             )
         }
         (TaskRole::Worker(_), Some(advisor)) => {
-            let binding = advisor_bridge::write_binding(&directory, advisor, suplex_text)?;
+            let binding = advisor_bridge::write_binding(
+                &directory,
+                advisor,
+                suplex_text,
+                scope.evidence_directory,
+            )?;
             let result = advisor_bridge::advisor_result_path(&directory, turn_id)?;
             (
                 Role::Advisor,

@@ -51,6 +51,7 @@ pub struct DevinScope<'a> {
     pub worktree: &'a Path,
     pub role: DevinRole<'a>,
     pub model: &'a str,
+    pub evidence_directory: Option<&'a Path>,
     pub executable: Option<&'a Path>,
     pub project_environment: &'a HashMap<String, String>,
     pub excluded_environment_keys: &'a [String],
@@ -225,7 +226,12 @@ fn bridge(
             )
         }
         DevinRole::Advisor(role) => {
-            let binding = advisor_bridge::write_binding(runtime_directory, role, &suplex)?;
+            let binding = advisor_bridge::write_binding(
+                runtime_directory,
+                role,
+                &suplex,
+                scope.evidence_directory,
+            )?;
             (
                 ADVISOR_BINDING_ENV,
                 ADVISOR_TOKEN_ENV,
@@ -562,6 +568,7 @@ pub(super) mod tests {
                 worktree: &self.worktree,
                 role,
                 model: "swe",
+                evidence_directory: None,
                 executable: Some(&self.executable),
                 project_environment: &self.project,
                 excluded_environment_keys: &[],

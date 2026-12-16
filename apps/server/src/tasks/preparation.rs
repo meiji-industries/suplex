@@ -71,11 +71,29 @@ pub struct TaskSetup {
 static RUNNING_SETUPS: LazyLock<Mutex<HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
-struct RunningSetup(PathBuf);
+pub(crate) struct RunningSetup(PathBuf);
 impl Drop for RunningSetup {
     fn drop(&mut self) {
         RUNNING_SETUPS.lock().expect("setup lock").remove(&self.0);
     }
+}
+
+/// True while this host process is actively running the project setup command
+/// in `directory`.
+pub(crate) fn setup_running(directory: &Path) -> bool {
+    RUNNING_SETUPS
+        .lock()
+        .expect("setup lock")
+        .contains(directory)
+}
+
+#[cfg(test)]
+pub(crate) fn mark_setup_running_for_test(directory: PathBuf) -> RunningSetup {
+    RUNNING_SETUPS
+        .lock()
+        .expect("setup lock")
+        .insert(directory.clone());
+    RunningSetup(directory)
 }
 
 /// Display observations only. Completion is recorded by the setup runner.

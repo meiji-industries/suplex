@@ -9,4 +9,9 @@ export type EnvironmentSettingsResponse = { minFreeDiskGb: number, defaultBudget
  * Days after its last activity that a delivered or cancelled task is
  * archived. 0 turns automatic archiving off.
  */
-autoArchiveAfterDays: number, updateChannel: UpdateChannel, };
+autoArchiveAfterDays: number, 
+/**
+ * Days after a task is archived that its runtime directories are pruned
+ * and its usage rows are rolled up. 0 turns retention sweeping off.
+ */
+archiveRetentionDays: number, updateChannel: UpdateChannel, };

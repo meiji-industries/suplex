@@ -70,6 +70,150 @@ pub fn failure(code: &'static str, summary: impl Into<String>) -> GithubFailure 
     }
 }
 
+const ACTIONS_WRITE_DENIAL_TTL: chrono::Duration = chrono::Duration::minutes(30);
+
+pub(crate) const ACTIONS_WRITE_UNAVAILABLE_SUMMARY: &str = "GitHub denied access to rerun failed CI jobs: the GitHub App or credential lacks Actions write permission (Actions: Read & Write / actions: write). Do not retry CI reruns for this installation and repository. Surface the missing Actions: Read & Write GitHub App permission to the user if CI reruns are necessary.";
+
+pub(crate) fn actions_write_unavailable_failure() -> GithubFailure {
+    failure("authentication-required", ACTIONS_WRITE_UNAVAILABLE_SUMMARY)
+}
+
+fn is_integration_permission_denial(diagnostic: &str) -> bool {
+    diagnostic
+        .to_ascii_lowercase()
+        .contains("resource not accessible by integration")
+}
+
+#[derive(Default)]
+struct ActionsWriteDenials {
+    has_entries: std::sync::atomic::AtomicBool,
+    entries: std::sync::Mutex<std::collections::HashMap<(String, String), DateTime<Utc>>>,
+}
+
+impl ActionsWriteDenials {
+    fn record(&self, identity: &str, repository: &str, now: DateTime<Utc>) {
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("GitHub actions:write denial cache");
+        entries.insert(
+            (identity.to_owned(), repository.to_owned()),
+            now + ACTIONS_WRITE_DENIAL_TTL,
+        );
+        self.has_entries
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn clear(&self, identity: &str, repository: &str) {
+        if !self.has_entries.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("GitHub actions:write denial cache");
+        entries.remove(&(identity.to_owned(), repository.to_owned()));
+        if entries.is_empty() {
+            self.has_entries
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn is_denied(&self, identity: &str, repository: &str, now: DateTime<Utc>) -> bool {
+        if !self.has_entries.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("GitHub actions:write denial cache");
+        let key = (identity.to_owned(), repository.to_owned());
+        match entries.get(&key).copied() {
+            Some(expires_at) if expires_at > now => true,
+            Some(_) => {
+                entries.remove(&key);
+                if entries.is_empty() {
+                    self.has_entries
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn has_active_for_repository(&self, repository: &str, now: DateTime<Utc>) -> bool {
+        if !self.has_entries.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("GitHub actions:write denial cache");
+        entries.retain(|_, expires_at| *expires_at > now);
+        if entries.is_empty() {
+            self.has_entries
+                .store(false, std::sync::atomic::Ordering::Release);
+            return false;
+        }
+        entries.keys().any(|(_, cached)| cached == repository)
+    }
+
+    fn invalidate_all(&self) {
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("GitHub actions:write denial cache");
+        entries.clear();
+        self.has_entries
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    fn invalidate_matching<F>(&self, mut remove: F)
+    where
+        F: FnMut(&str, &str) -> bool,
+    {
+        if !self.has_entries.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("GitHub actions:write denial cache");
+        entries.retain(|(identity, repository), _| !remove(identity, repository));
+        if entries.is_empty() {
+            self.has_entries
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+static ACTIONS_WRITE_DENIALS: LazyLock<ActionsWriteDenials> =
+    LazyLock::new(ActionsWriteDenials::default);
+
+pub(crate) fn invalidate_actions_write_denials() {
+    ACTIONS_WRITE_DENIALS.invalidate_all();
+}
+
+pub(crate) fn invalidate_actions_write_denials_for_app(identity: &str, organization: &str) {
+    let prefix = format!("{}/", organization.to_ascii_lowercase());
+    ACTIONS_WRITE_DENIALS.invalidate_matching(|cached_identity, repository| {
+        cached_identity == identity || repository.starts_with(&prefix)
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn invalidate_actions_write_denials_for_identity(identity: &str) {
+    ACTIONS_WRITE_DENIALS.invalidate_matching(|cached_identity, _| cached_identity == identity);
+}
+
+pub(crate) fn has_cached_actions_write_denial_for_repository(repository: &str) -> bool {
+    let Ok(repository) = normalize_repository(repository) else {
+        return false;
+    };
+    ACTIONS_WRITE_DENIALS.has_active_for_repository(&repository, Utc::now())
+}
+
 fn redact_summary(summary: &str) -> String {
     let line = summary.lines().next().unwrap_or_default();
     let line = line.chars().take(200).collect::<String>();
@@ -1641,29 +1785,111 @@ impl Github {
         )
     }
 
+    pub(crate) async fn actions_write_unavailable(&self, repository: &str) -> Option<&'static str> {
+        self.actions_write_unavailable_at(repository, Utc::now())
+            .await
+    }
+
+    async fn actions_write_unavailable_at(
+        &self,
+        repository: &str,
+        now: DateTime<Utc>,
+    ) -> Option<&'static str> {
+        let repository = normalize_repository(repository).ok()?;
+        if !ACTIONS_WRITE_DENIALS.has_active_for_repository(&repository, now) {
+            return None;
+        }
+        let app = self.app_access(&repository).await.ok().flatten();
+        let identity = app.as_ref().unwrap_or(&self.access).request_identity();
+        ACTIONS_WRITE_DENIALS
+            .is_denied(identity, &repository, now)
+            .then_some(ACTIONS_WRITE_UNAVAILABLE_SUMMARY)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn effective_request_identity(
+        &self,
+        repository: &str,
+    ) -> GithubResult<String> {
+        let repository = normalize_repository(repository)?;
+        let app = self.app_access(&repository).await?;
+        Ok(app
+            .as_ref()
+            .unwrap_or(&self.access)
+            .request_identity()
+            .to_owned())
+    }
+
     pub(crate) async fn rerun_failed_jobs(
         &self,
         repository: &str,
         run_id: u64,
     ) -> GithubResult<()> {
+        self.rerun_failed_jobs_at(repository, run_id, Utc::now())
+            .await
+    }
+
+    async fn rerun_failed_jobs_at(
+        &self,
+        repository: &str,
+        run_id: u64,
+        now: DateTime<Utc>,
+    ) -> GithubResult<()> {
+        let repository = normalize_repository(repository)?;
+        let app = self.app_access(&repository).await?;
+        let identity = app
+            .as_ref()
+            .unwrap_or(&self.access)
+            .request_identity()
+            .to_owned();
+        if ACTIONS_WRITE_DENIALS.is_denied(&identity, &repository, now) {
+            return Err(actions_write_unavailable_failure());
+        }
         let path = repo_route(
-            repository,
+            &repository,
             &["actions", "runs", &run_id.to_string(), "rerun-failed-jobs"],
         );
-        self.response_body(
-            "POST",
-            &path,
-            None,
-            "rerun failed CI jobs",
-        )
-        .await
-        .map_err(|mut error| {
-            if error.code == "authentication-required" {
-                error.summary.push_str(". CI reruns need Actions write permission, or repo scope for a classic/OAuth token.");
+        let scoped = app.map(Self::new);
+        let client = scoped.as_ref().unwrap_or(self);
+        match client
+            .api(
+                "POST",
+                &path,
+                None,
+                "rerun failed CI jobs",
+                StatusHandling {
+                    accepted: &[403],
+                    ..StatusHandling::default()
+                },
+            )
+            .await
+        {
+            Ok(Api::Json(_)) => {
+                ACTIONS_WRITE_DENIALS.clear(&identity, &repository);
+                Ok(())
             }
-            error
-        })?;
-        Ok(())
+            Ok(Api::Accepted { message }) => {
+                if is_integration_permission_denial(&message) {
+                    ACTIONS_WRITE_DENIALS.record(&identity, &repository, now);
+                    return Err(actions_write_unavailable_failure());
+                }
+                Err(failure(
+                    "authentication-required",
+                    format!(
+                        "GitHub denied access to this repository or token permission: {message}. CI reruns need Actions write permission, or repo scope for a classic/OAuth token."
+                    ),
+                ))
+            }
+            Ok(Api::NotFound) => Err(failure("provider-unavailable", "rerun failed CI jobs")),
+            Err(mut error) => {
+                if error.code == "authentication-required" {
+                    error.summary.push_str(
+                        ". CI reruns need Actions write permission, or repo scope for a classic/OAuth token.",
+                    );
+                }
+                Err(error)
+            }
+        }
     }
 
     pub async fn get_pull_request(
@@ -2547,6 +2773,11 @@ fn push_failure(message: &str) -> GithubFailure {
 pub(crate) mod tests {
     use super::*;
 
+    pub(crate) fn record_actions_write_denial_for_test(identity: &str, repository: &str) {
+        let repository = normalize_repository(repository).unwrap();
+        ACTIONS_WRITE_DENIALS.record(identity, &repository, Utc::now());
+    }
+
     #[test]
     fn a_missing_workflow_scope_is_an_authentication_failure_with_a_fix() {
         let rejected = "refusing to allow an OAuth App to create or update workflow \
@@ -3422,5 +3653,262 @@ pub(crate) mod tests {
         assert!(!observation.has_merge_conflicts());
         observation.state = Some("closed".into());
         assert!(!observation.has_merge_conflicts());
+    }
+
+    #[test]
+    fn actions_write_denial_cache_respects_ttl_scoping_clear_and_invalidation() {
+        let cache = ActionsWriteDenials::default();
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+
+        assert!(!cache.has_active_for_repository("owner/repo", now));
+        assert!(!cache.is_denied("cred-a", "owner/repo", now));
+
+        cache.record("cred-a", "owner/repo", now);
+        assert!(cache.has_active_for_repository("owner/repo", now));
+        assert!(cache.is_denied("cred-a", "owner/repo", now));
+        assert!(cache.is_denied(
+            "cred-a",
+            "owner/repo",
+            now + chrono::Duration::minutes(29) + chrono::Duration::seconds(59)
+        ));
+        assert!(!cache.is_denied("cred-b", "owner/repo", now));
+        assert!(!cache.is_denied("cred-a", "owner/other", now));
+        assert!(!cache.has_active_for_repository("owner/other", now));
+
+        // Expires at the 30-minute TTL boundary and cleans up the fast-path flag.
+        let expired = now + chrono::Duration::minutes(30);
+        assert!(!cache.is_denied("cred-a", "owner/repo", expired));
+        assert!(!cache.has_active_for_repository("owner/repo", expired));
+
+        // Explicit clear removes only the matching entry.
+        cache.record("cred-a", "owner/repo", now);
+        cache.record("cred-b", "owner/repo", now);
+        cache.clear("cred-a", "owner/repo");
+        assert!(!cache.is_denied("cred-a", "owner/repo", now));
+        assert!(cache.is_denied("cred-b", "owner/repo", now));
+
+        // Full invalidation clears every entry immediately.
+        cache.invalidate_all();
+        assert!(!cache.is_denied("cred-b", "owner/repo", now));
+        assert!(!cache.has_active_for_repository("owner/repo", now));
+    }
+
+    #[tokio::test]
+    async fn rerun_failed_jobs_caches_integration_403_per_credential_and_repository_with_ttl() {
+        use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let deny = Arc::new(AtomicBool::new(true));
+        let handler = |calls: Arc<AtomicUsize>, deny: Arc<AtomicBool>| {
+            move || {
+                let calls = calls.clone();
+                let deny = deny.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    if deny.load(Ordering::SeqCst) {
+                        (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({"message": "Resource not accessible by integration"})),
+                        )
+                            .into_response()
+                    } else {
+                        StatusCode::CREATED.into_response()
+                    }
+                }
+            }
+        };
+        let app = Router::new()
+            .route(
+                "/repos/owner/repo/actions/runs/42/rerun-failed-jobs",
+                post(handler(calls.clone(), deny.clone())),
+            )
+            .route(
+                "/repos/owner/other/actions/runs/42/rerun-failed-jobs",
+                post(handler(calls.clone(), deny.clone())),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let t0 = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let github_a = Github::new(Access::for_api(&origin, Some("token-a".into())).unwrap());
+        let github_b = Github::new(Access::for_api(&origin, Some("token-b".into())).unwrap());
+
+        // First 403 hits GitHub, caches denial, and returns clear non-retryable Coordinator guidance.
+        let first = github_a
+            .rerun_failed_jobs_at("Owner/Repo", 42, t0)
+            .await
+            .unwrap_err();
+        assert_eq!(first.code, "authentication-required");
+        assert!(first.summary.contains("GitHub denied access"));
+        assert!(first.summary.contains("Actions write permission"));
+        assert!(first.summary.contains("Actions: Read & Write"));
+        assert!(first.summary.contains("actions: write"));
+        assert!(first.summary.contains("Do not retry CI reruns"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            github_a
+                .actions_write_unavailable_at("owner/repo", t0)
+                .await
+                .is_some()
+        );
+
+        // Second call within 30m TTL short-circuits with zero additional outbound requests.
+        let second = github_a
+            .rerun_failed_jobs_at("owner/repo", 42, t0 + chrono::Duration::minutes(15))
+            .await
+            .unwrap_err();
+        assert_eq!(second, first);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Different repository and different credential are isolated and still reach GitHub.
+        assert!(
+            github_a
+                .actions_write_unavailable_at("owner/other", t0)
+                .await
+                .is_none()
+        );
+        assert!(
+            github_b
+                .actions_write_unavailable_at("owner/repo", t0)
+                .await
+                .is_none()
+        );
+        deny.store(false, Ordering::SeqCst);
+        github_a
+            .rerun_failed_jobs_at("owner/other", 42, t0)
+            .await
+            .unwrap();
+        github_b
+            .rerun_failed_jobs_at("owner/repo", 42, t0)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // After 30m TTL expiry, a fresh attempt reaches GitHub and clears stale state on success.
+        let after_ttl = t0 + chrono::Duration::minutes(30);
+        assert!(
+            github_a
+                .actions_write_unavailable_at("owner/repo", after_ttl)
+                .await
+                .is_none()
+        );
+        github_a
+            .rerun_failed_jobs_at("owner/repo", 42, after_ttl)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        // Record denial again and verify identity invalidation clears it immediately.
+        deny.store(true, Ordering::SeqCst);
+        assert!(
+            github_a
+                .rerun_failed_jobs_at("owner/repo", 42, after_ttl)
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert!(
+            github_a
+                .actions_write_unavailable_at("owner/repo", after_ttl)
+                .await
+                .is_some()
+        );
+        let identity_a = github_a
+            .effective_request_identity("owner/repo")
+            .await
+            .unwrap();
+        invalidate_actions_write_denials_for_identity(&identity_a);
+        assert!(
+            github_a
+                .actions_write_unavailable_at("owner/repo", after_ttl)
+                .await
+                .is_none()
+        );
+        deny.store(false, Ordering::SeqCst);
+        github_a
+            .rerun_failed_jobs_at("owner/repo", 42, after_ttl)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rerun_failed_jobs_does_not_cache_rate_limit_or_unrelated_403_responses() {
+        use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let app = Router::new()
+            .route(
+                "/repos/owner/other-403/actions/runs/42/rerun-failed-jobs",
+                post(move || {
+                    let counted = counted.clone();
+                    async move {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({"message": "Must have admin rights to Repository."})),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/repos/owner/rate-limit/actions/runs/42/rerun-failed-jobs",
+                post(|| async {
+                    (
+                        StatusCode::FORBIDDEN,
+                        [("x-ratelimit-remaining", "0")],
+                        Json(json!({"message": "API rate limit exceeded"})),
+                    )
+                        .into_response()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let github = Github::new(Access::for_api(&origin, Some("token-other".into())).unwrap());
+        let first = github
+            .rerun_failed_jobs("owner/other-403", 42)
+            .await
+            .unwrap_err();
+        assert_eq!(first.code, "authentication-required");
+        assert!(
+            github
+                .actions_write_unavailable("owner/other-403")
+                .await
+                .is_none()
+        );
+        let _ = github
+            .rerun_failed_jobs("owner/other-403", 42)
+            .await
+            .unwrap_err();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let limited = github
+            .rerun_failed_jobs("owner/rate-limit", 42)
+            .await
+            .unwrap_err();
+        assert_eq!(limited.code, "provider-rate-limited");
+        assert!(
+            github
+                .actions_write_unavailable("owner/rate-limit")
+                .await
+                .is_none()
+        );
+
+        server.abort();
     }
 }

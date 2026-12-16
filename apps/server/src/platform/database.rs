@@ -101,7 +101,19 @@ impl SuplexDatabase {
         let connection = Connection::open_with_flags(filename, flags)?;
         connection.busy_timeout(Duration::from_millis(5_000))?;
         connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;")?;
-        if mode != OpenMode::ReadOnly {
+        let mut bootstrap_incremental = false;
+        if mode == OpenMode::Migrate {
+            // Enable incremental auto-vacuum only on brand-new empty databases
+            // (before WAL initialization writes page 1). Existing databases
+            // keep their mode and reuse freed pages without a blocking VACUUM.
+            let page_count: i64 =
+                connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+            if page_count == 0 {
+                connection.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+                bootstrap_incremental = true;
+            }
+        }
+        if mode != OpenMode::ReadOnly && !bootstrap_incremental {
             connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
         }
         let mut database = Self {
@@ -113,6 +125,17 @@ impl SuplexDatabase {
         if mode == OpenMode::Migrate {
             database.preflight_repository_identities()?;
             database.apply_migrations(MIGRATIONS)?;
+            if bootstrap_incremental {
+                // Switch a brand-new incremental auto-vacuum database to WAL
+                // after the initial migration batch commits directly to the
+                // database file; bootstrapping 190+ migrations with table
+                // rebuilds in one WAL transaction under incremental auto-vacuum
+                // leaves un-flushed freed pages below nPage, which trips
+                // SQLite's walCheckpoint frame-count sanity check.
+                database
+                    .connection
+                    .execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
+            }
         }
         Ok(database)
     }
@@ -123,6 +146,34 @@ impl SuplexDatabase {
     }
     pub fn connection(&self) -> &Connection {
         &self.connection
+    }
+
+    /// Reclaim up to `pages` free pages when `auto_vacuum = INCREMENTAL` (2).
+    /// Returns `true` when incremental vacuum ran, `false` otherwise.
+    pub fn incremental_vacuum(&self, pages: u32) -> DatabaseResult<bool> {
+        let mode: i64 = self
+            .connection
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+        if mode != 2 {
+            return Ok(false);
+        }
+        self.connection
+            .execute_batch(&format!("PRAGMA incremental_vacuum({pages});"))?;
+        Ok(true)
+    }
+
+    /// Run a non-blocking passive WAL checkpoint.
+    pub fn wal_checkpoint_passive(&self) -> DatabaseResult<()> {
+        let _ = self
+            .connection
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?;
+        Ok(())
     }
 
     fn run_transaction(
@@ -927,6 +978,81 @@ mod tests {
         }
         drop(target);
         let _ = fs::remove_file(to_rust);
+    }
+
+    #[test]
+    fn fresh_database_uses_incremental_auto_vacuum_and_reclaims_freed_pages() {
+        let fresh_path = temporary_database();
+        let db = SuplexDatabase::open(&fresh_path, OpenMode::Migrate).unwrap();
+        let auto_vacuum: i64 = db
+            .connection()
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(auto_vacuum, 2);
+
+        // Create and delete bulk data so pages enter the freelist, then reclaim them.
+        db.connection()
+            .execute_batch("CREATE TABLE vacuum_probe (id INTEGER PRIMARY KEY, payload TEXT);")
+            .unwrap();
+        let big = "x".repeat(40_000);
+        for index in 0..30 {
+            db.connection()
+                .execute(
+                    "INSERT INTO vacuum_probe (id, payload) VALUES (?1, ?2)",
+                    params![index, &big],
+                )
+                .unwrap();
+        }
+        let pages_full: i64 = db
+            .connection()
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        db.connection()
+            .execute("DELETE FROM vacuum_probe", [])
+            .unwrap();
+        let freelist_before: i64 = db
+            .connection()
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+            .unwrap();
+        assert!(freelist_before > 0);
+
+        assert!(db.incremental_vacuum(500).unwrap());
+        db.wal_checkpoint_passive().unwrap();
+
+        let pages_after: i64 = db
+            .connection()
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        let freelist_after: i64 = db
+            .connection()
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+            .unwrap();
+        assert!(pages_after < pages_full);
+        assert!(freelist_after < freelist_before);
+        drop(db);
+        let _ = fs::remove_file(&fresh_path);
+        let _ = fs::remove_file(fresh_path.with_extension("sqlite-wal"));
+        let _ = fs::remove_file(fresh_path.with_extension("sqlite-shm"));
+
+        // An existing auto_vacuum = NONE database is never silently full-VACUUMed.
+        let legacy_path = temporary_database();
+        {
+            let raw = Connection::open(&legacy_path).unwrap();
+            raw.execute_batch("PRAGMA auto_vacuum = NONE; CREATE TABLE legacy_probe (x INTEGER);")
+                .unwrap();
+        }
+        let legacy = SuplexDatabase::open(&legacy_path, OpenMode::Migrate).unwrap();
+        let legacy_mode: i64 = legacy
+            .connection()
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(legacy_mode, 0);
+        assert!(!legacy.incremental_vacuum(500).unwrap());
+        legacy.wal_checkpoint_passive().unwrap();
+        drop(legacy);
+        let _ = fs::remove_file(&legacy_path);
+        let _ = fs::remove_file(legacy_path.with_extension("sqlite-wal"));
+        let _ = fs::remove_file(legacy_path.with_extension("sqlite-shm"));
     }
 }
 

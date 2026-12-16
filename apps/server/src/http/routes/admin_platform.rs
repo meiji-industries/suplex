@@ -391,6 +391,9 @@ async fn update_environment(
                 auto_archive_after_days: patch
                     .auto_archive_after_days
                     .unwrap_or(previous.auto_archive_after_days),
+                archive_retention_days: patch
+                    .archive_retention_days
+                    .unwrap_or(previous.archive_retention_days),
                 update_channel: patch.update_channel.unwrap_or(previous.update_channel),
             },
         )?;
@@ -411,6 +414,8 @@ async fn update_environment(
                 "telemetryEnabled": updated.telemetry_enabled.to_string(),
                 "previousAutoArchiveAfterDays": previous.auto_archive_after_days.to_string(),
                 "autoArchiveAfterDays": updated.auto_archive_after_days.to_string(),
+                "previousArchiveRetentionDays": previous.archive_retention_days.to_string(),
+                "archiveRetentionDays": updated.archive_retention_days.to_string(),
                 "previousUpdateChannel": previous.update_channel.as_str(),
                 "updateChannel": updated.update_channel.as_str(),
             }),

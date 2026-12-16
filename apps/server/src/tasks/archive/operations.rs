@@ -258,7 +258,7 @@ pub fn unarchive_task(
         }
         let now = now_millis_rfc3339();
         database.connection().execute(
-            "UPDATE suplex_tasks SET archived_at = NULL, updated_at = ?1 WHERE id = ?2",
+            "UPDATE suplex_tasks SET archived_at = NULL, retention_swept_at = NULL, updated_at = ?1 WHERE id = ?2",
             params![now, task_id],
         )?;
         repository::task_by_id(database, task_id)?.ok_or_else(|| failure("Not found", 404))
@@ -483,7 +483,7 @@ pub async fn backlog_local_task(
             params![intent.to_string(), task_id],
         )?;
         database.connection().execute(
-            "UPDATE suplex_tasks SET configuration_json = ?1, archived_at = NULL, updated_at = ?2 WHERE id = ?3",
+            "UPDATE suplex_tasks SET configuration_json = ?1, archived_at = NULL, retention_swept_at = NULL, updated_at = ?2 WHERE id = ?3",
             params![configuration.to_string(), time, task_id],
         )?;
         repository::assert_task_pull_requests_available(database, task_id)?;

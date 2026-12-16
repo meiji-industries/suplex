@@ -44,6 +44,7 @@ struct Fake {
     pull_commits: Value,
     rules_forbidden: bool,
     workflow_run: Value,
+    workflow_run_calls: usize,
     rerun_calls: usize,
     rerun_denied: bool,
     cancel_on_run: Option<(PathBuf, String)>,
@@ -231,7 +232,8 @@ async fn graphql(State(fake): State<Shared>, Json(body): Json<Value>) -> Respons
 
 async fn workflow_run(State(fake): State<Shared>) -> Json<Value> {
     let (run, cancel) = {
-        let fake = fake.lock().unwrap();
+        let mut fake = fake.lock().unwrap();
+        fake.workflow_run_calls += 1;
         (fake.workflow_run.clone(), fake.cancel_on_run.clone())
     };
     if let Some((path, task_id)) = cancel {
@@ -2010,17 +2012,179 @@ async fn ci_rerun_uses_live_pull_and_run_not_local_receipts() {
     assert!(error.to_string().contains("GitHub denied access"));
     assert_eq!(fake.lock().unwrap().rerun_calls, before + 1);
     assert!(error.to_string().contains("Actions write permission"));
+    assert!(error.to_string().contains("Do not retry CI reruns"));
+    // A second rerun call within TTL short-circuits without outbound workflow-run or rerun calls.
+    let run_calls_before_short_circuit = fake.lock().unwrap().workflow_run_calls;
+    let cached_error = operations
+        .rerun_failed_checks(&fixture.root, &token, 42)
+        .await
+        .unwrap_err();
+    assert_eq!(cached_error.to_string(), error.to_string());
+    assert_eq!(fake.lock().unwrap().rerun_calls, before + 1);
+    assert_eq!(
+        fake.lock().unwrap().workflow_run_calls,
+        run_calls_before_short_circuit
+    );
+    // Clear the cached denial for this credential so cancel_on_run is genuinely exercised.
+    let identity = match operations.for_task(&fixture.task_id).await.unwrap() {
+        crate::integrations::bitbucket::ReleasePort::Github(github) => github
+            .effective_request_identity("owner/repo")
+            .await
+            .unwrap(),
+        crate::integrations::bitbucket::ReleasePort::Bitbucket(_) => unreachable!(),
+    };
+    crate::integrations::github_delivery::invalidate_actions_write_denials_for_identity(&identity);
+    fake.lock().unwrap().rerun_denied = false;
     fake.lock().unwrap().cancel_on_run =
         Some((fixture.database_path.clone(), fixture.task_id.clone()));
+    let cancelled = operations
+        .rerun_failed_checks(&fixture.root, &token, 42)
+        .await
+        .unwrap_err();
     assert!(
-        operations
-            .rerun_failed_checks(&fixture.root, &token, 42)
-            .await
-            .is_err()
+        !cancelled.to_string().contains("Actions: Read & Write"),
+        "cancel_on_run must fail on cancellation, not cached permission denial: {cancelled}"
+    );
+    assert_eq!(
+        control(&fixture).status,
+        crate::tasks::control::TaskStatus::Cancelled
+    );
+    assert_eq!(
+        fake.lock().unwrap().workflow_run_calls,
+        run_calls_before_short_circuit + 1
     );
     assert_eq!(fake.lock().unwrap().rerun_calls, before + 1);
     drop(db);
     std::fs::remove_dir_all(&fixture.base).unwrap();
+}
+
+#[tokio::test]
+async fn actions_write_unavailability_propagates_to_observe_and_observe_checks() {
+    let case = open_pull_for("merged").await;
+    let task = control(&case.fixture);
+    let head = task.worktree.as_ref().unwrap().head_sha.clone();
+    let branch = task.delivery_intent.head_branch.as_str();
+    case.fake.lock().unwrap().workflow_run = json!({
+        "id": 42,
+        "head_sha": head,
+        "head_branch": branch,
+        "status": "completed",
+        "conclusion": "failure",
+        "repository": {"full_name": "owner/repo"},
+        "head_repository": {"full_name": "owner/repo"},
+        "pull_requests": [],
+    });
+    case.fake.lock().unwrap().rerun_denied = true;
+
+    // Before any denial is observed, observe_for_root and observe_checks omit ciRerunAvailable.
+    let (_, github_before) = case.operations.observe_for_root(&task).await.unwrap();
+    assert_eq!(github_before, json!({"available": true}));
+    let checks_before = case
+        .operations
+        .execute(
+            &case.fixture.root,
+            None,
+            &DeliveryRequest {
+                operation: DeliveryOperation::ObserveChecks,
+                expected_head: None,
+                review: None,
+                pull_request_title: None,
+                pull_request_body: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(checks_before.get("ciRerunAvailable").is_none());
+
+    // Triggering a 403 integration denial records actions:write unavailability.
+    let mut db = SuplexDatabase::open(&case.fixture.database_path, OpenMode::ReadWrite).unwrap();
+    let token = root_session_store::claim_tool_owner(&mut db, &case.fixture.task_id, Utc::now())
+        .unwrap()
+        .unwrap();
+    drop(db);
+    let denied = case
+        .operations
+        .rerun_failed_checks(&case.fixture.root, &token, 42)
+        .await
+        .unwrap_err();
+    assert!(denied.to_string().contains("Actions: Read & Write"));
+    assert_eq!(case.fake.lock().unwrap().rerun_calls, 1);
+
+    // Both observe_for_root and observe_checks now surface non-retryable CI rerun unavailability.
+    let (_, github_after) = case
+        .operations
+        .observe_for_root(&control(&case.fixture))
+        .await
+        .unwrap();
+    assert_eq!(github_after["available"], true);
+    assert_eq!(github_after["ciRerunAvailable"], false);
+    assert!(
+        github_after["ciRerunUnavailableReason"]
+            .as_str()
+            .unwrap()
+            .contains("Do not retry CI reruns")
+    );
+    let checks_after = case
+        .operations
+        .execute(
+            &case.fixture.root,
+            None,
+            &DeliveryRequest {
+                operation: DeliveryOperation::ObserveChecks,
+                expected_head: None,
+                review: None,
+                pull_request_title: None,
+                pull_request_body: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(checks_after["ciRerunAvailable"], false);
+    assert!(
+        checks_after["ciRerunUnavailableReason"]
+            .as_str()
+            .unwrap()
+            .contains("Actions: Read & Write")
+    );
+
+    // Invalidating the credential clears the propagated capability flag immediately.
+    let identity = match case
+        .operations
+        .for_task(&case.fixture.task_id)
+        .await
+        .unwrap()
+    {
+        crate::integrations::bitbucket::ReleasePort::Github(github) => github
+            .effective_request_identity("owner/repo")
+            .await
+            .unwrap(),
+        crate::integrations::bitbucket::ReleasePort::Bitbucket(_) => unreachable!(),
+    };
+    crate::integrations::github_delivery::invalidate_actions_write_denials_for_identity(&identity);
+    let (_, github_cleared) = case
+        .operations
+        .observe_for_root(&control(&case.fixture))
+        .await
+        .unwrap();
+    assert_eq!(github_cleared, json!({"available": true}));
+    let checks_cleared = case
+        .operations
+        .execute(
+            &case.fixture.root,
+            None,
+            &DeliveryRequest {
+                operation: DeliveryOperation::ObserveChecks,
+                expected_head: None,
+                review: None,
+                pull_request_title: None,
+                pull_request_body: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(checks_cleared.get("ciRerunAvailable").is_none());
+
+    case.cleanup();
 }
 
 /// A pull request the Coordinator reviewed and opened, ready for a merge request.

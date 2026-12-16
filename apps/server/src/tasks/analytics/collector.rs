@@ -159,7 +159,7 @@ pub async fn collect(
 ) -> DatabaseResult<()> {
     let tasks = {
         let mut statement = database.connection().prepare(
-            "SELECT t.id, c.status, CASE WHEN c.human_question IS NOT NULL AND c.human_question <> '' THEN c.human_question_id END, CASE WHEN julianday(t.updated_at) >= julianday(COALESCE(c.updated_at, t.updated_at)) THEN t.updated_at ELSE c.updated_at END, t.archived_at IS NOT NULL FROM suplex_tasks t JOIN suplex_task_controls c ON c.task_id = t.id ORDER BY julianday(CASE WHEN julianday(t.updated_at) >= julianday(COALESCE(c.updated_at, t.updated_at)) THEN t.updated_at ELSE c.updated_at END) DESC, t.id",
+            "SELECT t.id, c.status, CASE WHEN c.human_question IS NOT NULL AND c.human_question <> '' THEN c.human_question_id END, CASE WHEN julianday(t.updated_at) >= julianday(COALESCE(c.updated_at, t.updated_at)) THEN t.updated_at ELSE c.updated_at END, t.archived_at IS NOT NULL, t.retention_swept_at IS NOT NULL FROM suplex_tasks t JOIN suplex_task_controls c ON c.task_id = t.id ORDER BY julianday(CASE WHEN julianday(t.updated_at) >= julianday(COALESCE(c.updated_at, t.updated_at)) THEN t.updated_at ELSE c.updated_at END) DESC, t.id",
         )?;
         statement
             .query_map([], |row| {
@@ -169,11 +169,12 @@ pub async fn collect(
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, bool>(4)?,
+                    row.get::<_, bool>(5)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for (task_id, status, question, updated_at, archived) in tasks {
+    for (task_id, status, question, updated_at, archived, retention_swept) in tasks {
         let pass = async {
             observe(
                 database,
@@ -182,6 +183,9 @@ pub async fn collect(
                 question.as_deref(),
                 &now_millis_rfc3339(),
             )?;
+            if retention_swept {
+                return Ok::<(), Box<dyn Error + Send + Sync>>(());
+            }
             let observations = session_observations(database, &task_id)?;
             let sessions = {
                 let mut statement = database.connection().prepare(
@@ -201,6 +205,14 @@ pub async fn collect(
                     .collect::<rusqlite::Result<Vec<_>>>()?
             };
             for (session, session_updated_at) in sessions {
+                let rolled_up: bool = database.connection().query_row(
+                    "SELECT EXISTS(SELECT 1 FROM suplex_task_usage WHERE task_id = ?1 AND session_id = ?2 AND message_id LIKE 'rollup:%')",
+                    rusqlite::params![&task_id, &session.native_session_id],
+                    |row| row.get(0),
+                )?;
+                if rolled_up {
+                    continue;
+                }
                 let harness = task_harness_registry::session_harness(&session.native_session_id);
                 let previous = observations
                     .iter()

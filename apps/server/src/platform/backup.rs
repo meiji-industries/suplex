@@ -883,5 +883,182 @@ mod tests {
         assert_eq!(health_check(&root, later)["status"], "warning");
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn backup_verify_restore_round_trip_preserves_compressed_turns_and_rolled_up_usage() {
+        use crate::{
+            coordination::persistence::{
+                NewTurn, ZSTD_FRAME_MAGIC, insert_pending_turn, root_observation_rows,
+            },
+            tasks::{
+                analytics::{self, CacheTokens, TaskUsage, Tokens},
+                archive::retention::rollup_task_usage,
+            },
+        };
+
+        let root = root();
+        let backups = service(&root);
+        let now = "2026-06-01T00:00:00.000Z";
+        let mut db = SuplexDatabase::open(&backups.database_path, OpenMode::ReadWrite).unwrap();
+        let conn = db.connection();
+        conn.execute(
+            "INSERT INTO suplex_users (id, display_name, username, role, status, created_at, updated_at, identity_version) VALUES ('u_b', 'User', 'ub', 'admin', 'active', ?1, ?1, 1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO suplex_companies (id, name, status, created_at) VALUES ('co_b', 'Co', 'active', ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO suplex_projects (id, company_id, name, repository_path, worktree_root, base_branch, setup_command, verification_command, root_profile_id, worker_profile_id, created_at, updated_at) VALUES ('pr_b', 'co_b', 'Proj', '/tmp/r', '/tmp/w', 'main', '', '', 'rp', 'wp', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO suplex_tasks (id, company_id, project_id, title, description, configuration_json, idempotency_key, request_hash, creator_user_id, archived_at, created_at, updated_at) VALUES ('task_b', 'co_b', 'pr_b', 'Backup test', '', '{}', 'kb', 'hb', 'u_b', ?1, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        let profile_json = json!({"profileId":"rp","provider":"codex","model":"gpt-6-sol","reasoningLevel":"medium","serviceTier":"default"}).to_string();
+        let intent_json = json!({"repository":"owner/repo","headBranch":"main","baseBranch":"main","baselineSha":"head","pullRequestNumber":null}).to_string();
+        conn.execute(
+            "INSERT INTO suplex_task_controls (task_id, objective, delivery_target, delivery_intent_json, status, root_profile_json, worker_profile_json, created_at, updated_at) VALUES ('task_b', 'Obj', 'local_worktree', ?1, 'delivered', ?2, ?2, ?3, ?3)",
+            params![intent_json, profile_json, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO suplex_task_sessions (id, task_id, kind, generation, is_current, lifecycle, native_session_id, created_at, updated_at) VALUES ('sess_b', 'task_b', 'root', 1, 1, 'stopped', 'codex-backup', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        let big_prompt = "Compressed turn prompt line for backup round-trip.\n".repeat(200);
+        let big_obs = "Compressed turn observation line for backup round-trip.\n".repeat(200);
+        insert_pending_turn(
+            &db,
+            &NewTurn {
+                id: "turn_b",
+                task_id: "task_b",
+                session_id: "sess_b",
+                generation: 1,
+                assignment_hash: None,
+                prompt: &big_prompt,
+                workflow_input: None,
+            },
+            now,
+        )
+        .unwrap();
+        crate::coordination::root_session_store::complete_root_turn(
+            &mut db,
+            "turn_b",
+            &big_obs,
+            None,
+            Utc::now(),
+        )
+        .unwrap();
+        let usage_entries = vec![
+            TaskUsage {
+                session_id: "codex-backup".into(),
+                message_id: "m1".into(),
+                turn_id: "t1".into(),
+                role: "root".into(),
+                provider: "openai".into(),
+                model: "gpt-6".into(),
+                started_at: 1_780_000_000_000.0,
+                completed_at: Some(1_780_000_005_000.0),
+                failed: false,
+                summary: false,
+                steps: 2.0,
+                cost: 1.25,
+                subsidized: false,
+                tokens: Tokens {
+                    input: 100.0,
+                    output: 50.0,
+                    reasoning: 10.0,
+                    cache: CacheTokens {
+                        read: 20.0,
+                        write: 5.0,
+                    },
+                },
+                source: "steps".into(),
+                generation_ms: Some(2500.0),
+                first_response_ms: Some(300.0),
+            },
+            TaskUsage {
+                session_id: "codex-backup".into(),
+                message_id: "m2".into(),
+                turn_id: "t2".into(),
+                role: "root".into(),
+                provider: "openai".into(),
+                model: "gpt-6".into(),
+                started_at: 1_780_000_006_000.0,
+                completed_at: Some(1_780_000_010_000.0),
+                failed: false,
+                summary: false,
+                steps: 1.0,
+                cost: 0.75,
+                subsidized: false,
+                tokens: Tokens {
+                    input: 200.0,
+                    output: 100.0,
+                    reasoning: 0.0,
+                    cache: CacheTokens {
+                        read: 0.0,
+                        write: 0.0,
+                    },
+                },
+                source: "message".into(),
+                generation_ms: Some(2500.0),
+                first_response_ms: Some(500.0),
+            },
+        ];
+        analytics::record(&mut db, "task_b", "sess_b", &usage_entries, now).unwrap();
+        let costs_before = analytics::company_task_costs(&db, "co_b").unwrap();
+        db.transaction(true, |db| {
+            rollup_task_usage(db, "task_b", now)?;
+            Ok(())
+        })
+        .unwrap();
+        let blob: Vec<u8> = db
+            .connection()
+            .query_row(
+                "SELECT prompt_text FROM suplex_task_turns WHERE id = 'turn_b'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(blob.starts_with(&ZSTD_FRAME_MAGIC));
+        drop(db);
+
+        let archive = root.join("out/compressed-backup.tar.gz");
+        backups.create(&archive).unwrap();
+        let verification = backups.verify(&archive).unwrap();
+        assert!(verification.valid, "{:?}", verification.errors);
+
+        let restored_dir = root.join("restored");
+        backups.restore(&archive, &restored_dir).unwrap();
+        let restored_db = SuplexDatabase::open(
+            &restored_dir.join("suplex-backup/app/suplex.sqlite"),
+            OpenMode::ReadOnly,
+        )
+        .unwrap();
+        let restored_rows = root_observation_rows(&restored_db, "task_b").unwrap();
+        assert_eq!(restored_rows.turns[0].prompt_text, big_prompt);
+        assert_eq!(
+            restored_rows.turns[0].terminal_observation.as_deref(),
+            Some(big_obs.as_str())
+        );
+        let costs_after = analytics::company_task_costs(&restored_db, "co_b").unwrap();
+        assert_eq!(
+            serde_json::to_value(costs_before).unwrap(),
+            serde_json::to_value(costs_after).unwrap()
+        );
+        let restored_usage = analytics::read(&restored_db, "task_b").unwrap().usage;
+        assert_eq!(restored_usage.len(), 1);
+        assert!(restored_usage[0].message_id.starts_with("rollup:"));
+        drop(restored_db);
+        fs::remove_dir_all(root).unwrap();
+    }
     include!("../../tests/platform/backup.rs");
 }

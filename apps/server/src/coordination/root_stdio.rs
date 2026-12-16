@@ -500,7 +500,7 @@ fn tool_for_workflow(workflow: Option<Workflow>) -> Tool {
     kinds.push("stop_task");
 
     let mut kind_docs = vec![
-        "Fields per kind. observe: no other fields. rerun_failed_checks: required runId (GitHub Actions workflow run ID). After diagnosing a retryable CI failure, retry failed jobs for the current task pull request. Read GitHub state after an uncertain result before retrying. read_image: required artifactId. read_worker_evidence: required turnId; optional toolId, field (input/output/error), position (head/tail), cursor, maxCharacters (1000..20000).".to_owned(),
+        "Fields per kind. observe: no other fields. rerun_failed_checks: required runId (GitHub Actions workflow run ID). After diagnosing a retryable CI failure, retry failed jobs for the current task pull request. Read GitHub state after an uncertain result before retrying. Do not call or retry rerun_failed_checks when actions: write permission or ciRerunAvailable is reported unavailable; surface the missing Actions: Read & Write GitHub App permission to the user if CI reruns are necessary. read_image: required artifactId. read_worker_evidence: required turnId; optional toolId, field (input/output/error), position (head/tail), cursor, maxCharacters (1000..20000).".to_owned(),
     ];
     if allow_direct {
         kind_docs.push(

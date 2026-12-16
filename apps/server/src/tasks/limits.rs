@@ -688,7 +688,10 @@ pub(crate) fn replace_observed_usage(
             )?;
             if !belongs { return Err(TaskError::internal("Native usage does not match a task session").into()); }
         }
-        database.connection().execute("DELETE FROM suplex_task_usage WHERE task_id = ?1", [task_id])?;
+        database.connection().execute(
+            "DELETE FROM suplex_task_usage WHERE task_id = ?1 AND message_id NOT LIKE 'rollup:%'",
+            [task_id],
+        )?;
         let time = now_millis_rfc3339();
         for (session_id, snapshot) in &snapshots {
             database.connection().execute(

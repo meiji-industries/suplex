@@ -26,6 +26,7 @@ import { useDictation } from "./use-dictation.js";
 import { PhosphorIcon, recordingCaret } from "../../components/app/phosphor-icon.js";
 import { TaskArtifacts } from "./task-artifacts.js";
 import { DispatchNoticeAlert } from "./dispatch-notice.js";
+import { isPendingTaskTurn, isWorkingTaskTurn } from "./task-chat/live-pane-selection.js";
 import { useCompanyContext } from "../../shell/company-context.js";
 const DeveloperDiff = lazy(() => import("../../components/app/developer-diff.js").then(module => ({ default: module.DeveloperDiff })));
 const MAX_TASK_NOTE_LENGTH = 20_000;
@@ -109,7 +110,7 @@ export function TaskWork({ task, activity, onChange, current }: { task: Task; ac
   const summaryQuery = useTaskDiffSummary(task);
   const diffSummary = summaryQuery.isError ? null : summaryQuery.data;
   const checksKey = task.pullRequest ? `${task.pullRequest.number}:${task.pullRequest.state}:${task.pullRequest.headSha}` : null;
-  const pendingTurn = [...activity.turns].reverse().find(turn => (turn.status === "prompted" || turn.status === "pending_prompt") && !turn.result);
+  const pendingTurn = activity.turns.findLast(isPendingTaskTurn);
   const pendingSession = pendingTurn ? activity.sessions.find(session => session.id === pendingTurn.sessionId) : undefined;
   const pendingRole = pendingSession?.label ?? "Coordinator";
   const showConversationPlaceholder = !pendingTurn && !activity.turns.some(turn => turn.assignment || resultText(turn.result) || humanMessage(turn.prompt)?.text);
@@ -128,7 +129,7 @@ export function TaskWork({ task, activity, onChange, current }: { task: Task; ac
         return <div key={turn.id} className="grid min-w-0 gap-5">{turn.assignment ? <WorkerAssignment assignment={turn.assignment} worker={role} profileId={task.rootProfile.profileId} /> : null}{message?.text ? <article className="flex min-w-0 gap-3">{message.agentId ? <EntityAvatar kind="agent" id={message.agentId} name={turn.noteAgentName ?? "Agent"} size="sm" /> : <EntityAvatar kind="user" id={message.user?.id ?? "unknown-user"} name={message.user?.name ?? message.author} {...(message.user?.seed ? { seed: message.user.seed } : {})} size="sm" />}<div className="min-w-0 flex-1 space-y-2"><header className="flex items-center gap-2 text-xs"><span className="font-medium">{message.agentId ? turn.noteAgentName ?? message.author : message.author}</span><span className="text-muted-foreground">{answerLabels[turn.status]}</span></header><Markdown source={message.text} /></div></article> : null}{resultText(turn.result) ? <article className="flex min-w-0 gap-3"><EntityAvatar kind="agent" id={session?.profileId ?? task.rootProfile.profileId} name={role} size="sm" /><div className="min-w-0 flex-1 space-y-2"><header className="flex items-center gap-2 text-xs"><span className="font-medium">{role}</span><span className="text-muted-foreground"><TurnLabel turn={turn} /></span></header><Markdown source={resultText(turn.result)} /></div></article> : null}</div>;
       })}
       {showConversationPlaceholder ? <Empty><EmptyHeader><EmptyMedia variant="icon"><MessageSquare aria-hidden="true" /></EmptyMedia><EmptyTitle>No messages yet</EmptyTitle><EmptyDescription>{conversationHint}</EmptyDescription></EmptyHeader></Empty> : null}
-      {pendingTurn ? <article className="flex min-w-0 gap-3" aria-busy="true" data-task-turn-pending={pendingTurn.status}><EntityAvatar kind="agent" id={pendingSession?.profileId ?? task.rootProfile.profileId} name={pendingRole} size="sm" /><div className="min-w-0 flex-1"><header className="flex items-center gap-2 text-xs"><span className="font-medium">{pendingRole}</span><Spinner /><span className="text-muted-foreground">{pendingTurn.status === "prompted" ? "Working" : turnLabels.pending_prompt}</span></header></div></article> : null}
+      {pendingTurn ? <article className="flex min-w-0 gap-3" aria-busy="true" data-task-turn-pending={pendingTurn.status}><EntityAvatar kind="agent" id={pendingSession?.profileId ?? task.rootProfile.profileId} name={pendingRole} size="sm" /><div className="min-w-0 flex-1"><header className="flex items-center gap-2 text-xs"><span className="font-medium">{pendingRole}</span><Spinner /><span className="text-muted-foreground">{isWorkingTaskTurn(pendingTurn) ? "Working" : turnLabels.pending_prompt}</span></header></div></article> : null}
       {activity.dispatchNotice ? <DispatchNoticeAlert notice={activity.dispatchNotice} /> : null}
       <TaskNoteInput key={`task-note-input-${task.id}`} task={task} onChange={onChange} hideStatusHint={showConversationPlaceholder} />
       <TaskArtifacts task={task} />

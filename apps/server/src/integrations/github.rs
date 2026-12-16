@@ -150,6 +150,7 @@ pub async fn save_device_grant(grant: &super::github_device::Granted) -> AccessR
     if CREDENTIAL_FILE.get().is_some() {
         remove_if_present(&disconnected_path()?)?;
     }
+    super::github_delivery::invalidate_actions_write_denials();
     Ok(())
 }
 
@@ -212,14 +213,16 @@ pub async fn disconnect() -> AccessResult<()> {
         remove_if_present(file)?;
     }
     disable_keychain_interaction()?;
-    match keyring::Entry::new(SUPLEX_SERVICE, SUPLEX_ACCOUNT)?.delete_credential() {
+    let result = match keyring::Entry::new(SUPLEX_SERVICE, SUPLEX_ACCOUNT)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(error) => {
             // The persisted sign-out intent still blocks use of an inaccessible item.
             eprintln!("GitHub disconnected; Keychain item could not be removed: {error}");
             Ok(())
         }
-    }
+    };
+    super::github_delivery::invalidate_actions_write_denials();
+    result
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {
@@ -265,7 +268,9 @@ fn write_own_credential(stored: &StoredCredential) -> AccessResult<()> {
         stored,
         |value| keyring::Entry::new(SUPLEX_SERVICE, SUPLEX_ACCOUNT)?.set_password(value),
         CREDENTIAL_FILE.get().map(PathBuf::as_path),
-    )
+    )?;
+    super::github_delivery::invalidate_actions_write_denials();
+    Ok(())
 }
 
 /// Save in the Keychain, or in the installation file when the Keychain refuses

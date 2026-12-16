@@ -6,10 +6,98 @@ use crate::{
     tasks::control::*,
 };
 use chrono::{DateTime, Utc};
-use rusqlite::Row;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::types::{ToSqlOutput, Type, Value as SqlValue, ValueRef};
+use rusqlite::{OptionalExtension, Row, RowIndex, ToSql, params};
 use serde_json::{Value, json};
+use std::io::{self, Read};
 use std::sync::Mutex;
+
+/// Minimum UTF-8 byte length before a turn text column is zstd-compressed.
+pub const TURN_TEXT_COMPRESSION_THRESHOLD: usize = 4096;
+/// Standard zstd frame magic bytes (`0xFD2FB528` little-endian).
+pub const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+const ZSTD_COMPRESSION_LEVEL: i32 = 3;
+const MAX_TURN_TEXT_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Compress a turn text payload when it meets the threshold and zstd shrinks it.
+pub fn compress_turn_text(text: &str) -> Option<Vec<u8>> {
+    if text.len() < TURN_TEXT_COMPRESSION_THRESHOLD {
+        return None;
+    }
+    let compressed = zstd::stream::encode_all(text.as_bytes(), ZSTD_COMPRESSION_LEVEL).ok()?;
+    (compressed.len() < text.len()).then_some(compressed)
+}
+
+/// Bind a turn text column (`prompt_text` or `terminal_observation`) as a zstd
+/// `BLOB` when compression shrinks it, or as plain UTF-8 `TEXT` otherwise.
+#[derive(Clone, Copy, Debug)]
+pub struct EncodedTurnText<'a>(pub &'a str);
+
+impl ToSql for EncodedTurnText<'_> {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        if let Some(compressed) = compress_turn_text(self.0) {
+            Ok(ToSqlOutput::Owned(SqlValue::Blob(compressed)))
+        } else {
+            Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.0.as_bytes())))
+        }
+    }
+}
+
+/// Decompress a zstd-encoded turn text `BLOB` with a safety size ceiling.
+pub fn decode_turn_blob(bytes: &[u8]) -> io::Result<String> {
+    if !bytes.starts_with(&ZSTD_FRAME_MAGIC) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Turn text blob is missing zstd frame magic",
+        ));
+    }
+    let mut decoder = zstd::stream::read::Decoder::new(bytes)?;
+    let mut decoded = Vec::new();
+    let limit = (MAX_TURN_TEXT_DECOMPRESSED_BYTES + 1) as u64;
+    decoder.by_ref().take(limit).read_to_end(&mut decoded)?;
+    if decoded.len() > MAX_TURN_TEXT_DECOMPRESSED_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Decompressed turn text exceeds maximum size",
+        ));
+    }
+    String::from_utf8(decoded).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn decode_turn_value(value: ValueRef<'_>) -> rusqlite::Result<String> {
+    match value {
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error))
+            }),
+        ValueRef::Blob(bytes) => decode_turn_blob(bytes).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(0, Type::Blob, Box::new(error))
+        }),
+        other @ ValueRef::Null | other @ ValueRef::Integer(_) | other @ ValueRef::Real(_) => Err(
+            rusqlite::Error::InvalidColumnType(0, String::new(), other.data_type()),
+        ),
+    }
+}
+
+/// Read a required turn text column that may be stored as plain `TEXT` or zstd `BLOB`.
+pub fn decode_turn_text<I: RowIndex>(row: &Row<'_>, index: I) -> rusqlite::Result<String> {
+    decode_turn_value(row.get_ref(index)?)
+}
+
+/// Read a nullable turn text column that may be `NULL`, plain `TEXT`, or zstd `BLOB`.
+pub fn decode_opt_turn_text<I: RowIndex>(
+    row: &Row<'_>,
+    index: I,
+) -> rusqlite::Result<Option<String>> {
+    match row.get_ref(index)? {
+        ValueRef::Null => Ok(None),
+        other @ ValueRef::Integer(_)
+        | other @ ValueRef::Real(_)
+        | other @ ValueRef::Text(_)
+        | other @ ValueRef::Blob(_) => decode_turn_value(other).map(Some),
+    }
+}
 /// Persisted Root inputs. The controller adds live Git and native observations.
 pub struct RootObservationRows {
     pub company_id: String,
@@ -300,12 +388,12 @@ pub(crate) fn turn(row: &Row<'_>) -> rusqlite::Result<TurnRow> {
         generation: row.get("generation")?,
         assignment_hash: row.get("assignment_hash")?,
         prompt_hash: row.get("prompt_hash")?,
-        prompt_text: row.get("prompt_text")?,
+        prompt_text: decode_turn_text(row, "prompt_text")?,
         status: row.get("status")?,
         prompted_at: row.get("prompted_at")?,
         completed_at: row.get("completed_at")?,
         result_receipt_id: row.get("result_receipt_id")?,
-        terminal_observation: row.get("terminal_observation")?,
+        terminal_observation: decode_opt_turn_text(row, "terminal_observation")?,
         native_turn_id: row.get("native_turn_id")?,
         dispatch_attempt: json_column(row, "dispatch_attempt_json")?,
         workflow_input: json_column(row, "workflow_input_json")?,
@@ -339,7 +427,7 @@ pub fn insert_pending_turn(
     } = *turn;
     database.connection().execute(
         "INSERT INTO suplex_task_turns (id,task_id,session_id,generation,assignment_hash,prompt_hash,prompt_text,status,workflow_input_json,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,'pending_prompt',?8,?9,?9)",
-        params![id, task_id, session_id, generation, assignment_hash, sha256_hex(prompt.as_bytes()), prompt, workflow_input, time],
+        params![id, task_id, session_id, generation, assignment_hash, sha256_hex(prompt.as_bytes()), EncodedTurnText(prompt), workflow_input, time],
     )?;
     Ok(())
 }
@@ -368,4 +456,183 @@ pub fn cancel_open_turns(
         params![time, task_id, session_id],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::database::OpenMode;
+
+    #[test]
+    fn turn_text_compression_threshold_hash_legacy_compat_and_cli_inspect() {
+        let dir = std::env::temp_dir().join(format!("suplex-turn-zstd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("suplex.sqlite");
+        let mut database = SuplexDatabase::open(&path, OpenMode::Migrate).unwrap();
+        let now = "2026-06-01T00:00:00.000Z";
+        let conn = database.connection();
+        conn.execute(
+            "INSERT INTO suplex_users (id, display_name, username, role, status, created_at, updated_at, identity_version) VALUES ('u1', 'User', 'u1', 'admin', 'active', ?1, ?1, 1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO suplex_companies (id, name, status, created_at) VALUES ('c1', 'Co', 'active', ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO suplex_projects (id, company_id, name, repository_path, worktree_root, base_branch, setup_command, verification_command, root_profile_id, worker_profile_id, created_at, updated_at) VALUES ('p1', 'c1', 'Proj', '/tmp/r', '/tmp/w', 'main', '', '', 'rp', 'wp', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO suplex_tasks (id, company_id, project_id, title, description, configuration_json, idempotency_key, request_hash, creator_user_id, created_at, updated_at) VALUES ('t1', 'c1', 'p1', 'Compression test', '', '{}', 'k1', 'h1', 'u1', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        let profile_json = json!({"profileId":"rp","provider":"codex","model":"gpt-6-sol","reasoningLevel":"medium","serviceTier":"default"}).to_string();
+        let intent_json = json!({"repository":"owner/repo","headBranch":"main","baseBranch":"main","baselineSha":"head","pullRequestNumber":null}).to_string();
+        conn.execute(
+            "INSERT INTO suplex_task_controls (task_id, objective, delivery_target, delivery_intent_json, status, root_profile_json, worker_profile_json, created_at, updated_at) VALUES ('t1', 'Obj', 'local_worktree', ?1, 'active', ?2, ?2, ?3, ?3)",
+            params![intent_json, profile_json, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO suplex_task_sessions (id, task_id, kind, generation, is_current, lifecycle, created_at, updated_at) VALUES ('s1', 't1', 'root', 1, 1, 'live', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+
+        let small_prompt = "Short prompt under 4 KiB";
+        let large_prompt = "Large repetitive prompt payload for zstd compression.\n".repeat(200);
+        assert!(large_prompt.len() >= TURN_TEXT_COMPRESSION_THRESHOLD);
+        let large_obs = serde_json::json!({
+            "state": "completed",
+            "text": "Detailed terminal observation output line.\n".repeat(250),
+        })
+        .to_string();
+        assert!(large_obs.len() >= TURN_TEXT_COMPRESSION_THRESHOLD);
+
+        insert_pending_turn(
+            &database,
+            &NewTurn {
+                id: "turn_small",
+                task_id: "t1",
+                session_id: "s1",
+                generation: 1,
+                assignment_hash: None,
+                prompt: small_prompt,
+                workflow_input: None,
+            },
+            now,
+        )
+        .unwrap();
+        insert_pending_turn(
+            &database,
+            &NewTurn {
+                id: "turn_large",
+                task_id: "t1",
+                session_id: "s1",
+                generation: 1,
+                assignment_hash: None,
+                prompt: &large_prompt,
+                workflow_input: None,
+            },
+            now,
+        )
+        .unwrap();
+        crate::coordination::root_session_store::complete_root_turn(
+            &mut database,
+            "turn_large",
+            &large_obs,
+            None,
+            Utc::now(),
+        )
+        .unwrap();
+
+        // Insert a legacy uncompressed large TEXT row directly to verify coexistence.
+        let legacy_prompt = "Legacy uncompressed prompt row.\n".repeat(200);
+        let legacy_obs = "Legacy uncompressed observation row.\n".repeat(200);
+        database
+            .connection()
+            .execute(
+                "INSERT INTO suplex_task_turns (id, task_id, session_id, generation, prompt_hash, prompt_text, status, terminal_observation, created_at, updated_at) VALUES ('turn_legacy', 't1', 's1', 1, ?1, ?2, 'completed', ?3, ?4, ?4)",
+                params![
+                    sha256_hex(legacy_prompt.as_bytes()),
+                    &legacy_prompt,
+                    &legacy_obs,
+                    now
+                ],
+            )
+            .unwrap();
+
+        // Storage types: small stays text, large compresses to blob, legacy stays text.
+        let type_of = |turn_id: &str, col: &str| -> String {
+            database
+                .connection()
+                .query_row(
+                    &format!("SELECT typeof({col}) FROM suplex_task_turns WHERE id = ?1"),
+                    [turn_id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(type_of("turn_small", "prompt_text"), "text");
+        assert_eq!(type_of("turn_large", "prompt_text"), "blob");
+        assert_eq!(type_of("turn_large", "terminal_observation"), "blob");
+        assert_eq!(type_of("turn_legacy", "prompt_text"), "text");
+        assert_eq!(type_of("turn_legacy", "terminal_observation"), "text");
+
+        // Compressed blob is strictly smaller than raw UTF-8 and starts with zstd magic.
+        let blob: Vec<u8> = database
+            .connection()
+            .query_row(
+                "SELECT prompt_text FROM suplex_task_turns WHERE id = 'turn_large'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(blob.starts_with(&ZSTD_FRAME_MAGIC));
+        assert!(blob.len() < large_prompt.len());
+
+        // Decoded rows match original plaintext and uncompressed prompt_hash.
+        let rows = root_observation_rows(&database, "t1").unwrap();
+        let by_id = |id: &str| rows.turns.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(by_id("turn_small").prompt_text, small_prompt);
+        assert_eq!(
+            by_id("turn_small").prompt_hash,
+            sha256_hex(small_prompt.as_bytes())
+        );
+        assert_eq!(by_id("turn_large").prompt_text, large_prompt);
+        assert_eq!(
+            by_id("turn_large").prompt_hash,
+            sha256_hex(large_prompt.as_bytes())
+        );
+        assert_eq!(
+            by_id("turn_large").terminal_observation.as_deref(),
+            Some(large_obs.as_str())
+        );
+        assert_eq!(by_id("turn_legacy").prompt_text, legacy_prompt);
+        assert_eq!(
+            by_id("turn_legacy").terminal_observation.as_deref(),
+            Some(legacy_obs.as_str())
+        );
+
+        // `suplex task` CLI inspector decodes compressed BLOBs into JSON strings.
+        let inspected = crate::cli::inspect_task(&database, "t1", true).unwrap();
+        let cli_turns = inspected["turns"].as_array().unwrap();
+        let cli_large = cli_turns.iter().find(|t| t["id"] == "turn_large").unwrap();
+        assert_eq!(cli_large["prompt_text"], large_prompt);
+        assert_eq!(cli_large["terminal_observation"], large_obs);
+        let cli_legacy = cli_turns.iter().find(|t| t["id"] == "turn_legacy").unwrap();
+        assert_eq!(cli_legacy["prompt_text"], legacy_prompt);
+        assert_eq!(cli_legacy["terminal_observation"], legacy_obs);
+
+        // Non-zstd blob is rejected by decode_turn_blob.
+        assert!(decode_turn_blob(b"not-a-zstd-frame").is_err());
+
+        drop(database);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

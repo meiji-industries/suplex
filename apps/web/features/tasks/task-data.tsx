@@ -6,6 +6,7 @@ import type { SyncMessage } from "../../contracts/generated/SyncMessage.js";
 import type { TaskAgents } from "../../contracts/generated/TaskAgents.js";
 import type { TaskCostsResponse } from "../../contracts/generated/TaskCostsResponse.js";
 import type { Task } from "../../contracts/tasks.js";
+import { RaterResultSchema } from "../../contracts/advisor-reports.js";
 import type { TaskListTask } from "../../contracts/task-responses.js";
 import { TaskAgentsBatchResponseSchema } from "../../contracts/task-responses.js";
 import { readJsonUnchecked } from "../../lib/api.js";
@@ -18,6 +19,7 @@ import { taskObservationKey } from "./lib/task-queries.js";
 import { readTaskList, showRecentTasks } from "./lib/task-list.js";
 import { openTaskSync } from "./lib/task-sync-api.js";
 import type { TaskHealth } from "./task-health.js";
+import { latestReview, workflowDefinition } from "./workflow-presentation.js";
 
 const emptyCosts = new Map<string, TaskCostsResponse["tasks"][number]>();
 const TaskCostsContext = createContext<{ companyId: string | undefined; costs: typeof emptyCosts }>({ companyId: undefined, costs: emptyCosts });
@@ -216,6 +218,14 @@ function healthByTask(results: { data?: TaskAgentsBatch | undefined }[]): Readon
   return entries.length ? new Map(entries) : noHealth;
 }
 
+function latestRaterRating(task: Pick<Task, "workflow" | "workflowState">): number | undefined {
+  if (!workflowDefinition(task.workflow).advisorRoles.includes("rater")) return undefined;
+  const latest = latestReview(task.workflowState.reviews, "rater");
+  if (!latest) return undefined;
+  const parsed = RaterResultSchema.safeParse(latest.result);
+  return parsed.success ? parsed.data.rating : undefined;
+}
+
 export async function updateTaskCache(client: QueryClient, userId: string, task: Task): Promise<void> {
   const queryKey = taskListKey(userId, task.companyId);
   const detailKeys: QueryKey[] = [[...taskObservationKey(userId, task.companyId, task.id), "task"]];
@@ -235,12 +245,14 @@ export async function updateTaskCache(client: QueryClient, userId: string, task:
   ]);
   const merge = (current: Task | undefined) => current && current.updatedAt > task.updatedAt ? current : task;
   for (const key of detailKeys) client.setQueryData<Task>(key, merge);
+  const latestRating = latestRaterRating(task);
   const summary: TaskListTask = {
     id: task.id, companyId: task.companyId, projectId: task.projectId, issueKey: task.issueKey,
     title: task.title, status: task.status,
     configuration: { repository: task.configuration.repository, branch: task.configuration.branch },
     pullRequest: task.pullRequest, humanQuestion: task.humanQuestion && { text: task.humanQuestion.text },
     blockedBy: task.blockedBy, queue: task.queue, dependsOn: task.dependsOn,
+    ...(latestRating !== undefined ? { latestRating } : {}),
     ...(task.startedAt !== undefined ? { startedAt: task.startedAt } : {}),
     createdAt: task.createdAt, updatedAt: task.updatedAt, statusChangedAt: task.statusChangedAt, queuePriority: task.queuePriority, archivedAt: task.archivedAt,
   };

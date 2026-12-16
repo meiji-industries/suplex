@@ -23,6 +23,7 @@ import type { MoveResponse } from "../../contracts/generated/MoveResponse.js";
 import type { MoveRunResponse } from "../../contracts/generated/MoveRunResponse.js";
 import { TaskControlStatusSchema, type TaskControlStatus } from "../../contracts/task-control.js";
 import { requestNewTask, useHasProjects } from "../../shell/global-new-task-dialog.js";
+import { RatingBadge } from "./rating-badge.js";
 import { TaskCardDuration } from "./task-card-duration.js";
 import { TaskOptions } from "./task-options.js";
 import { TaskDetailsPage } from "./task-details.js";
@@ -189,7 +190,7 @@ function PlanLimitCard({ queued, billingHref }: { queued: number; billingHref: s
 const boardCardClass = "block min-w-0 rounded-md border bg-card p-3 text-xs";
 
 function BoardTaskCardContent({ task, project, pending, health }: { task: TaskListTask; project: ApiProject | undefined; pending: boolean; health: TaskHealth | undefined }): ReactElement {
-  return <><span className="flex min-w-0 items-center gap-2 font-medium leading-5">{pending ? <Spinner /> : <TaskStatusIcon status={task.status} pullRequestState={task.pullRequest?.state} />}<span className="min-w-0 truncate">{task.issueKey ? <span className="mr-2 text-muted-foreground">{task.issueKey}</span> : null}{task.title}</span></span>{task.blockedBy.length ? <p data-task-blocked-by className="mt-1 truncate text-muted-foreground">{blockedByLabel(task.blockedBy)}</p> : null}{task.humanQuestion ? <p className="mt-1 truncate text-muted-foreground">{task.humanQuestion.text}</p> : null}<TaskHealthBadges health={health} className="mt-2" /><span className="mt-2 flex min-w-0 items-center gap-1.5 text-muted-foreground"><ProjectLabel project={project} fallback={task.configuration.repository} />{task.status === "active" || task.status === "delivered" ? <TaskCardDuration key={task.statusChangedAt} task={task} /> : null}</span></>;
+  return <><span className="flex min-w-0 items-center gap-2 font-medium leading-5">{pending ? <Spinner /> : <TaskStatusIcon status={task.status} pullRequestState={task.pullRequest?.state} />}<span className="min-w-0 truncate">{task.issueKey ? <span className="mr-2 text-muted-foreground">{task.issueKey}</span> : null}{task.title}</span></span>{task.blockedBy.length ? <p data-task-blocked-by className="mt-1 truncate text-muted-foreground">{blockedByLabel(task.blockedBy)}</p> : null}{task.humanQuestion ? <p className="mt-1 truncate text-muted-foreground">{task.humanQuestion.text}</p> : null}<TaskHealthBadges health={health} className="mt-2" /><span className="mt-2 flex min-w-0 items-center gap-1.5 text-muted-foreground"><span className="flex min-w-0 flex-1 items-center gap-1.5"><ProjectLabel project={project} fallback={task.configuration.repository} /></span><RatingBadge rating={task.latestRating} />{task.status === "active" || task.status === "delivered" ? <TaskCardDuration key={task.statusChangedAt} task={task} /> : null}</span></>;
 }
 
 const BoardTaskCard = memo(function BoardTaskCard({ task, project, pending, health, lifted, animated, onDragStart, onDragEnd, onMove }: { task: TaskListTask; project: ApiProject | undefined; pending: boolean; health: TaskHealth | undefined; lifted: boolean; animated: boolean; onDragStart: (lift: BoardLift) => void; onDragEnd: () => void; onMove: (id: string, action: BoardAction) => Promise<void> }): ReactElement {

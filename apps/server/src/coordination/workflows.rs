@@ -351,6 +351,31 @@ pub fn latest_review(reviews: &[ReviewRecord], role: AdvisorRole) -> Option<&Rev
     reviews.iter().rev().find(|record| record.role == role)
 }
 
+/// Whether `workflow` uses a Rater Advisor.
+pub fn has_rater(workflow: Workflow) -> bool {
+    review_role(workflow) == Some(AdvisorRole::Rater)
+        || advisor_roles(workflow.as_str()).any(|role| role == AdvisorRole::Rater)
+}
+
+/// The latest valid Rater integer score (`1..=10`) for a workflow that uses a Rater.
+pub fn latest_rater_rating(workflow: Workflow, reviews: &[ReviewRecord]) -> Option<u8> {
+    if !has_rater(workflow) {
+        return None;
+    }
+    let result = latest_review(reviews, AdvisorRole::Rater)?
+        .result
+        .as_ref()?;
+    if result.get("role").and_then(Value::as_str) != Some(AdvisorRole::Rater.as_str()) {
+        return None;
+    }
+    let validated =
+        super::advisor_bridge::validate_report(AdvisorRole::Rater, result.clone(), true).ok()?;
+    let rating = validated.get("rating")?.as_u64()?;
+    u8::try_from(rating)
+        .ok()
+        .filter(|value| (1..=10).contains(value))
+}
+
 /// Pure gate over the latest Reviewer or Rater record; a newer invalid or
 /// negative record supersedes an earlier positive one.
 pub fn review_gate(
@@ -1121,5 +1146,100 @@ mod tests {
                 .as_deref(),
             Some("ok")
         );
+    }
+
+    #[test]
+    fn latest_rater_rating_projects_only_valid_latest_scores_for_rater_workflows() {
+        let range = range();
+        let rater = |rating: Value, findings: Value| {
+            json!({
+                "role": "rater",
+                "rating": rating,
+                "blockingFindings": findings,
+                "verification": "passed",
+                "verificationSummary": "Checks passed.",
+                "summary": "Reviewed the pull request."
+            })
+        };
+        let six = rater(json!(6), json!(["Repair the edge case."]));
+        let nine = rater(json!(9), json!([]));
+
+        // Before any rating.
+        assert_eq!(latest_rater_rating(Workflow::RefinePullRequest, &[]), None);
+
+        // Single valid round.
+        assert_eq!(
+            latest_rater_rating(
+                Workflow::RefinePullRequest,
+                &[record("rater", six.clone(), &range)]
+            ),
+            Some(6)
+        );
+
+        // Multiple rounds return the latest valid score.
+        assert_eq!(
+            latest_rater_rating(
+                Workflow::RefinePullRequest,
+                &[
+                    record("rater", six.clone(), &range),
+                    record("rater", nine.clone(), &range)
+                ]
+            ),
+            Some(9)
+        );
+
+        // An invalid latest Rater report supersedes an earlier valid rating.
+        assert_eq!(
+            latest_rater_rating(
+                Workflow::RefinePullRequest,
+                &[
+                    record("rater", six.clone(), &range),
+                    record("rater", Value::Null, &range)
+                ]
+            ),
+            None
+        );
+
+        // Malformed latest Rater results yield None.
+        let mut missing_role = six.clone();
+        missing_role.as_object_mut().unwrap().remove("role");
+        let mut wrong_role = six.clone();
+        wrong_role["role"] = json!("reviewer");
+        let invalid_cases = [
+            rater(json!(0), json!([])),
+            rater(json!(11), json!([])),
+            rater(json!(7.5), json!([])),
+            rater(json!("7"), json!([])),
+            rater(json!(9), json!(["Still broken"])),
+            missing_role,
+            wrong_role,
+            json!({"role": "rater", "rating": 8}),
+        ];
+        for malformed in invalid_cases {
+            assert_eq!(
+                latest_rater_rating(
+                    Workflow::RefinePullRequest,
+                    &[
+                        record("rater", six.clone(), &range),
+                        record("rater", malformed, &range)
+                    ]
+                ),
+                None
+            );
+        }
+
+        // Non-rated workflows always return None, even if reviews carry a Rater record.
+        for workflow in [
+            Workflow::Standard,
+            Workflow::DirectBuild,
+            Workflow::IndependentReview,
+            Workflow::CompetingPlans,
+            Workflow::ApproveThenBuild,
+        ] {
+            assert_eq!(
+                latest_rater_rating(workflow, &[record("rater", nine.clone(), &range)]),
+                None
+            );
+        }
     }
 }

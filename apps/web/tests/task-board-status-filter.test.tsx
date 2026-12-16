@@ -338,3 +338,50 @@ test("only cards with a permitted move get the Task moves menu and drag", async 
     expect(["task-1", "task-2", "task-3", "task-4"].map(id => [Boolean(card(id)?.querySelector('[aria-label="Task moves"]')), card(id)?.querySelector("a")?.getAttribute("draggable")])).toEqual([[true, null], [true, null], [false, "false"], [false, "false"]]);
   } finally { await act(async () => root.unmount()); container.remove(); }
 });
+
+test("board cards show the shared RatingBadge beside duration when latestRating is present and omit it otherwise", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-09-08T00:00:20.000Z"));
+  window.history.replaceState(null, "", "/board?company=company-1");
+  const tasks = [
+    { ...task("rated-active", "Refine the pull request", "active"), startedAt: "2026-09-08T00:00:00.000Z", latestRating: 6 },
+    { ...task("rated-delivered", "Merged pull request", "delivered"), startedAt: "2026-09-08T00:00:00.000Z", statusChangedAt: "2026-09-08T00:00:15.000Z", latestRating: 8 },
+    { ...task("rated-waiting", "Waiting pull request", "waiting_human"), latestRating: 7 },
+    { ...task("unrated-active", "Standard task", "active"), startedAt: "2026-09-08T00:00:00.000Z" },
+    Object.assign(task("null-rating", "Null rating task", "backlog"), { latestRating: null }),
+  ];
+  api.readJsonUnchecked.mockClear();
+  api.readJsonUnchecked.mockImplementation(async (path: string) => path.endsWith("/projects") ? { projects: [{ id: "project-1", name: "Suplex" }] } : { tasks: path.endsWith("/task-costs") ? [] : tasks });
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<ServerStateProvider><TaskDataProvider><TasksView mode="board" /></TaskDataProvider></ServerStateProvider>));
+    const card = (id: string) => container.querySelector<HTMLElement>(`a[href="/board/${id}"]`);
+    const badge = (id: string) => card(id)?.querySelector<HTMLElement>('[data-slot="badge"]');
+    const duration = (id: string) => card(id)?.querySelector<HTMLElement>("[data-task-duration]");
+
+    expect(badge("rated-active")?.textContent).toBe("6/10");
+    expect(badge("rated-active")?.getAttribute("data-variant")).toBe("secondary");
+    expect(badge("rated-active")?.className).toContain("tabular-nums");
+    expect(badge("rated-active")?.className).toContain("shrink-0");
+    expect(badge("rated-active")?.nextElementSibling).toBe(duration("rated-active"));
+    expect(duration("rated-active")?.textContent).toBe("20s");
+
+    expect(badge("rated-delivered")?.textContent).toBe("8/10");
+    expect(badge("rated-delivered")?.nextElementSibling).toBe(duration("rated-delivered"));
+    expect(duration("rated-delivered")?.textContent).toBe("15s");
+
+    expect(badge("rated-waiting")?.textContent).toBe("7/10");
+    expect(duration("rated-waiting")).toBeNull();
+
+    expect(badge("unrated-active")).toBeNull();
+    expect(duration("unrated-active")?.textContent).toBe("20s");
+    expect(badge("null-rating")).toBeNull();
+
+    // Sync updates reflect a new latestRating on the card.
+    await act(async () => sync.emit({ type: "snapshot", tasks, moves: [], costs: [] }));
+    await act(async () => sync.emit({ type: "changes", tasks: [{ ...tasks[0]!, latestRating: 9, updatedAt: "2026-09-08T00:00:21.000Z" }], removedTaskIds: [] }));
+    expect(badge("rated-active")?.textContent).toBe("9/10");
+  } finally { await act(async () => root.unmount()); container.remove(); }
+});

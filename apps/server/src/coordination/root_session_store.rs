@@ -58,6 +58,8 @@ pub fn current_delegate(
     ).optional()?)
 }
 
+pub const ROOT_IDENTITY_MISMATCH_MESSAGE: &str = "root_identity_mismatch: This Coordinator session has been superseded or this task is no longer active. Stop making tool calls and exit cleanly.";
+
 pub fn assert_current_root(
     database: &SuplexDatabase,
     task_id: &str,
@@ -77,7 +79,7 @@ pub fn assert_current_root(
                 && root.lifecycle != SessionLifecycle::Cancelled
         })
     {
-        return Err(CoordinationError::refused("root_identity_mismatch").into());
+        return Err(CoordinationError::refused(ROOT_IDENTITY_MISMATCH_MESSAGE).into());
     }
     Ok(())
 }

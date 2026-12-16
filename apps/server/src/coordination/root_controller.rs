@@ -550,7 +550,7 @@ fn launch_worker(
     let prompt =
         root_prompts::worker_prompt(assignment.mode.as_str(), assignment.purpose.as_str(), text)?;
     let current_root = root_session_store::current_root(database, &root.task_id)?
-        .ok_or_else(|| invalid("root_identity_mismatch"))?;
+        .ok_or_else(|| invalid(root_session_store::ROOT_IDENTITY_MISMATCH_MESSAGE))?;
     let worker = root_session_store::launch_standard_worker(
         database,
         &current_root,
@@ -674,29 +674,42 @@ pub(crate) fn check_plan_approval(
     }
 }
 
+fn matches_rater_reference(
+    raw: &str,
+    latest: &super::workflows::ReviewRecord,
+    native_session_id: Option<&str>,
+    result_receipt_id: Option<&str>,
+) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed == latest.turn_id
+        || trimmed == latest.session_id
+        || native_session_id == Some(trimmed)
+        || result_receipt_id == Some(trimmed)
+    {
+        return true;
+    }
+    let without_suffix = trimmed.strip_suffix(":completed").unwrap_or(trimmed);
+    let Some((session_part, turn_part)) = without_suffix.rsplit_once(':') else {
+        return false;
+    };
+    turn_part == latest.turn_id
+        && (session_part == latest.session_id || native_session_id == Some(session_part))
+}
+
 /// Pull request repair: the implementation carries the latest valid Rater
 /// report text and its reference.
 pub(crate) fn rater_reference(
     rows: &RootObservationRows,
     assignment: &WorkerAssignment,
 ) -> DatabaseResult<(String, Value)> {
-    let requested = assignment.advisor_turn_id.as_deref().or(assignment.advisor_session_id.as_deref())
-        .ok_or_else(|| invalid("Pull request repair implementation requires advisorSessionId or advisorTurnId for the latest valid Rater report."))?;
     let latest_rater = latest_review(&rows.control.workflow_state.reviews, AdvisorRole::Rater);
     let latest = latest_rater
-        .filter(|latest| {
-            let field = if assignment.advisor_turn_id.is_some() {
-                &latest.turn_id
-            } else {
-                &latest.session_id
-            };
-            field == requested && latest.result.is_some()
-        })
+        .filter(|latest| latest.result.is_some())
         .ok_or_else(|| {
             let detail = match latest_rater {
-                Some(latest) if latest.result.is_some() => {
-                    format!(" Use advisorTurnId {}.", latest.turn_id)
-                }
                 Some(latest) => format!(
                     " The latest Rater report (turn {}) is invalid; request a fresh Rater assessment.",
                     latest.turn_id
@@ -716,6 +729,29 @@ pub(crate) fn rater_reference(
                 && turn.status == TurnStatus::Completed
         })
         .ok_or_else(|| invalid("The latest Rater report turn is missing."))?;
+    let native_session_id = rows
+        .session(&latest.session_id)
+        .and_then(|session| session.native_session_id.as_deref());
+    for supplied in [
+        assignment.advisor_turn_id.as_deref(),
+        assignment.advisor_session_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !matches_rater_reference(
+            supplied,
+            latest,
+            native_session_id,
+            report.result_receipt_id.as_deref(),
+        ) {
+            return Err(CoordinationError::refused(format!(
+                "advisorTurnId must be the latest valid Rater report for this task. Use advisorTurnId {}.",
+                latest.turn_id
+            ))
+            .into());
+        }
+    }
     let text = turn_outcome(report.terminal_observation.as_deref())
         .text
         .unwrap_or_default();
@@ -1020,7 +1056,7 @@ pub async fn delegate_advisor(
     );
     let input = advisor_input(&rows, role, &observed, &evidence, None);
     let current_root = root_session_store::current_root(database, &root.task_id)?
-        .ok_or_else(|| invalid("root_identity_mismatch"))?;
+        .ok_or_else(|| invalid(root_session_store::ROOT_IDENTITY_MISMATCH_MESSAGE))?;
     let advisor = root_session_store::launch_advisor(
         database,
         &current_root,
@@ -1068,7 +1104,7 @@ pub async fn delegate_planners(
     let input_a = advisor_input(&rows, "planner_a", &observed, &evidence, Some(&pair_id));
     let input_b = advisor_input(&rows, "planner_b", &observed, &evidence, Some(&pair_id));
     let current_root = root_session_store::current_root(database, &root.task_id)?
-        .ok_or_else(|| invalid("root_identity_mismatch"))?;
+        .ok_or_else(|| invalid(root_session_store::ROOT_IDENTITY_MISMATCH_MESSAGE))?;
     let planners = root_session_store::launch_planner_pair(
         database,
         &current_root,
@@ -1586,5 +1622,209 @@ mod tests {
         assert!(planner_input.get("promptCalibration").is_none());
 
         fs::remove_dir_all(_database_path.parent().unwrap()).unwrap();
+    }
+
+    fn rater_rows_fixture() -> RootObservationRows {
+        use super::super::workflows::ReviewRecord;
+        let range = ReviewRange {
+            base_sha: "a".repeat(40),
+            head_sha: "b".repeat(40),
+            files: vec!["src/lib.rs".into()],
+            commits: vec!["b".repeat(40)],
+            patch_digest: None,
+        };
+        let mut control = TaskControlRow::fixture();
+        control.workflow = Workflow::RefinePullRequest;
+        control.workflow_state.reviews = vec![
+            ReviewRecord {
+                session_id: "session_rater_old".into(),
+                turn_id: "turn_rater_old".into(),
+                role: AdvisorRole::Rater,
+                range: range.clone(),
+                result: Some(
+                    json!({"role":"rater","rating":6,"blockingFindings":["old"],"verification":"passed"}),
+                ),
+                invalid_reason: None,
+                recorded_at: "2026-09-25T11:00:00.000Z".into(),
+            },
+            ReviewRecord {
+                session_id: "session_rater_latest".into(),
+                turn_id: "turn_rater_latest".into(),
+                role: AdvisorRole::Rater,
+                range,
+                result: Some(
+                    json!({"role":"rater","rating":7,"blockingFindings":["fix bug"],"verification":"passed"}),
+                ),
+                invalid_reason: None,
+                recorded_at: "2026-09-25T12:00:00.000Z".into(),
+            },
+        ];
+        let mut old_session = SessionRow::fixture("session_rater_old", SessionKind::Worker);
+        old_session.advisor_role = Some(AdvisorRole::Rater);
+        old_session.native_session_id = Some("claude:native_old".into());
+        let mut latest_session = SessionRow::fixture("session_rater_latest", SessionKind::Worker);
+        latest_session.advisor_role = Some(AdvisorRole::Rater);
+        latest_session.native_session_id = Some("claude:native_latest".into());
+
+        let task_id = control.task_id.clone();
+        let completed_turn = |id: &str, session_id: &str, receipt: &str, text: &str| TurnRow {
+            id: id.into(),
+            task_id: task_id.clone(),
+            session_id: session_id.into(),
+            generation: 1,
+            assignment_hash: None,
+            prompt_hash: "hash".into(),
+            prompt_text: "rate".into(),
+            status: TurnStatus::Completed,
+            prompted_at: None,
+            completed_at: None,
+            result_receipt_id: Some(receipt.into()),
+            terminal_observation: Some(json!({"state":"completed","text":text}).to_string()),
+            native_turn_id: None,
+            dispatch_attempt: None,
+            workflow_input: None,
+        };
+
+        RootObservationRows {
+            company_id: "company_fixture".into(),
+            control,
+            context: json!({"configuration":{"visualEvidence":"off"},"images":[]}),
+            dependencies: vec![],
+            root: None,
+            worker: None,
+            workers: vec![],
+            sessions: vec![old_session, latest_session],
+            turns: vec![
+                completed_turn(
+                    "turn_rater_old",
+                    "session_rater_old",
+                    "claude:native_old:turn_rater_old:completed",
+                    "Old rater report",
+                ),
+                completed_turn(
+                    "turn_rater_latest",
+                    "session_rater_latest",
+                    "receipt_custom_latest",
+                    "Latest rater report",
+                ),
+            ],
+        }
+    }
+
+    fn repair_assignment(
+        advisor_turn_id: Option<&str>,
+        advisor_session_id: Option<&str>,
+    ) -> WorkerAssignment {
+        WorkerAssignment {
+            plan: Some("Fix the findings".into()),
+            acceptance_criteria: vec!["Findings resolved".into()],
+            instruction: "Repair the reported issue".into(),
+            mode: WorkerAssignmentMode::Planned,
+            purpose: WorkerAssignmentPurpose::Implementation,
+            advisor_turn_id: advisor_turn_id.map(str::to_owned),
+            advisor_session_id: advisor_session_id.map(str::to_owned),
+            candidate_turn_ids: None,
+            candidate_session_ids: None,
+        }
+    }
+
+    #[test]
+    fn rater_reference_normalizes_valid_forms_and_auto_resolves_when_omitted() {
+        let rows = rater_rows_fixture();
+        let expected_ref = json!({
+            "sessionId": "session_rater_latest",
+            "turnId": "turn_rater_latest",
+        });
+
+        for (turn_id, session_id) in [
+            (None, None),
+            (Some("turn_rater_latest"), None),
+            (Some("  turn_rater_latest  "), None),
+            (Some("session_rater_latest"), None),
+            (None, Some("session_rater_latest")),
+            (Some("claude:native_latest"), None),
+            (None, Some("claude:native_latest")),
+            (Some("receipt_custom_latest"), None),
+            (Some("session_rater_latest:turn_rater_latest"), None),
+            (
+                Some("session_rater_latest:turn_rater_latest:completed"),
+                None,
+            ),
+            (Some("claude:native_latest:turn_rater_latest"), None),
+            (
+                Some("claude:native_latest:turn_rater_latest:completed"),
+                None,
+            ),
+            (Some("turn_rater_latest"), Some("claude:native_latest")),
+            (
+                Some("claude:native_latest:turn_rater_latest:completed"),
+                Some("session_rater_latest"),
+            ),
+        ] {
+            let assignment = repair_assignment(turn_id, session_id);
+            let (text, reference) = rater_reference(&rows, &assignment).unwrap_or_else(|error| {
+                panic!("expected ({turn_id:?}, {session_id:?}) to match: {error}")
+            });
+            assert_eq!(text, "Latest rater report");
+            assert_eq!(reference, expected_ref);
+        }
+    }
+
+    #[test]
+    fn rater_reference_rejects_missing_invalid_or_stale_references() {
+        let rows = rater_rows_fixture();
+        for (turn_id, session_id) in [
+            (Some("turn_rater_old"), None),
+            (Some("session_rater_old"), None),
+            (None, Some("session_rater_old")),
+            (Some("claude:native_old:turn_rater_old:completed"), None),
+            (Some("session_rater_old:turn_rater_latest:completed"), None),
+            (Some("claude:native_old:turn_rater_latest"), None),
+            (Some("turn_rater_latest"), Some("session_rater_old")),
+            (Some("unknown_id"), None),
+            (Some("   "), None),
+        ] {
+            let assignment = repair_assignment(turn_id, session_id);
+            let error = rater_reference(&rows, &assignment)
+                .expect_err(&format!("expected ({turn_id:?}, {session_id:?}) to fail"))
+                .to_string();
+            assert!(
+                error.contains("turn_rater_latest"),
+                "error should include expected advisorTurnId: {error}"
+            );
+        }
+
+        // No Rater report recorded at all.
+        let mut no_reviews = rater_rows_fixture();
+        no_reviews.control.workflow_state.reviews.clear();
+        let error = rater_reference(&no_reviews, &repair_assignment(None, None))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("valid Rater report"), "{error}");
+
+        // Latest Rater review is invalid (result: None), superseding an earlier valid review.
+        let mut invalid_latest = rater_rows_fixture();
+        let range = invalid_latest.control.workflow_state.reviews[0]
+            .range
+            .clone();
+        invalid_latest
+            .control
+            .workflow_state
+            .reviews
+            .push(super::super::workflows::ReviewRecord {
+                session_id: "session_rater_latest".into(),
+                turn_id: "turn_rater_invalid".into(),
+                role: AdvisorRole::Rater,
+                range,
+                result: None,
+                invalid_reason: Some("malformed json".into()),
+                recorded_at: "2026-09-25T13:00:00.000Z".into(),
+            });
+        for (turn_id, session_id) in [(None, None), (Some("turn_rater_latest"), None)] {
+            let error = rater_reference(&invalid_latest, &repair_assignment(turn_id, session_id))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("valid Rater report"), "{error}");
+        }
     }
 }

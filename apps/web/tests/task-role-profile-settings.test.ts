@@ -24,7 +24,7 @@ test("matching settings keep Save disabled, including a legacy snapshot without 
 });
 
 test.each<[string, Partial<ProfileResponse>]>([
-  ["provider", { provider: "claude" }],
+  ["provider", { provider: "claude-code" }],
   ["model", { model: "model-b" }],
   ["reasoning level", { reasoningLevel: "max" }],
   ["service tier", { serviceTier: "priority" }],

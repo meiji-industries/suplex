@@ -6,6 +6,7 @@ import { syncedPolling, useSyncLive, useSyncWatch } from "../../../shell/sync.js
 import { getTask, readTaskActivity, readTaskDiff, readTaskDiffSummary, readTaskExecution, readTaskTimeline } from "./task-api.js";
 
 export const taskObservationKey = (userId: string | undefined, companyId: string | undefined, taskId: string) => ["task-observation", userId, companyId, taskId] as const;
+export const taskListKey = (userId: string | undefined, companyId: string | undefined, archived = false) => ["tasks", userId, companyId, archived ? "archived" : "active"] as const;
 
 /** The task of the open page. Accepts a canonical task id or an issue key; syncs the active company when opening a task from another visible company. */
 export function useTask(taskRef: string | undefined) {

@@ -1904,4 +1904,247 @@ mod tests {
         drop(state);
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[tokio::test]
+    async fn checks_route_derives_persists_and_clears_merge_conflicts_with_zero_extra_github_calls()
+    {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let root = std::env::temp_dir().join(format!(
+            "suplex-checks-conflicts-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let database_path = root.join("suplex.sqlite");
+        let mut database = SuplexDatabase::open(&database_path, OpenMode::Migrate).unwrap();
+        let now = Utc::now();
+        let admin = crate::http::routes::auth::tests::verified_sign_in(&mut database, now).unwrap();
+        let stamp = now.to_rfc3339();
+        database
+            .connection()
+            .execute(
+                "INSERT INTO suplex_companies (id,name,status,created_at) VALUES ('conflict_co','Conflict','active',?1)",
+                [&stamp],
+            )
+            .unwrap();
+        database
+            .connection()
+            .execute(
+                "INSERT INTO suplex_projects (id,company_id,name,repository_path,worktree_root,repository_identity,base_branch,setup_command,verification_command,root_profile_id,worker_profile_id,created_at,updated_at) VALUES ('conflict_proj','conflict_co','Conflict','/tmp/repo','/tmp/worktrees',NULL,'main','','','profile_root','profile_worker',?1,?1)",
+                [&stamp],
+            )
+            .unwrap();
+        let task = repository::create(
+            &mut database,
+            &PreparedTask {
+                id: repository::new_task_id(),
+                company_id: "conflict_co".into(),
+                project_id: "conflict_proj".into(),
+                title: "Track PR conflicts".into(),
+                description: "Observe checks".into(),
+                configuration: json!({
+                    "repository": "acme/demo",
+                    "repositoryPath": "/tmp/repo",
+                    "worktreeRoot": "/tmp/worktrees",
+                    "branch": "conflict-branch",
+                    "baseBranch": "main",
+                    "baselineSha": "a".repeat(40),
+                    "startingSha": "a".repeat(40),
+                    "source": null,
+                    "capturedAt": stamp
+                }),
+                idempotency_key: "conflict-1".into(),
+                request_hash: "conflict-hash".into(),
+                creator: TaskCreator::User(admin.user.id.clone()),
+                delivery_target: "pull_request_ready".into(),
+                delivery_intent: serde_json::from_value(json!({"repository":"acme/demo","headBranch":"conflict-branch","baseBranch":"main","baselineSha":"a".repeat(40),"pullRequestNumber":7})).unwrap(),
+                root_profile: serde_json::from_value(json!({"profileId":"profile_root","provider":"codex","model":"gpt-6-sol","reasoningLevel":"medium","serviceTier":"default"})).unwrap(),
+                worker_profile: serde_json::from_value(json!({"profileId":"profile_worker","provider":"codex","model":"gpt-6-sol","reasoningLevel":"medium","serviceTier":"default"})).unwrap(),
+                advisor_profiles: serde_json::from_value(json!({})).unwrap(),
+                issue: None,
+                start_queued: true,
+                copied_from_task_id: None,
+                depends_on: vec![],
+                pull_request_dependencies: vec![],
+                workflow: crate::coordination::workflows::Workflow::Standard,
+            },
+            now,
+        )
+        .unwrap()
+        .task;
+        let initial_updated = "2026-09-08T00:00:00.000Z";
+        database
+            .connection()
+            .execute(
+                "UPDATE suplex_task_controls SET pull_request_json = ?1, updated_at = ?2 WHERE task_id = ?3",
+                rusqlite::params![
+                    json!({"repository":"acme/demo","number":7,"url":"https://github.com/acme/demo/pull/7","headSha":"a".repeat(40),"state":"open","mergedAt":null}).to_string(),
+                    initial_updated,
+                    task.id,
+                ],
+            )
+            .unwrap();
+
+        let state = AppState::new(
+            database,
+            session::SessionConfig {
+                port: 4113,
+                reachable_address: "https://suplex.example.test:4113".into(),
+                tailscale_exposure: "serve".into(),
+            },
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            crate::http::session::VERIFIED_HTTPS_HEADER,
+            "1".parse().unwrap(),
+        );
+        headers.insert("host", HeaderValue::from_static("suplex.example.test:4113"));
+        headers.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("sid_v1={}", admin.session_token)).unwrap(),
+        );
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let next_payload = Arc::new(Mutex::new(json!({})));
+        let calls_route = calls.clone();
+        let payload_route = next_payload.clone();
+        let app = axum::Router::new().route(
+            "/graphql",
+            axum::routing::post(move || {
+                calls_route.fetch_add(1, Ordering::SeqCst);
+                let body = payload_route.lock().unwrap().clone();
+                async move { axum::Json(body) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let make_github = || Github::new(Access::for_api(&origin, None).unwrap());
+        let pr_payload = |pr_state: &str, mergeable: Value, merge_state: Value| {
+            json!({"data":{"repository":{"pullRequest":{
+                "number": 7,
+                "url": "https://github.com/acme/demo/pull/7",
+                "state": pr_state,
+                "isDraft": false,
+                "headRefOid": "a".repeat(40),
+                "baseRefOid": "b".repeat(40),
+                "mergeable": mergeable,
+                "mergeStateStatus": merge_state,
+                "autoMergeRequest": null,
+                "reviewDecision": null,
+                "author": {"login": "octo"},
+                "changedFiles": 1,
+                "additions": 1,
+                "deletions": 0,
+                "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": []}}}}]}
+            }}}})
+        };
+
+        let read_checks = |github: GithubResult<Github>| {
+            let state = state.clone();
+            let task_id = task.id.clone();
+            let headers = headers.clone();
+            async move {
+                let response = checks_with_github(state, task_id, headers, Some(github)).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                serde_json::from_slice::<Value>(
+                    &to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+                )
+                .unwrap()
+            }
+        };
+
+        // 1. Open CONFLICTING PR -> returns hasMergeConflicts: true and persists it without bumping updated_at.
+        *next_payload.lock().unwrap() = pr_payload("OPEN", json!("CONFLICTING"), json!("DIRTY"));
+        let body = read_checks(Ok(make_github())).await;
+        assert_eq!(body["available"], true);
+        assert_eq!(body["hasMergeConflicts"], true);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // TaskResponse and TaskListItem reflect persisted hasMergeConflicts with 0 extra GitHub calls.
+        let (detail_json, list_json, stored_updated) = state.with_database(|database| {
+            let detail = crate::tasks::response::get(database, &task.id)
+                .unwrap()
+                .unwrap();
+            let list = repository::list_active(database, "conflict_co").unwrap();
+            let item = list.into_iter().find(|row| row.id == task.id).unwrap();
+            let updated: String = database
+                .connection()
+                .query_row(
+                    "SELECT updated_at FROM suplex_task_controls WHERE task_id = ?1",
+                    [&task.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            (
+                serde_json::to_value(detail).unwrap(),
+                serde_json::to_value(item).unwrap(),
+                updated,
+            )
+        });
+        assert_eq!(detail_json["pullRequest"]["hasMergeConflicts"], json!(true));
+        assert_eq!(list_json["pullRequest"]["hasMergeConflicts"], json!(true));
+        assert_eq!(stored_updated, initial_updated);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2. Subsequent ReadCache hit issues 0 extra GitHub calls and preserves response.
+        let cached = read_checks(Ok(make_github())).await;
+        assert_eq!(cached["hasMergeConflicts"], true);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 3. Invalidate cache and observe MERGEABLE/CLEAN -> returns false and clears persisted flag without bumping updated_at.
+        state.read_cache.invalidate_task(&state, &task.id);
+        *next_payload.lock().unwrap() = pr_payload("OPEN", json!("MERGEABLE"), json!("CLEAN"));
+        let body = read_checks(Ok(make_github())).await;
+        assert_eq!(body["available"], true);
+        assert_eq!(body["hasMergeConflicts"], false);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let (detail_json, stored_updated) = state.with_database(|database| {
+            let detail = crate::tasks::response::get(database, &task.id)
+                .unwrap()
+                .unwrap();
+            let updated: String = database
+                .connection()
+                .query_row(
+                    "SELECT updated_at FROM suplex_task_controls WHERE task_id = ?1",
+                    [&task.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            (serde_json::to_value(detail).unwrap(), updated)
+        });
+        assert!(detail_json["pullRequest"].get("hasMergeConflicts").is_none());
+        assert_eq!(stored_updated, initial_updated);
+
+        // 4. Open DIRTY persists true; then MERGED (even with DIRTY) returns false and clears persisted flag.
+        state.read_cache.invalidate_task(&state, &task.id);
+        *next_payload.lock().unwrap() = pr_payload("OPEN", json!("MERGEABLE"), json!("DIRTY"));
+        assert_eq!(read_checks(Ok(make_github())).await["hasMergeConflicts"], true);
+
+        state.read_cache.invalidate_task(&state, &task.id);
+        *next_payload.lock().unwrap() = pr_payload("MERGED", json!("CONFLICTING"), json!("DIRTY"));
+        let merged_body = read_checks(Ok(make_github())).await;
+        assert_eq!(merged_body["available"], true);
+        assert_eq!(merged_body["pullRequestState"], "merged");
+        assert_eq!(merged_body["hasMergeConflicts"], false);
+        let stored_pull = state.with_database(|database| {
+            let detail = crate::tasks::response::get(database, &task.id)
+                .unwrap()
+                .unwrap();
+            serde_json::to_value(detail).unwrap()["pullRequest"].clone()
+        });
+        assert!(stored_pull.get("hasMergeConflicts").is_none());
+
+        // 5. Absent pull request preserves {"available":false,"runs":[]} without hasMergeConflicts.
+        state.read_cache.invalidate_task(&state, &task.id);
+        *next_payload.lock().unwrap() = json!({"data":{"repository":{"pullRequest":null}}});
+        let absent = read_checks(Ok(make_github())).await;
+        assert_eq!(absent, json!({"available": false, "runs": []}));
+
+        server.abort();
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -480,6 +480,19 @@ pub struct PullRequestReference {
     pub head_sha: String,
     pub state: PullRequestState,
     pub merged_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub has_merge_conflicts: Option<bool>,
+}
+
+impl PullRequestReference {
+    /// Keep `has_merge_conflicts` only as `Some(true)` on open pull requests.
+    pub fn normalized(mut self) -> Self {
+        self.has_merge_conflicts = (self.state == PullRequestState::Open
+            && self.has_merge_conflicts == Some(true))
+        .then_some(true);
+        self
+    }
 }
 
 #[cfg(test)]

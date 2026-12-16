@@ -144,9 +144,7 @@ fn pull_request_state(observation: Option<&Observation>) -> IntegrationPullReque
         Some("closed") => return State::Closed,
         _ => {}
     }
-    if observation.mergeable.as_deref() == Some("CONFLICTING")
-        || observation.merge_state_status.as_deref() == Some("DIRTY")
-    {
+    if observation.has_merge_conflicts() {
         return State::Conflicting;
     }
     match observation.is_draft {
@@ -577,6 +575,7 @@ pub(crate) mod tests {
             head_sha: "abc".into(),
             state: PullRequestState::Open,
             merged_at: None,
+            has_merge_conflicts: None,
         });
         task.workflow_state.delivery_wait = Some(crate::coordination::workflows::DeliveryWait {
             head_sha: "abc".into(),
@@ -698,6 +697,7 @@ pub(crate) mod tests {
             head_sha: "abc".into(),
             state: PullRequestState::Open,
             merged_at: None,
+            has_merge_conflicts: None,
         });
         let mut child = task(TaskStatus::Active, DeliveryTarget::Merged);
         assert!(!is_upstream_of(&upstream, &child));

@@ -1491,6 +1491,7 @@ async fn open_pull_for(target: &str) -> WaitCase {
                 head_sha: head,
                 state: crate::tasks::control::PullRequestState::Open,
                 merged_at: None,
+                has_merge_conflicts: None,
             }),
             true,
         )

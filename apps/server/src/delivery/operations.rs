@@ -230,14 +230,18 @@ pub fn observed_pull_reference(
     if !observed.exists {
         return None;
     }
-    Some(PullRequestReference {
-        repository: repository.to_owned(),
-        number: observed.number?,
-        url: observed.url.clone()?,
-        head_sha: observed.head_sha.clone()?,
-        state: PullRequestState::parse(observed.state.as_deref()?)?,
-        merged_at: None,
-    })
+    Some(
+        PullRequestReference {
+            repository: repository.to_owned(),
+            number: observed.number?,
+            url: observed.url.clone()?,
+            head_sha: observed.head_sha.clone()?,
+            state: PullRequestState::parse(observed.state.as_deref()?)?,
+            merged_at: None,
+            has_merge_conflicts: observed.has_merge_conflicts().then_some(true),
+        }
+        .normalized(),
+    )
 }
 
 /// TypeScript `pullReference`.
@@ -250,7 +254,58 @@ fn pull_reference(pull: &PullRequest) -> DatabaseResult<PullRequestReference> {
         state: PullRequestState::parse(&pull.state)
             .ok_or_else(|| DeliveryError::internal("pull_request_state_unknown"))?,
         merged_at: pull.merged_at.clone(),
+        has_merge_conflicts: None,
     })
+}
+
+/// Persist a GitHub merge-conflict observation onto an existing stored pull
+/// request without bumping `updated_at`, using compare-and-swap so concurrent
+/// updates are never overwritten and unchanged reads do not write SQLite.
+pub fn record_pull_request_conflict_observation(
+    database: &SuplexDatabase,
+    task_id: &str,
+    observation: &Observation,
+) -> DatabaseResult<bool> {
+    if !observation.exists {
+        return Ok(false);
+    }
+    let Some(observed_number) = observation.number else {
+        return Ok(false);
+    };
+    let Some(raw): Option<String> = database
+        .connection()
+        .query_row(
+            "SELECT pull_request_json FROM suplex_task_controls WHERE task_id = ?1",
+            [task_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten()
+    else {
+        return Ok(false);
+    };
+    let Ok(mut stored) = serde_json::from_str::<PullRequestReference>(&raw) else {
+        return Ok(false);
+    };
+    if stored.number != observed_number {
+        return Ok(false);
+    }
+    let next_conflict = (stored.state == PullRequestState::Open
+        && observation.has_merge_conflicts())
+    .then_some(true);
+    if stored.has_merge_conflicts == next_conflict {
+        return Ok(false);
+    }
+    stored.has_merge_conflicts = next_conflict;
+    let updated = crate::shared::js_json::stringify(&serde_json::to_value(&stored)?);
+    if updated == raw {
+        return Ok(false);
+    }
+    let changed = database.connection().execute(
+        "UPDATE suplex_task_controls SET pull_request_json = ?1 WHERE task_id = ?2 AND pull_request_json IS ?3",
+        params![updated, task_id, raw],
+    )?;
+    Ok(changed == 1)
 }
 
 /// TypeScript `checkSummary`.
@@ -384,8 +439,11 @@ pub(crate) fn only_review_remains(observed: &Observation) -> bool {
         && observed.review_decision.as_deref() != Some("CHANGES_REQUESTED")
         && observed.is_draft != Some(true)
         && observed.checks.failing == 0
-        && observed.mergeable.as_deref() != Some("CONFLICTING")
-        && observed.merge_state_status.as_deref() != Some("DIRTY")
+        && !github_delivery::pull_request_has_merge_conflicts(
+            observed.state.as_deref(),
+            observed.mergeable.as_deref(),
+            observed.merge_state_status.as_deref(),
+        )
 }
 
 fn review_wait_problem(observed: &Observation) -> String {
@@ -623,12 +681,17 @@ impl DeliveryOperations {
         pull: Option<&PullRequestReference>,
         claim: bool,
     ) -> DatabaseResult<()> {
+        self.set_pull_request_with_policy(task_id, pull, claim, true)
+    }
+
+    fn set_pull_request_with_policy(
+        &self,
+        task_id: &str,
+        pull: Option<&PullRequestReference>,
+        claim: bool,
+        preserve_open_conflict: bool,
+    ) -> DatabaseResult<()> {
         let mut database = self.open(OpenMode::ReadWrite)?;
-        let value = pull
-            .map(|pull| {
-                serde_json::to_value(pull).map(|pull| crate::shared::js_json::stringify(&pull))
-            })
-            .transpose()?;
         let (changed, closed_now) = database.transaction(true, |database| {
             let (status, recorded): (Option<TaskStatus>, Option<String>) = database
                 .connection()
@@ -639,17 +702,39 @@ impl DeliveryOperations {
                 )
                 .optional()?
                 .unwrap_or_default();
+            let previous = recorded
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<PullRequestReference>(raw).ok());
+            let normalized = pull.map(|pull| {
+                let mut next = pull.clone().normalized();
+                if preserve_open_conflict
+                    && next.state == PullRequestState::Open
+                    && next.has_merge_conflicts.is_none()
+                    && previous.as_ref().is_some_and(|before| {
+                        before.number == next.number
+                            && before.state == PullRequestState::Open
+                            && before.head_sha == next.head_sha
+                            && before.has_merge_conflicts == Some(true)
+                    })
+                {
+                    next.has_merge_conflicts = Some(true);
+                }
+                next
+            });
+            let value = normalized
+                .as_ref()
+                .map(|pull| {
+                    serde_json::to_value(pull).map(|pull| crate::shared::js_json::stringify(&pull))
+                })
+                .transpose()?;
             // GitHub reports that the open pull request of an active task
             // closed without a merge. Only the first such observation counts.
             let closed_now = status == Some(TaskStatus::Active)
                 && pull.is_some_and(|pull| {
                     pull.state == PullRequestState::Closed
-                        && recorded
-                            .and_then(|raw| serde_json::from_str::<PullRequestReference>(&raw).ok())
-                            .is_some_and(|before| {
-                                before.number == pull.number
-                                    && before.state == PullRequestState::Open
-                            })
+                        && previous.as_ref().is_some_and(|before| {
+                            before.number == pull.number && before.state == PullRequestState::Open
+                        })
                 });
             if let Some(pull) = pull.filter(|_| claim)
                 && matches!(status, Some(TaskStatus::Active | TaskStatus::WaitingHuman))
@@ -688,6 +773,20 @@ impl DeliveryOperations {
             )?;
         }
         Ok(())
+    }
+
+    fn record_observed_conflict(
+        &self,
+        task_id: &str,
+        port: &ReleasePort<'_>,
+        observed: &Observation,
+    ) {
+        if !matches!(port, ReleasePort::Github(_)) {
+            return;
+        }
+        if let Ok(database) = self.open(OpenMode::ReadWrite) {
+            let _ = record_pull_request_conflict_observation(&database, task_id, observed);
+        }
     }
 
     fn mark_delivered(&self, task_id: &str) -> DatabaseResult<()> {
@@ -851,15 +950,15 @@ impl DeliveryOperations {
         {
             return Ok(());
         }
-        let observed = self
-            .for_task(task_id)
-            .await?
+        let port = self.for_task(task_id).await?;
+        let observed = port
             .observe_pull_request(
                 control.delivery_intent.repository.as_str(),
                 control.delivery_intent.head_branch.as_str(),
                 Some(number),
             )
             .await?;
+        self.record_observed_conflict(task_id, &port, &observed);
         if !observed.exists {
             return Ok(());
         }
@@ -950,6 +1049,7 @@ impl DeliveryOperations {
                 return Ok(if asked { "changed" } else { "none" });
             }
         };
+        self.record_observed_conflict(task_id, &github, &observed);
         if observed.state.as_deref() == Some("merged")
             && let Some(number) = observed.number
         {
@@ -1043,14 +1143,18 @@ impl DeliveryOperations {
         let Ok(github) = self.for_task(task_id).await else {
             return Ok(None);
         };
-        Ok(github
+        let observed = github
             .observe_pull_request(
                 control.delivery_intent.repository.as_str(),
                 control.delivery_intent.head_branch.as_str(),
                 Some(number),
             )
             .await
-            .ok())
+            .ok();
+        if let Some(observed) = observed.as_ref() {
+            self.record_observed_conflict(task_id, &github, observed);
+        }
+        Ok(observed)
     }
 
     /// TypeScript `currentRange`: the live GitHub-base-to-local-head range with the tree state.
@@ -1923,14 +2027,18 @@ impl DeliveryOperations {
             return Ok(None);
         };
         let task_id = control.task_id.as_str();
-        let observed = self
-            .for_task(task_id)
-            .await?
+        let port = self.for_task(task_id).await?;
+        let observed = port
             .observe_pull_request(repository, branch, Some(number))
             .await?;
         let pull = observed_pull_reference(repository, &observed);
         if let Some(pull) = &pull {
-            self.set_pull_request(task_id, Some(pull), false)?;
+            self.set_pull_request_with_policy(
+                task_id,
+                Some(pull),
+                false,
+                !matches!(port, ReleasePort::Github(_)),
+            )?;
         }
         Ok(pull)
     }
@@ -2332,11 +2440,11 @@ impl DeliveryOperations {
                 "No matching pull request was found for this task",
             ));
         };
-        let observed = self
-            .for_task(control.task_id.as_str())
-            .await?
+        let port = self.for_task(control.task_id.as_str()).await?;
+        let observed = port
             .observe_pull_request(repository, branch, Some(number))
             .await?;
+        self.record_observed_conflict(control.task_id.as_str(), &port, &observed);
         if !observed.exists {
             return Err(delivery_failure(
                 "pull_request_closed",
@@ -3130,6 +3238,7 @@ pub(crate) mod tests {
             head_sha: "head".into(),
             state: crate::tasks::control::PullRequestState::Open,
             merged_at: None,
+            has_merge_conflicts: None,
         });
         assert_eq!(
             observe_for_root(Path::new(""), &local).await.unwrap().0,
@@ -3221,6 +3330,7 @@ pub(crate) mod tests {
             head_sha: head.into(),
             state: PullRequestState::Merged,
             merged_at: None,
+            has_merge_conflicts: None,
         };
         // No accepted decision: GitHub's merge is recorded truthfully as external.
         let (directory, operations, task_id, head) = workflow_task("independent_review");
@@ -3826,5 +3936,175 @@ pub(crate) mod tests {
         );
         wait.fingerprint = "observation:the base".into();
         assert!(!delivery_wait_unchanged(&wait, &observed));
+    }
+
+    #[test]
+    fn set_pull_request_preserves_open_conflict_only_on_same_head_and_passive_observation_updates_without_bumping_updated_at()
+     {
+        let (directory, operations, task_id, head) = workflow_task("standard");
+        let open_conflict = PullRequestReference {
+            repository: "owner/repo".into(),
+            number: 7,
+            url: "https://github.com/owner/repo/pull/7".into(),
+            head_sha: head.clone(),
+            state: PullRequestState::Open,
+            merged_at: None,
+            has_merge_conflicts: Some(true),
+        };
+        operations
+            .set_pull_request(&task_id, Some(&open_conflict), false)
+            .unwrap();
+        assert_eq!(
+            operations
+                .get(&task_id)
+                .unwrap()
+                .pull_request
+                .unwrap()
+                .has_merge_conflicts,
+            Some(true)
+        );
+
+        // REST-like update with no mergeability info preserves open conflict while headSha is unchanged.
+        let rest_same_head = PullRequestReference {
+            has_merge_conflicts: None,
+            ..open_conflict.clone()
+        };
+        operations
+            .set_pull_request(&task_id, Some(&rest_same_head), false)
+            .unwrap();
+        assert_eq!(
+            operations
+                .get(&task_id)
+                .unwrap()
+                .pull_request
+                .unwrap()
+                .has_merge_conflicts,
+            Some(true)
+        );
+
+        // A new headSha clears the prior conflict flag on a REST update.
+        let rest_new_head = PullRequestReference {
+            head_sha: "b".repeat(40),
+            has_merge_conflicts: None,
+            ..open_conflict.clone()
+        };
+        operations
+            .set_pull_request(&task_id, Some(&rest_new_head), false)
+            .unwrap();
+        assert_eq!(
+            operations
+                .get(&task_id)
+                .unwrap()
+                .pull_request
+                .unwrap()
+                .has_merge_conflicts,
+            None
+        );
+
+        // Passive conflict observation persists and clears via CAS without bumping updated_at.
+        let database = operations.open(OpenMode::ReadWrite).unwrap();
+        let before_updated: String = database
+            .connection()
+            .query_row(
+                "SELECT updated_at FROM suplex_task_controls WHERE task_id = ?1",
+                [&task_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let dirty = Observation {
+            exists: true,
+            number: Some(7),
+            state: Some("open".into()),
+            head_sha: Some("b".repeat(40)),
+            mergeable: Some("MERGEABLE".into()),
+            merge_state_status: Some("DIRTY".into()),
+            ..Observation::default()
+        };
+        assert!(record_pull_request_conflict_observation(&database, &task_id, &dirty).unwrap());
+        assert!(!record_pull_request_conflict_observation(&database, &task_id, &dirty).unwrap());
+        let after_dirty_updated: String = database
+            .connection()
+            .query_row(
+                "SELECT updated_at FROM suplex_task_controls WHERE task_id = ?1",
+                [&task_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(after_dirty_updated, before_updated);
+        assert_eq!(
+            operations
+                .get(&task_id)
+                .unwrap()
+                .pull_request
+                .unwrap()
+                .has_merge_conflicts,
+            Some(true)
+        );
+
+        // Resolved observation clears conflict without bumping updated_at.
+        let clean = Observation {
+            mergeable: Some("MERGEABLE".into()),
+            merge_state_status: Some("CLEAN".into()),
+            ..dirty.clone()
+        };
+        assert!(record_pull_request_conflict_observation(&database, &task_id, &clean).unwrap());
+        assert_eq!(
+            operations
+                .get(&task_id)
+                .unwrap()
+                .pull_request
+                .unwrap()
+                .has_merge_conflicts,
+            None
+        );
+        let after_clean_updated: String = database
+            .connection()
+            .query_row(
+                "SELECT updated_at FROM suplex_task_controls WHERE task_id = ?1",
+                [&task_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(after_clean_updated, before_updated);
+
+        // Non-open states never retain has_merge_conflicts even if explicitly supplied.
+        let closed = PullRequestReference {
+            state: PullRequestState::Closed,
+            has_merge_conflicts: Some(true),
+            ..open_conflict.clone()
+        };
+        operations
+            .set_pull_request(&task_id, Some(&closed), false)
+            .unwrap();
+        assert_eq!(
+            operations
+                .get(&task_id)
+                .unwrap()
+                .pull_request
+                .unwrap()
+                .has_merge_conflicts,
+            None
+        );
+        let merged = PullRequestReference {
+            state: PullRequestState::Merged,
+            merged_at: Some("2026-09-25T00:00:00.000Z".into()),
+            has_merge_conflicts: Some(true),
+            ..open_conflict
+        };
+        operations
+            .set_pull_request(&task_id, Some(&merged), false)
+            .unwrap();
+        assert_eq!(
+            operations
+                .get(&task_id)
+                .unwrap()
+                .pull_request
+                .unwrap()
+                .has_merge_conflicts,
+            None
+        );
+
+        drop(database);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

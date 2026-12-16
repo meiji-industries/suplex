@@ -1,10 +1,17 @@
+import { QueryClientContext, type QueryClient } from "@tanstack/react-query";
+import { useContext, useEffect } from "react";
 import { Archive, ArchiveRestore, ArrowUpToLine, Copy, ExternalLink, FastForward, GitMerge, GitPullRequest, Inbox, Link, ListPlus, Pencil, Play, RefreshCw, Square, SquarePen, Wrench, type LucideIcon } from "lucide-react";
+import type { PullRequestReference } from "../../../contracts/generated/PullRequestReference.js";
+import type { TaskListTask } from "../../../contracts/task-responses.js";
 import type { Task } from "../../../contracts/tasks.js";
 import { taskPath } from "../../../lib/api.js";
 import { copyToClipboard } from "../../../lib/clipboard.js";
+import { useOptionalCompanyContext } from "../../../shell/company-context.js";
+import { pullRequestHasMergeConflicts } from "../merge-conflict-badge.js";
 import { supportsDeliveryTarget } from "./delivery-target-capabilities.js";
 import { checkRunStatus, useTaskChecks, type TaskChecks } from "./task-checks.js";
 import { addTaskNote, continueTaskDelivery, runTaskAction, type TaskAction } from "./task-api.js";
+import { taskListKey } from "./task-queries.js";
 
 /**
  * The task actions that the task options menu, the queue status, the pull request card, and the command menu show.
@@ -86,16 +93,90 @@ export type PullRequestObservation = {
   observed: NonNullable<TaskChecks["pullRequestState"]> | null;
   runs: TaskChecks["runs"];
   mergeBlocks: string[];
+  hasMergeConflicts: boolean;
   continuing: boolean;
   canPublish: boolean;
   canMerge: boolean;
   canFixCi: boolean;
 };
 
+function withPullRequestConflict<T extends { pullRequest: PullRequestReference | null }>(
+  item: T,
+  pullRequestNumber: number,
+  conflicting: boolean,
+): T {
+  const pull = item.pullRequest;
+  if (!pull || pull.number !== pullRequestNumber) return item;
+  const nextConflict = pull.state === "open" && conflicting;
+  const currentConflict = Boolean(pull.hasMergeConflicts);
+  if (nextConflict === currentConflict && (nextConflict || pull.hasMergeConflicts === undefined)) {
+    return item;
+  }
+  const nextPull: PullRequestReference = {
+    repository: pull.repository,
+    number: pull.number,
+    url: pull.url,
+    headSha: pull.headSha,
+    state: pull.state,
+    mergedAt: pull.mergedAt,
+    ...(nextConflict ? { hasMergeConflicts: true } : {}),
+  };
+  return {
+    ...item,
+    pullRequest: nextPull,
+  };
+}
+
+function syncPullRequestConflictCache(
+  client: QueryClient,
+  userId: string,
+  companyId: string,
+  taskId: string,
+  pullRequestNumber: number,
+  conflicting: boolean,
+): void {
+  for (const [key, current] of client.getQueriesData<Task>({ queryKey: ["task-observation", userId, companyId] })) {
+    if (key[4] !== "task" || !current || current.id !== taskId) continue;
+    const updated = withPullRequestConflict(current, pullRequestNumber, conflicting);
+    if (updated !== current) client.setQueryData<Task>(key, updated);
+  }
+  for (const archived of [false, true]) {
+    const listKey = taskListKey(userId, companyId, archived);
+    const current = client.getQueryData<TaskListTask[]>(listKey);
+    if (!current) continue;
+    let changed = false;
+    const next = current.map(row => {
+      if (row.id !== taskId) return row;
+      const updated = withPullRequestConflict(row, pullRequestNumber, conflicting);
+      if (updated !== row) changed = true;
+      return updated;
+    });
+    if (changed) client.setQueryData<TaskListTask[]>(listKey, next);
+  }
+}
+
 /** The checks read of the pull request card. Each reader of one task shares the same poll. */
-export function usePullRequestChecks(task: Pick<Task, "id" | "pullRequest"> | null): { checks: TaskChecks | null; error: string } {
+export function usePullRequestChecks(
+  task: (Pick<Task, "id" | "pullRequest"> & Partial<Pick<Task, "companyId">>) | null,
+): { checks: TaskChecks | null; error: string } {
   const pullRequest = task?.pullRequest;
-  return useTaskChecks(pullRequest ? task.id : null, pullRequest ? `${pullRequest.number}:${pullRequest.state}:${pullRequest.headSha}` : null);
+  const result = useTaskChecks(pullRequest ? task.id : null, pullRequest ? `${pullRequest.number}:${pullRequest.state}:${pullRequest.headSha}` : null);
+  const client = useContext(QueryClientContext);
+  const company = useOptionalCompanyContext();
+  const userId = company?.user?.id;
+  const companyId = task?.companyId ?? company?.currentCompany?.id;
+  const taskId = task?.id;
+  const pullRequestNumber = pullRequest?.number;
+  const available = result.checks?.available === true;
+  const conflicting = available
+    && result.checks?.pullRequestState !== "merged"
+    && result.checks?.pullRequestState !== "closed"
+    && Boolean(result.checks?.hasMergeConflicts);
+  useEffect(() => {
+    if (!available || !client || !userId || !companyId || !taskId || pullRequestNumber === undefined) return;
+    syncPullRequestConflictCache(client, userId, companyId, taskId, pullRequestNumber, conflicting);
+  }, [available, client, userId, companyId, taskId, pullRequestNumber, conflicting]);
+  return result;
 }
 
 /** The pull request card state from the task and its latest checks read. */
@@ -103,11 +184,13 @@ export function pullRequestObservation(task: Task, checks: TaskChecks | null): P
   const merged = checks?.available ? checks.pullRequestState === "merged" : task.deliveryTarget === "merged" && task.status === "delivered";
   const observed = checks?.available ? checks.pullRequestState ?? null : null;
   const runs = checks?.available ? checks.runs : [];
+  const hasMergeConflicts = !merged && observed !== "closed" && (checks?.available ? Boolean(checks.hasMergeConflicts) : pullRequestHasMergeConflicts(task.pullRequest));
   const actionable = task.status === "delivered" && !task.archivedAt && !merged;
   const repository = task.configuration.integration?.repository;
   return {
     merged, observed, runs,
     mergeBlocks: checks?.available && !merged ? checks.mergeBlocks ?? [] : [],
+    hasMergeConflicts,
     continuing: task.status === "active" && task.deliveryTarget === "pull_request_ready",
     canPublish: actionable && task.deliveryTarget === "pull_request_draft" && observed !== "ready" && supportsDeliveryTarget(repository, "pull_request_ready"),
     canMerge: actionable && (task.deliveryTarget === "pull_request_draft" || task.deliveryTarget === "pull_request_ready") && supportsDeliveryTarget(repository, "merged"),

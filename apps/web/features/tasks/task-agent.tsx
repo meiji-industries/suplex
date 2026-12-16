@@ -14,7 +14,7 @@ import { Textarea } from "../../components/ui/textarea.js";
 import { TaskRoleSelector } from "./task-role-selectors.js";
 import type { TaskActivity } from "./task-work.js";
 import { AgentSummary } from "../agents/agent-display.js";
-import { taskAgentLabel, taskRoleAgent, taskRoleSnapshot as roleProfile, useTaskProfiles, type TaskAgentRole } from "./lib/task-role-profile.js";
+import { taskAgentLabel, taskRoleAgent, taskRoleSnapshot as roleProfile, agentSelectionUnchanged, useTaskProfiles, type TaskAgentRole } from "./lib/task-role-profile.js";
 
 const roleSession = (activity: TaskActivity, role: TaskAgentRole) => activity.sessions.find(session => session.current && (role === "root" ? session.kind === "root" : session.kind === "worker" && session.advisorRole === (role === "worker" ? null : role)));
 
@@ -36,7 +36,7 @@ export function TaskAgent({ task, role, onChange, onActivityChange }: {
   const selected = profileId || (intent ? roleProfile(intent.task, role).profileId : "");
   const question = intent?.task.status === "waiting_human" ? intent.task.humanQuestion : null;
   const canResume = question?.kind === "question" && !question.requiresCommandCleanup;
-  const noChange = selected === (intent ? roleProfile(intent.task, role).profileId : "") && !direction.trim() && !resume;
+  const noChange = agentSelectionUnchanged({ selected, snapshot: intent ? roleProfile(intent.task, role) : null, profiles, direction, resume });
   const providerInstances = useProjectProviderInstances(task.projectId, open);
   const allowed = profiles.filter(item => item.role === (role === "worker" ? "worker" : "root") && !item.archivedAt && isProfileAllowed(intent?.task.configuration.providerPolicy, item, providerInstances.instances));
   const openDialog = async () => {

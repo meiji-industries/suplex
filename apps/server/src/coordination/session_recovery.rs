@@ -191,7 +191,20 @@ pub async fn finish_delegate_turn(
             } else {
                 format!(" ({reason})")
             };
-            Err(format!("The {label} turn ended with state {state}{detail}"))
+            let note = text.trim();
+            if note.is_empty() {
+                Err(format!("The {label} turn ended with state {state}{detail}"))
+            } else {
+                let snippet: String = note.chars().take(400).collect();
+                let suffix = if note.chars().count() > 400 {
+                    "..."
+                } else {
+                    ""
+                };
+                Err(format!(
+                    "The {label} turn ended with state {state}{detail}: {snippet}{suffix}"
+                ))
+            }
         };
         let outcome =
             verify_advisor_outcome(database_path, &session.task_id, &input, outcome).await;
@@ -802,7 +815,10 @@ async fn complete_root_if_terminal(
             )?;
         } else {
             let reason = if observation.reason.is_empty()
-                || observation.reason == "native_startup_failed" && !text.is_empty()
+                || matches!(
+                    observation.reason,
+                    "native_startup_failed" | "permission_rejected"
+                ) && !text.is_empty()
             {
                 text.as_str()
             } else {
@@ -2586,6 +2602,88 @@ mod tests {
             crate::tasks::control::TaskStatus::Active
         );
         assert!(resumed.control.workflow_state.provider_auth.is_none());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn permission_rejected_turns_surface_concrete_cause_for_advisor_and_coordinator() {
+        let (directory, mut database, root) = fixture("independent_review");
+        let diagnostic = "Antigravity ended the turn after tool permission was denied (reject_once) for execute command `cargo test`.";
+        let _reviewer = root_session_store::launch_advisor(
+            &mut database,
+            &root,
+            "reviewer",
+            "Review the diff",
+            &advisor_input("reviewer", None),
+            Utc::now(),
+        )
+        .unwrap();
+        let session = root_session_store::current_delegate(&database, &root.task_id, "delegate")
+            .unwrap()
+            .unwrap();
+        let turn = root_session_store::pending_turns(&database, &session.id)
+            .unwrap()
+            .remove(0);
+        let database_path = directory.join("suplex.sqlite");
+        assert!(
+            finish_delegate_turn(
+                &mut database,
+                &database_path,
+                TerminalDelegateTurn {
+                    session: &session,
+                    native_session_id: "antigravity-review",
+                    turn: &turn,
+                    state: "error",
+                    reason: "permission_rejected",
+                    text: diagnostic,
+                    base: json!({"state":"error","native":{},"reason":"permission_rejected","text":diagnostic}),
+                }
+            )
+            .await
+            .unwrap()
+        );
+        let state = serde_json::to_value(
+            root_session_store::workflow_state(&database, &root.task_id).unwrap(),
+        )
+        .unwrap();
+        let invalid = state["reviews"][0]["invalidReason"].as_str().unwrap();
+        assert!(invalid.contains("permission_rejected"), "{invalid}");
+        assert!(invalid.contains("cargo test"), "{invalid}");
+
+        let root_turn =
+            root_session_store::send_note(&mut database, &root.task_id, "Observe", Utc::now())
+                .unwrap();
+        root_session_store::mark_prompted(&mut database, &root_turn, None, Utc::now()).unwrap();
+        let harness = AuthErrorHarness {
+            text: diagnostic,
+            native: json!({}),
+        };
+        let observation = PromptObservation {
+            state: PromptState::Error,
+            admission_observed: true,
+            retry_allowed: false,
+            reason: "permission_rejected",
+            unsettled_tool_ids: Vec::new(),
+            native_final_observed: true,
+            process_running: false,
+            execution_uncertain: false,
+        };
+        assert!(
+            complete_root_if_terminal(
+                &mut database,
+                &database_path,
+                &harness,
+                &root,
+                &root_turn,
+                &observation,
+            )
+            .await
+            .unwrap()
+        );
+        let after = root_session_store::root_observation_rows(&database, &root.task_id).unwrap();
+        let question = after.control.human_question.as_deref().unwrap_or_default();
+        assert!(question.contains("cargo test"), "{question}");
+        assert!(question.contains("reject_once"), "{question}");
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

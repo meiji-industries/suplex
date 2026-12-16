@@ -80,6 +80,19 @@ async function handle(message) {
       saveSession(session);
       const text = params.prompt.map((block) => block.text ?? "").join("");
       const sid = params.sessionId;
+      if (text.includes("ABORT_ON_DENY")) {
+        update(sid, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Thinking." } });
+        const call = { toolCallId: "call_deny", title: "Run cargo test", kind: "execute", rawInput: { CommandLine: "cargo test" } };
+        update(sid, { sessionUpdate: "tool_call", status: "pending", ...call });
+        const answer = await request("session/request_permission", { sessionId: sid, toolCall: call, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "always", name: "Always", kind: "allow_always" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] });
+        const allowed = answer.outcome?.optionId === "allow" || answer.outcome?.optionId === "always";
+        if (!allowed) {
+          return reply({ stopReason: "end_turn" });
+        }
+        update(sid, { sessionUpdate: "tool_call_update", toolCallId: call.toolCallId, status: "completed", content: [{ type: "content", content: { type: "text", text: "ok" } }] });
+        update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done." } });
+        return reply({ stopReason: "end_turn" });
+      }
       update(sid, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Thinking." } });
       update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Turn ${session.turns} on ${session.model}/${session.thinking}.` } });
       if (text.includes("LATE")) {
@@ -98,6 +111,7 @@ async function handle(message) {
         return;
       }
       for (const [marker, call] of [
+        ["READONLY_SEARCH", { toolCallId: "call_search", title: "Run rg", kind: "execute", rawInput: { CommandLine: 'rg -n "alpha|beta|gamma" apps/ tests/' } }],
         ["RUN_TOOL", { toolCallId: "call_run", title: "Run pnpm test", kind: "execute", rawInput: { CommandLine: "pnpm test" } }],
         ["EDIT", { toolCallId: "call_edit", title: "Edit a.rs", kind: "edit", locations: [{ path: "a.rs" }] }],
         ["MCP", { toolCallId: "call_mcp", title: "Run mcp_suplex_root_observe", kind: "other", rawInput: { ServerName: "suplex_root", ToolName: "observe", Arguments: { taskId: "task_1" } } }],

@@ -84,7 +84,9 @@ mod agent_selection_tests {
     fn turns(fixture: &Fixture, session_id: &str) -> Vec<String> {
         let mut statement = fixture.database.connection().prepare("SELECT prompt_text FROM suplex_task_turns WHERE session_id = ?1 ORDER BY created_at, id").unwrap();
         statement
-            .query_map([session_id], |row| row.get(0))
+            .query_map([session_id], |row| {
+                crate::coordination::persistence::decode_turn_text(row, 0)
+            })
             .unwrap()
             .map(Result::unwrap)
             .collect()

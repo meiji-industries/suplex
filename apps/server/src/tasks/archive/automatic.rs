@@ -9,7 +9,7 @@
 //! A task with uncommitted files, a busy agent, or any other failure stays as
 //! it is, and a later pass tries it again.
 
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
@@ -28,6 +28,7 @@ use crate::{
         control::TaskStatus,
         repository::TaskRecord,
     },
+    terminals::host::HostTerminals,
 };
 
 /// How often the host looks for delivered and cancelled tasks to archive.
@@ -170,7 +171,11 @@ fn record_archive(database_path: &Path, task: &TaskRecord) -> DatabaseResult<()>
 }
 
 /// Run a pass when the host starts and then every [`PERIOD`] until shutdown.
-pub fn spawn(database_path: std::path::PathBuf, shutdown: watch::Receiver<bool>) {
+pub fn spawn(
+    database_path: std::path::PathBuf,
+    host_terminals: Arc<HostTerminals>,
+    shutdown: watch::Receiver<bool>,
+) {
     let observed = shutdown.clone();
     tokio::spawn(crate::tasks::host::poll_periodically(
         PERIOD,
@@ -178,8 +183,19 @@ pub fn spawn(database_path: std::path::PathBuf, shutdown: watch::Receiver<bool>)
         "Automatic archive",
         move || {
             let path = database_path.clone();
+            let terminals = host_terminals.clone();
             let shutdown = observed.clone();
-            async move { sweep(&path, &shutdown, Utc::now()).await.map(|_| ()) }
+            async move {
+                let now = Utc::now();
+                let auto_result = sweep(&path, &shutdown, now).await.map(|_| ());
+                if !*shutdown.borrow()
+                    && let Err(error) =
+                        super::retention::sweep(&path, &terminals, &shutdown, now).await
+                {
+                    eprintln!("Archive retention sweep will retry: {error}");
+                }
+                auto_result
+            }
         },
     ));
 }

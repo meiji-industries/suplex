@@ -119,7 +119,7 @@ pub fn record(
                 .collect::<std::collections::HashSet<_>>();
             let saved = connection
                 .prepare(
-                    "SELECT message_id FROM suplex_task_usage WHERE task_id = ?1 AND session_id = ?2",
+                    "SELECT message_id FROM suplex_task_usage WHERE task_id = ?1 AND session_id = ?2 AND message_id NOT LIKE 'rollup:%'",
                 )?
                 .query_map(params![task_id, entry.session_id], |row| {
                     row.get::<_, String>(0)
@@ -127,7 +127,7 @@ pub fn record(
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for message_id in saved.iter().filter(|id| !kept.contains(id.as_str())) {
                 connection.execute(
-                    "DELETE FROM suplex_task_usage WHERE task_id = ?1 AND session_id = ?2 AND message_id = ?3",
+                    "DELETE FROM suplex_task_usage WHERE task_id = ?1 AND session_id = ?2 AND message_id = ?3 AND message_id NOT LIKE 'rollup:%'",
                     params![task_id, entry.session_id, message_id],
                 )?;
             }

@@ -127,7 +127,7 @@ mod tests {
         assert!(!worker_replacement_ready(&database, next_id).unwrap());
         let saved: (String, String, String) = database.connection().query_row(
             "SELECT prompt_text,prompt_hash,assignment_hash FROM suplex_task_turns WHERE session_id = ?1", [next_id],
-            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+            |row| Ok((crate::coordination::persistence::decode_turn_text(row, 0)?,row.get(1)?,row.get(2)?)),
         ).unwrap();
         assert!(saved.0.starts_with("Worker assignment: build\n\nFresh Worker handoff:\nReason for replacement: Change strategy"));
         assert!(saved.0.contains("Latest Worker result (verify its claims against source and command evidence):\nMade a partial change."));
@@ -181,7 +181,7 @@ mod tests {
             .query_row(
                 "SELECT prompt_text FROM suplex_task_turns WHERE session_id = ?1",
                 [second.id.as_str()],
-                |row| row.get(0),
+                |row| crate::coordination::persistence::decode_turn_text(row, 0),
             )
             .unwrap();
         assert_eq!(latest.matches("Fresh Worker handoff:").count(), 1);
@@ -266,7 +266,12 @@ mod tests {
             .query_row(
                 "SELECT prompt_text,prompt_hash FROM suplex_task_turns WHERE session_id = ?1",
                 [&first_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| {
+                    Ok((
+                        crate::coordination::persistence::decode_turn_text(row, 0)?,
+                        row.get(1)?,
+                    ))
+                },
             )
             .unwrap();
         assert!(first_prompt.0.contains("Keep the release notes intact."));
@@ -343,7 +348,7 @@ mod tests {
             .query_row(
                 "SELECT prompt_text FROM suplex_task_turns WHERE session_id = ?1",
                 [second_root.id.as_str()],
-                |row| row.get(0),
+                |row| crate::coordination::persistence::decode_turn_text(row, 0),
             )
             .unwrap();
         assert!(second_prompt.contains(

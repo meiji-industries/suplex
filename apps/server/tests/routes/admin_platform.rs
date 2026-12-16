@@ -114,7 +114,7 @@ mod tests {
         assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
         assert_eq!(
             json_body(&body),
-            json!({"minFreeDiskGb":5,"defaultBudgetUsd":15,"defaultMaxTurns":40,"hostTerminalEnabled":false,"telemetryEnabled":true,"autoArchiveAfterDays":30,"updateChannel":"stable"})
+            json!({"minFreeDiskGb":5,"defaultBudgetUsd":15,"defaultMaxTurns":40,"hostTerminalEnabled":false,"telemetryEnabled":true,"autoArchiveAfterDays":30,"archiveRetentionDays":30,"updateChannel":"stable"})
         );
         let patch = |body: &str| {
             fixture.call(
@@ -126,7 +126,7 @@ mod tests {
         };
         assert_eq!(
             json_body(&patch(r#"{"minFreeDiskGb":7.5}"#).await.2),
-            json!({"minFreeDiskGb":7.5,"defaultBudgetUsd":15,"defaultMaxTurns":40,"hostTerminalEnabled":false,"telemetryEnabled":true,"autoArchiveAfterDays":30,"updateChannel":"stable"})
+            json!({"minFreeDiskGb":7.5,"defaultBudgetUsd":15,"defaultMaxTurns":40,"hostTerminalEnabled":false,"telemetryEnabled":true,"autoArchiveAfterDays":30,"archiveRetentionDays":30,"updateChannel":"stable"})
         );
         assert_eq!(
             json_body(
@@ -134,7 +134,7 @@ mod tests {
                     .await
                     .2
             ),
-            json!({"minFreeDiskGb":7.5,"defaultBudgetUsd":20,"defaultMaxTurns":30,"hostTerminalEnabled":false,"telemetryEnabled":true,"autoArchiveAfterDays":30,"updateChannel":"stable"})
+            json!({"minFreeDiskGb":7.5,"defaultBudgetUsd":20,"defaultMaxTurns":30,"hostTerminalEnabled":false,"telemetryEnabled":true,"autoArchiveAfterDays":30,"archiveRetentionDays":30,"updateChannel":"stable"})
         );
         assert_eq!(
             json_body(&patch(r#"{"hostTerminalEnabled":true}"#).await.2)["hostTerminalEnabled"],
@@ -147,7 +147,7 @@ mod tests {
                     .await
                     .2
             ),
-            json!({"minFreeDiskGb":7.5,"defaultBudgetUsd":20,"defaultMaxTurns":30,"hostTerminalEnabled":true,"telemetryEnabled":true,"autoArchiveAfterDays":30,"updateChannel":"stable"})
+            json!({"minFreeDiskGb":7.5,"defaultBudgetUsd":20,"defaultMaxTurns":30,"hostTerminalEnabled":true,"telemetryEnabled":true,"autoArchiveAfterDays":30,"archiveRetentionDays":30,"updateChannel":"stable"})
         );
         assert_eq!(
             json_body(&patch(r#"{"autoArchiveAfterDays":0}"#).await.2)["autoArchiveAfterDays"],
@@ -156,6 +156,14 @@ mod tests {
         assert_eq!(
             json_body(&patch(r#"{"autoArchiveAfterDays":45}"#).await.2)["autoArchiveAfterDays"],
             45
+        );
+        assert_eq!(
+            json_body(&patch(r#"{"archiveRetentionDays":0}"#).await.2)["archiveRetentionDays"],
+            0
+        );
+        assert_eq!(
+            json_body(&patch(r#"{"archiveRetentionDays":60}"#).await.2)["archiveRetentionDays"],
+            60
         );
         // The update channel is stored with the host settings the update check reads.
         assert_eq!(
@@ -186,6 +194,9 @@ mod tests {
             r#"{"autoArchiveAfterDays":-1}"#,
             r#"{"autoArchiveAfterDays":1.5}"#,
             r#"{"autoArchiveAfterDays":"30"}"#,
+            r#"{"archiveRetentionDays":-1}"#,
+            r#"{"archiveRetentionDays":1.5}"#,
+            r#"{"archiveRetentionDays":"30"}"#,
         ] {
             assert_eq!(patch(invalid).await.0, StatusCode::BAD_REQUEST, "{invalid}");
         }

@@ -191,6 +191,21 @@ impl TaskProfile {
             && crate::profiles::provider_instances::supports_instances(self.provider.as_str())
     }
 
+    /// True when both snapshots run the agent with the same settings. Absent
+    /// instance fields count as no instance and an absent account mode as
+    /// `single`, as the effective accessors read them. `account_bound` is a
+    /// session marker, not a profile setting, so it is not compared.
+    pub fn same_settings(&self, other: &TaskProfile) -> bool {
+        self.profile_id == other.profile_id
+            && self.provider == other.provider
+            && self.model == other.model
+            && self.reasoning_level == other.reasoning_level
+            && self.service_tier == other.service_tier
+            && self.provider_instance_id() == other.provider_instance_id()
+            && self.instance_home_directory() == other.instance_home_directory()
+            && self.effective_account_mode() == other.effective_account_mode()
+    }
+
     /// A cascading snapshot whose account Suplex already selected.
     pub fn has_bound_account(&self) -> bool {
         self.is_cascading() && self.account_bound == Some(true)

@@ -2188,9 +2188,12 @@ fn current_delegate_session(
     ).optional()?)
 }
 
-/// True when the same selection is already saved (an idempotent retry). A
+/// True when the same selection is already saved and the role already runs
+/// the profile's current settings (an idempotent retry). The same request for
+/// a profile edited since it was applied applies the edited settings. A
 /// selection made against another agent than the current one is refused.
 fn selection_applied(
+    database: &SuplexDatabase,
     state: &WorkflowState,
     request: &AgentSelection,
     previous_profile: &TaskProfile,
@@ -2200,7 +2203,10 @@ fn selection_applied(
         .agent_selections
         .as_ref()
         .and_then(|selections| selections.get(&request.role));
-    if saved == Some(request) && previous_profile.profile_id == request.profile_id {
+    if saved == Some(request)
+        && previous_profile.profile_id == request.profile_id
+        && selected_settings_applied(database, request, previous_profile)?
+    {
         return Ok(true);
     }
     if previous_profile.profile_id != request.expected_profile_id
@@ -2213,6 +2219,22 @@ fn selection_applied(
         .into());
     }
     Ok(false)
+}
+
+/// True unless the selected profile now resolves to other settings than the
+/// role's snapshot. An archived or deleted profile has no newer settings.
+fn selected_settings_applied(
+    database: &SuplexDatabase,
+    request: &AgentSelection,
+    snapshot: &TaskProfile,
+) -> DatabaseResult<bool> {
+    let role = if request.role == SessionKind::Worker.as_str() {
+        "worker"
+    } else {
+        "root"
+    };
+    Ok(read_profile(database, &request.profile_id, role)?
+        .is_none_or(|profile| profile.same_settings(snapshot)))
 }
 
 /// The role must be the Worker or an Advisor role of the task's workflow.
@@ -2417,7 +2439,7 @@ pub fn select_delegate(
             None => &control.worker_profile,
         };
         let current = current_delegate_session(database, task_id, advisor_role)?;
-        if selection_applied(&state, request, previous_profile, current.as_ref())? {
+        if selection_applied(database, &state, request, previous_profile, current.as_ref())? {
             return Ok(());
         }
         let profile = selection_profile(database, &rows, request, "The selected agent profile does not exist.")?;

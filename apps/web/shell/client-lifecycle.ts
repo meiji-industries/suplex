@@ -1,3 +1,5 @@
+import { isAuthSuspended, markAuthExpired } from "../lib/auth-session.js";
+
 const storageKey = "suplex-tab-id";
 let tabId: string | undefined;
 let documentId: string | undefined;
@@ -25,6 +27,7 @@ function csrfToken(): string | undefined {
 }
 
 export function reportClientLifecycle(state: "startup" | "resumed" | "api_activity" | "pageshow" | "pagehide" | "visible" | "hidden" | "online" | "offline"): void {
+  if (isAuthSuspended()) return;
   try {
     const token = csrfToken();
     const clientId = clientTabId();
@@ -37,6 +40,8 @@ export function reportClientLifecycle(state: "startup" | "resumed" | "api_activi
       keepalive: state === "pagehide" || state === "hidden",
       headers: { "Content-Type": "application/json", "X-CSRF-V1": token, "X-Suplex-Tab-Id": clientId },
       body: JSON.stringify({ state, tabId: clientId, documentId, clientTime: new Date().toISOString(), visible: document.visibilityState === "visible", online: navigator.onLine }),
+    }).then((response) => {
+      if (response.status === 401) markAuthExpired();
     }).catch(() => undefined);
   } catch { /* Telemetry cannot block the page. */ }
 }

@@ -4,6 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { flushSync } from "react-dom";
 
 import { companySettingsPath, readJsonUnchecked, withCompany, type ApiCompany, type ApiUser, type CompanyStatus } from "../lib/api.js";
+import { isAuthSuspended, subscribeAuthState } from "../lib/auth-session.js";
 import type { AvatarRecord, AvatarUpdateBody } from "../contracts/avatars.js";
 import type { BillingSummary } from "../contracts/billing.js";
 import { navigate } from "./navigation-state.js";
@@ -113,11 +114,23 @@ export function CompanyProvider({ children }: { children: ReactNode }): ReactEle
     }
   }, [resolveSelection]);
 
+  useEffect(() => subscribeAuthState(() => {
+    if (!isAuthSuspended()) return;
+    setUser(undefined);
+    setCompanies([]);
+    setCurrentCompany(undefined);
+    window.localStorage.removeItem(activeCompanyStorageKey);
+  }), []);
+
   useEffect(() => {
     // These caches were written before company data was scoped to the active
     // authenticated session. Do not render or retain their tenant metadata.
     window.localStorage.removeItem(companiesStorageKey);
     window.localStorage.removeItem(userStorageKey);
+    if (isAuthSuspended()) {
+      setLoading(false);
+      return;
+    }
     let cancelled = false;
     void Promise.all([
       readJsonUnchecked<{ user: ApiUser }>("/api/auth/me"),
@@ -224,7 +237,7 @@ export function CompanyProvider({ children }: { children: ReactNode }): ReactEle
   // without a visit to Settings > Billing.
   const planReading = useRef(false);
   const readPlan = useCallback((): void => {
-    if (planReading.current) return;
+    if (planReading.current || isAuthSuspended()) return;
     planReading.current = true;
     void getBillingSummary().then(applyBillingSummary, () => undefined).finally(() => { planReading.current = false; });
   }, [applyBillingSummary]);

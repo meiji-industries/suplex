@@ -14,6 +14,7 @@ import { TaskDataProvider } from "../features/tasks/task-data.js";
 import { DesktopHostBar } from "./desktop-host-bar.js";
 import { useExperiments } from "./experiments-api.js";
 import { BrowserAnalytics } from "./browser-analytics-provider.js";
+import { useAuthSuspended } from "../lib/auth-session.js";
 
 import { AdminView } from "../features/admin/admin.js";
 import { CompanySettingsView } from "../features/settings/company-settings.js";
@@ -100,6 +101,7 @@ function locationKey(): string {
 
 export function AppRouter(): ReactElement {
   const [route, setRoute] = useState(locationKey);
+  const authSuspended = useAuthSuspended();
   useEffect(() => {
     const updateRoute = (): void => startTransition(() => setRoute(locationKey()));
     const intercept = (event: MouseEvent): void => {
@@ -121,8 +123,7 @@ export function AppRouter(): ReactElement {
     const state = new URLSearchParams(window.location.search).get("state");
     return <AccountLoginView preview previewState={state === "browser" || state === "email" ? state : undefined} />;
   }
-  if (window.__SUPLEX_VIEW__ === "auth") return <SystemHealthProvider initialSnapshot={window.__SUPLEX_HEALTH__}><AccountLoginView /><DesktopHostBar /></SystemHealthProvider>;
-  if (window.__SUPLEX_VIEW__ === "account-login") return <SystemHealthProvider initialSnapshot={window.__SUPLEX_HEALTH__}><AccountLoginView /><DesktopHostBar /></SystemHealthProvider>;
+  if (authSuspended || window.__SUPLEX_VIEW__ === "auth" || window.__SUPLEX_VIEW__ === "account-login") return <SystemHealthProvider initialSnapshot={window.__SUPLEX_HEALTH__}><AccountLoginView /><DesktopHostBar /></SystemHealthProvider>;
   if (window.__SUPLEX_VIEW__ === "oauth-consent") return <SystemHealthProvider initialSnapshot={window.__SUPLEX_HEALTH__}><OAuthConsentView /><DesktopHostBar /></SystemHealthProvider>;
   const shellKey = activityShellKey(window.location.pathname);
   const view = <AppView key={route} />;

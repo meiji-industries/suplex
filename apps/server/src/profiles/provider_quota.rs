@@ -20,6 +20,33 @@ pub struct RateLimitFailure {
 
 /// Default cooldown when a provider reports quota exhaustion without a parseable reset timestamp.
 pub const DEFAULT_COOLDOWN_MINUTES: i64 = 15;
+/// Maximum cooldown latched from a provider-reported reset timestamp so malformed far-future
+/// values can never wedge an account indefinitely.
+pub const MAX_RATE_LIMIT_COOLDOWN_DAYS: i64 = 14;
+
+/// Bounds a provider-reported reset time into `(now, now + MAX_RATE_LIMIT_COOLDOWN_DAYS]`,
+/// falling back to `now + DEFAULT_COOLDOWN_MINUTES` when missing or not in the future.
+pub fn bound_rate_limit_cooldown(
+    resets_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> DateTime<Utc> {
+    let max_until = now + Duration::days(MAX_RATE_LIMIT_COOLDOWN_DAYS);
+    match resets_at {
+        Some(dt) if dt > now => dt.min(max_until),
+        _ => now + Duration::minutes(DEFAULT_COOLDOWN_MINUTES),
+    }
+}
+
+fn bounded_future(dt: DateTime<Utc>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    (dt > now).then(|| dt.min(now + Duration::days(MAX_RATE_LIMIT_COOLDOWN_DAYS)))
+}
+
+fn bounded_offset_seconds(now: DateTime<Utc>, seconds: i64) -> Option<DateTime<Utc>> {
+    (seconds > 0).then(|| {
+        let max_seconds = MAX_RATE_LIMIT_COOLDOWN_DAYS * 86_400;
+        now + Duration::seconds(seconds.min(max_seconds))
+    })
+}
 
 /// Longest error text that phrase matching reads. Longer text is agent prose
 /// that can mention rate limits while completing normal work.
@@ -85,11 +112,9 @@ pub fn parse_reset_time(text: &str, native: &Value, now: DateTime<Utc>) -> Optio
         if let Some(value) = native.pointer(pointer) {
             if let Some(s) = value.as_str()
                 && let Ok(parsed) = DateTime::parse_from_rfc3339(s.trim())
+                && let Some(dt) = bounded_future(parsed.with_timezone(&Utc), now)
             {
-                let dt = parsed.with_timezone(&Utc);
-                if dt > now {
-                    return Some(dt);
-                }
+                return Some(dt);
             }
             if let Some(epoch) = value.as_i64() {
                 let dt = if epoch > 10_000_000_000 {
@@ -97,9 +122,7 @@ pub fn parse_reset_time(text: &str, native: &Value, now: DateTime<Utc>) -> Optio
                 } else {
                     DateTime::<Utc>::from_timestamp(epoch, 0)
                 };
-                if let Some(dt) = dt
-                    && dt > now
-                {
+                if let Some(dt) = dt.and_then(|dt| bounded_future(dt, now)) {
                     return Some(dt);
                 }
             }
@@ -112,9 +135,9 @@ pub fn parse_reset_time(text: &str, native: &Value, now: DateTime<Utc>) -> Optio
         "/retry_after",
     ] {
         if let Some(secs) = native.pointer(pointer).and_then(Value::as_i64)
-            && secs > 0
+            && let Some(dt) = bounded_offset_seconds(now, secs)
         {
-            return Some(now + Duration::seconds(secs));
+            return Some(dt);
         }
     }
 
@@ -124,11 +147,9 @@ pub fn parse_reset_time(text: &str, native: &Value, now: DateTime<Utc>) -> Optio
             .expect("iso regex");
     if let Some(found) = iso_re.find(text)
         && let Ok(parsed) = DateTime::parse_from_rfc3339(found.as_str())
+        && let Some(dt) = bounded_future(parsed.with_timezone(&Utc), now)
     {
-        let dt = parsed.with_timezone(&Utc);
-        if dt > now {
-            return Some(dt);
-        }
+        return Some(dt);
     }
 
     // 3. Relative durations: "in 2 hours 15 minutes", "in 45 minutes", "in 30 seconds", "in 2h 10m"
@@ -141,28 +162,31 @@ pub fn parse_reset_time(text: &str, native: &Value, now: DateTime<Utc>) -> Optio
         && let (Ok(hours), Ok(mins)) = (cap[1].parse::<i64>(), cap[2].parse::<i64>())
         && (hours > 0 || mins > 0)
     {
-        return Some(now + Duration::hours(hours) + Duration::minutes(mins));
+        let total_secs = hours
+            .saturating_mul(3600)
+            .saturating_add(mins.saturating_mul(60));
+        return bounded_offset_seconds(now, total_secs);
     }
     let hours_re = Regex::new(r"(?:in|after)\s+(\d+)\s*(?:hours?|hrs?|h)\b").expect("h regex");
     if let Some(cap) = hours_re.captures(&lower)
         && let Ok(hours) = cap[1].parse::<i64>()
         && hours > 0
     {
-        return Some(now + Duration::hours(hours));
+        return bounded_offset_seconds(now, hours.saturating_mul(3600));
     }
     let mins_re = Regex::new(r"(?:in|after)\s+(\d+)\s*(?:minutes?|mins?|m)\b").expect("m regex");
     if let Some(cap) = mins_re.captures(&lower)
         && let Ok(mins) = cap[1].parse::<i64>()
         && mins > 0
     {
-        return Some(now + Duration::minutes(mins));
+        return bounded_offset_seconds(now, mins.saturating_mul(60));
     }
     let secs_re = Regex::new(r"(?:in|after)\s+(\d+)\s*(?:seconds?|secs?|s)\b").expect("s regex");
     if let Some(cap) = secs_re.captures(&lower)
         && let Ok(secs) = cap[1].parse::<i64>()
         && secs > 0
     {
-        return Some(now + Duration::seconds(secs));
+        return bounded_offset_seconds(now, secs);
     }
 
     None
@@ -299,6 +323,38 @@ mod tests {
                 now,
             ),
             None
+        );
+    }
+
+    #[test]
+    fn bounds_far_future_reset_times_and_falls_back_on_missing_or_past() {
+        let now = DateTime::parse_from_rfc3339("2026-12-16T06:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let max_until = now + Duration::days(MAX_RATE_LIMIT_COOLDOWN_DAYS);
+        assert_eq!(
+            parse_reset_time(
+                "",
+                &json!({"error": {"resetsAt": "2099-01-01T00:00:00Z"}}),
+                now
+            ),
+            Some(max_until)
+        );
+        assert_eq!(
+            parse_reset_time("", &json!({"error": {"retry_after": 999_999_999}}), now),
+            Some(max_until)
+        );
+        assert_eq!(
+            bound_rate_limit_cooldown(Some(now + Duration::days(365)), now),
+            max_until
+        );
+        assert_eq!(
+            bound_rate_limit_cooldown(None, now),
+            now + Duration::minutes(DEFAULT_COOLDOWN_MINUTES)
+        );
+        assert_eq!(
+            bound_rate_limit_cooldown(Some(now - Duration::minutes(1)), now),
+            now + Duration::minutes(DEFAULT_COOLDOWN_MINUTES)
         );
     }
 }

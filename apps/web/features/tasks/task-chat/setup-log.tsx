@@ -1,18 +1,22 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { TaskSetup } from "../../../contracts/generated/TaskSetup.js";
+import { isAuthSuspended, useAuthSuspended } from "../../../lib/auth-session.js";
 import { readTaskSetupLog } from "../lib/task-api.js";
 import { setupStatus } from "../setup-status.js";
 import { historyAtBottom } from "./session-history-state.js";
 
 export function SetupLog({ taskId, setup }: { taskId: string; setup: TaskSetup }) {
+  const authSuspended = useAuthSuspended();
   const [log, setLog] = useState({ setup, output: "" });
   const [error, setError] = useState<string>();
   const viewport = useRef<HTMLPreElement>(null);
   const following = useRef(true);
   useEffect(() => {
+    if (authSuspended) return;
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const read = async () => {
+      if (abort.signal.aborted || isAuthSuspended()) return;
       let retry = true;
       try {
         // Polls the full log. Use byte cursors if setup logs become large.
@@ -24,11 +28,11 @@ export function SetupLog({ taskId, setup }: { taskId: string; setup: TaskSetup }
       } catch {
         if (!abort.signal.aborted) setError("Suplex could not read the setup log. Suplex will retry.");
       }
-      if (!abort.signal.aborted && retry) timer = setTimeout(() => void read(), 1000);
+      if (!abort.signal.aborted && retry && !isAuthSuspended()) timer = setTimeout(() => void read(), 1000);
     };
     void read();
     return () => { abort.abort(); clearTimeout(timer); };
-  }, [taskId, setup.state, setup.exitStatus]);
+  }, [authSuspended, taskId, setup.state, setup.exitStatus]);
   useLayoutEffect(() => {
     if (viewport.current && following.current) viewport.current.scrollTop = viewport.current.scrollHeight;
   }, [log.output]);

@@ -675,22 +675,50 @@ fn profile_connection_key(
 
 /// Passively updates the host quota cache from any `rate_limit_event` lines streamed
 /// during a Claude Code headless turn (zero extra upstream HTTP requests).
-fn ingest_claude_turn_rate_limits(directory: &Path, turn_id: &str, profile: &TaskProfile) {
+/// When `latch_rejected` is true, rejected events immediately latch a bounded cooldown
+/// and return the structured `RateLimitFailure`.
+fn ingest_claude_turn_rate_limits(
+    directory: &Path,
+    turn_id: &str,
+    profile: &TaskProfile,
+    now: DateTime<Utc>,
+    latch_rejected: bool,
+) -> Option<crate::profiles::provider_quota::RateLimitFailure> {
     if profile.provider != crate::tasks::control::HarnessKind::ClaudeCode {
-        return;
+        return None;
     }
     let path = crate::runtimes::headless::turn_file(directory, turn_id, "jsonl");
     let Ok(text) = std::fs::read_to_string(path) else {
-        return;
+        return None;
     };
     let key = profile_connection_key(profile);
+    let mut rejected = None;
     for line in text.lines() {
         if !line.contains("\"rate_limit_event\"") {
             continue;
         }
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
-            crate::profiles::provider_usage::HOST.record_claude_rate_limit_event(&key, &value);
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line)
+            && let Some(failure) = crate::profiles::provider_usage::HOST
+                .record_claude_rate_limit_event_at(&key, &value, now, latch_rejected)
+        {
+            rejected = Some(failure);
         }
+    }
+    rejected
+}
+
+fn merge_rate_limit_failures(
+    detected: Option<crate::profiles::provider_quota::RateLimitFailure>,
+    stream: Option<crate::profiles::provider_quota::RateLimitFailure>,
+) -> Option<crate::profiles::provider_quota::RateLimitFailure> {
+    match (detected, stream) {
+        (Some(mut detected), Some(stream)) => {
+            detected.resets_at = stream.resets_at.or(detected.resets_at);
+            Some(detected)
+        }
+        (Some(detected), None) => Some(detected),
+        (None, Some(stream)) => Some(stream),
+        (None, None) => None,
     }
 }
 
@@ -708,25 +736,34 @@ async fn complete_root_if_terminal(
     let rows = root_session_store::root_observation_rows(database, &session.task_id)?;
     let profile = selected_profile(&rows, "root").clone();
     let directory = session_reader::session_directory(database_path, &session.id)?;
-    ingest_claude_turn_rate_limits(&directory, &turn.id, &profile);
+    let now = Utc::now();
+    let stream_rate_limit = ingest_claude_turn_rate_limits(
+        &directory,
+        &turn.id,
+        &profile,
+        now,
+        observation.state != PromptState::Completed,
+    );
     let text = harness.result_text(&directory, &turn.id).await?;
     let native = native_observation(harness, &directory, &rows, "root", turn).await?;
     let terminal_observation =
         terminal_observation(observation, native.clone(), &text, &directory, turn)?;
     let observation_json = serde_json::to_string(&terminal_observation)?;
-    let now = Utc::now();
     // A quota failure completes the turn and enqueues its deferred retry in one transaction,
     // so an interruption either leaves the open turn to observe again or both rows.
-    let rate_limit = (observation.state == PromptState::Error)
-        .then(|| {
+    let rate_limit = if observation.state == PromptState::Error {
+        merge_rate_limit_failures(
             crate::profiles::provider_quota::detect_rate_limit(
                 profile.provider,
                 &text,
                 &native,
                 now,
-            )
-        })
-        .flatten();
+            ),
+            stream_rate_limit,
+        )
+    } else {
+        None
+    };
     let rate_limit_outcome = match &rate_limit {
         Some(rate_limit) => Some(super::cascade::handle_rate_limit(
             database,
@@ -867,7 +904,14 @@ async fn complete_worker_if_terminal(
     }
     let rows = root_session_store::root_observation_rows(database, &session.task_id)?;
     let directory = session_reader::session_directory(database_path, &session.id)?;
-    ingest_claude_turn_rate_limits(&directory, &turn.id, &launch.profile);
+    let now = Utc::now();
+    let stream_rate_limit = ingest_claude_turn_rate_limits(
+        &directory,
+        &turn.id,
+        &launch.profile,
+        now,
+        observation.state != PromptState::Completed,
+    );
     let text = harness.result_text(&directory, &turn.id).await?;
     let agent = if launch.workflow.advisor.is_some() {
         "suplex-advisor"
@@ -891,13 +935,15 @@ async fn complete_worker_if_terminal(
     let terminal_observation =
         terminal_observation(observation, native.clone(), &text, &directory, turn)?;
     if observation.state == PromptState::Error {
-        let now = Utc::now();
         let obs_json = serde_json::to_string(&terminal_observation)?;
-        if let Some(rate_limit) = crate::profiles::provider_quota::detect_rate_limit(
-            launch.profile.provider,
-            &text,
-            &native,
-            now,
+        if let Some(rate_limit) = merge_rate_limit_failures(
+            crate::profiles::provider_quota::detect_rate_limit(
+                launch.profile.provider,
+                &text,
+                &native,
+                now,
+            ),
+            stream_rate_limit,
         ) {
             if matches!(
                 super::cascade::handle_rate_limit(
@@ -1085,7 +1131,17 @@ fn recoverable_session(
     {
         let now = Utc::now();
         if not_before > now {
-            if let Some(profile) = session.profile.as_ref() {
+            let fallback_profile;
+            let profile = match session.profile.as_ref() {
+                Some(profile) => Some(profile),
+                None => {
+                    let rows = root_session_store::root_observation_rows(database, task_id)?;
+                    fallback_profile =
+                        selected_profile(&rows, if root { "root" } else { "worker" }).clone();
+                    Some(&fallback_profile)
+                }
+            };
+            if let Some(profile) = profile {
                 let notice =
                     super::cascade::quota_wait_notice(database, &session, profile, not_before, now);
                 dispatch_notice::record(database, task_id, &notice)?;
@@ -1363,13 +1419,45 @@ async fn recover_session(
         || selected_profile(&rows, "root").clone(),
         |d| d.profile.clone(),
     );
-    let resolved_profile = super::cascade::resolve_initial_session_account(
+    let now = Utc::now();
+    let unadmitted_pending =
+        turn.status == TurnStatus::PendingPrompt && turn.dispatch_attempt.is_none();
+    let resolved_profile = match super::cascade::resolve_initial_session_account(
         database,
         &rows,
         &session,
         &initial_profile,
-        Utc::now(),
-    )?;
+        now,
+    )? {
+        super::cascade::SessionAccountResolution::Ready(profile) => {
+            if unadmitted_pending {
+                let key = profile_connection_key(&profile);
+                if let Some(cooldown_until) =
+                    crate::profiles::provider_usage::HOST.cooldown_until(&key, now)
+                {
+                    let wake_at = cooldown_until.max(
+                        now + chrono::Duration::seconds(
+                            super::cascade::MIN_AUTO_RETRY_WAIT_SECONDS,
+                        ),
+                    );
+                    super::cascade::defer_pending_turn_for_cooldown(
+                        database, &session, &turn, &profile, wake_at, now,
+                    )?;
+                    return Ok(None);
+                }
+            }
+            profile
+        }
+        super::cascade::SessionAccountResolution::CooldownBackoff { profile, wake_at } => {
+            if unadmitted_pending {
+                super::cascade::defer_pending_turn_for_cooldown(
+                    database, &session, &turn, &profile, wake_at, now,
+                )?;
+                return Ok(None);
+            }
+            profile
+        }
+    };
     if let Some(delegate) = &mut delegate {
         delegate.profile = resolved_profile.clone();
     }
@@ -2684,6 +2772,318 @@ mod tests {
         let question = after.control.human_question.as_deref().unwrap_or_default();
         assert!(question.contains("cargo test"), "{question}");
         assert!(question.contains("reject_once"), "{question}");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_claude_seven_day_event_latches_cooldown_cascades_siblings_defers_when_exhausted_and_wakes_on_new_instance()
+     {
+        let (directory, mut database, root1) = fixture("standard");
+        let database_path = directory.join("suplex.sqlite");
+        let now = Utc::now();
+        let now_iso = crate::shared::time::rfc3339_millis(now);
+        let user_id: String = database
+            .connection()
+            .query_row("SELECT id FROM suplex_users LIMIT 1", [], |row| row.get(0))
+            .unwrap();
+
+        let home_a = directory
+            .join(format!("claude-a-{}", Uuid::new_v4()))
+            .to_string_lossy()
+            .into_owned();
+        let home_b = directory
+            .join(format!("claude-b-{}", Uuid::new_v4()))
+            .to_string_lossy()
+            .into_owned();
+        let key_a = crate::profiles::connection_cache::ConnectionKey {
+            provider: crate::tasks::control::HarnessKind::ClaudeCode,
+            home_directory: Some(home_a.clone()),
+        };
+        let key_b = crate::profiles::connection_cache::ConnectionKey {
+            provider: crate::tasks::control::HarnessKind::ClaudeCode,
+            home_directory: Some(home_b.clone()),
+        };
+        database.connection().execute(
+            "INSERT INTO suplex_provider_instances (id, provider, label, home_directory, sort_order, created_at, updated_at) VALUES (?1, 'claude-code', ?2, ?3, ?4, ?5, ?5)",
+            rusqlite::params!["inst_a", "Claude A", &home_a, 10, &now_iso],
+        ).unwrap();
+        database.connection().execute(
+            "INSERT INTO suplex_provider_instances (id, provider, label, home_directory, sort_order, created_at, updated_at) VALUES (?1, 'claude-code', ?2, ?3, ?4, ?5, ?5)",
+            rusqlite::params!["inst_b", "Claude B", &home_b, 20, &now_iso],
+        ).unwrap();
+
+        let bound_a = crate::tasks::control::TaskProfile {
+            profile_id: "profile_root".into(),
+            provider: crate::tasks::control::HarnessKind::ClaudeCode,
+            model: "claude-opus-4-6".into(),
+            reasoning_level: crate::tasks::control::ReasoningLevel::High,
+            service_tier: crate::tasks::control::ServiceTier::Default,
+            provider_instance_id: Some(Some("inst_a".into())),
+            instance_home_directory: Some(Some(home_a.clone())),
+            account_mode: Some(crate::tasks::control::ProviderAccountMode::Cascade),
+            account_bound: Some(true),
+        };
+        let cascading = crate::tasks::control::TaskProfile {
+            provider_instance_id: None,
+            instance_home_directory: None,
+            account_bound: None,
+            ..bound_a.clone()
+        };
+        database.connection().execute(
+            "UPDATE suplex_task_controls SET status = 'active', root_profile_json = ?1, worker_profile_json = ?1 WHERE task_id = ?2",
+            rusqlite::params![serde_json::to_string(&bound_a).unwrap(), root1.task_id],
+        ).unwrap();
+        database
+            .connection()
+            .execute(
+                "UPDATE suplex_task_sessions SET profile_json = ?1 WHERE id = ?2",
+                rusqlite::params![serde_json::to_string(&bound_a).unwrap(), root1.id],
+            )
+            .unwrap();
+
+        // 1. Write a rejected seven_day rate_limit_event (without utilization) to Task 1's turn stream
+        //    and complete the turn with rate_limit_rejected -> immediately latches cooldown on Account A.
+        let turn1 =
+            root_session_store::send_note(&mut database, &root1.task_id, "Start task 1", now)
+                .unwrap();
+        root_session_store::mark_prompted(&mut database, &turn1, None, now).unwrap();
+        let session_dir = session_reader::session_directory(&database_path, &root1.id).unwrap();
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let weekly_reset = now + chrono::Duration::days(3);
+        let stream_line = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "rateLimitType": "seven_day",
+                "resetsAt": weekly_reset.timestamp()
+            }
+        });
+        std::fs::write(
+            crate::runtimes::headless::turn_file(&session_dir, &turn1.id, "jsonl"),
+            format!("{stream_line}\n"),
+        )
+        .unwrap();
+        let observation = PromptObservation {
+            state: PromptState::Error,
+            admission_observed: true,
+            retry_allowed: false,
+            reason: "rate_limit_rejected",
+            unsettled_tool_ids: Vec::new(),
+            native_final_observed: false,
+            process_running: false,
+            execution_uncertain: false,
+        };
+        let empty_harness = AuthErrorHarness {
+            text: "",
+            native: json!({}),
+        };
+        assert!(
+            complete_root_if_terminal(
+                &mut database,
+                &database_path,
+                &empty_harness,
+                &root1,
+                &turn1,
+                &observation,
+            )
+            .await
+            .unwrap()
+        );
+        let latched = crate::profiles::provider_usage::HOST
+            .cooldown_until(&key_a, now)
+            .expect("rejected seven_day event should latch host-wide cooldown immediately");
+        assert_eq!(latched.timestamp(), weekly_reset.timestamp());
+
+        // Helper to create sibling cascading tasks constrained to inst_a and inst_b.
+        let create_sibling = |database: &mut SuplexDatabase, key: &str, allowed: Vec<&str>| {
+            let task = repository::create(
+                database,
+                &PreparedTask {
+                    id: repository::new_task_id(),
+                    company_id: "company_flow".into(),
+                    project_id: "project_flow".into(),
+                    title: format!("Sibling {key}"),
+                    description: "Cascade test".into(),
+                    configuration: json!({
+                        "branch": format!("task-{key}"),
+                        "baseBranch": "main",
+                        "visualEvidence": "off",
+                        "providerPolicy": {
+                            "allowedProviders": [],
+                            "allowedInstanceIds": allowed
+                        }
+                    }),
+                    idempotency_key: key.into(),
+                    request_hash: format!("hash-{key}"),
+                    creator: TaskCreator::User(user_id.clone()),
+                    delivery_target: "local_worktree".into(),
+                    delivery_intent: serde_json::from_value(json!({
+                        "repository": "owner/repo",
+                        "headBranch": format!("task-{key}"),
+                        "baseBranch": "main",
+                        "baselineSha": "head",
+                        "pullRequestNumber": null
+                    }))
+                    .unwrap(),
+                    root_profile: cascading.clone(),
+                    worker_profile: cascading.clone(),
+                    advisor_profiles: serde_json::from_value(json!({})).unwrap(),
+                    issue: None,
+                    start_queued: true,
+                    copied_from_task_id: None,
+                    depends_on: vec![],
+                    pull_request_dependencies: vec![],
+                    workflow: crate::coordination::workflows::Workflow::Standard,
+                },
+                now,
+            )
+            .unwrap()
+            .task;
+            let root = root_session_store::reserve_root(database, &task.id, now).unwrap();
+            database
+                .connection()
+                .execute(
+                    "UPDATE suplex_task_controls SET status = 'active' WHERE task_id = ?1",
+                    [&task.id],
+                )
+                .unwrap();
+            root_session_store::send_note(database, &task.id, "Start sibling", now).unwrap();
+            root
+        };
+
+        // 2. Sibling Task 2 skips cooled-down Account A and selects healthy Account B.
+        let root2 = create_sibling(&mut database, "sibling-2", vec!["inst_a", "inst_b"]);
+        let rows2 = root_session_store::root_observation_rows(&database, &root2.task_id).unwrap();
+        let res2 = crate::coordination::cascade::resolve_initial_session_account(
+            &mut database,
+            &rows2,
+            &root2,
+            &cascading,
+            now,
+        )
+        .unwrap();
+        assert!(matches!(
+            res2,
+            crate::coordination::cascade::SessionAccountResolution::Ready(ref p)
+                if p.provider_instance_id() == Some("inst_b")
+        ));
+
+        // 3. Cool down Account B too (+2h) -> recover_session on Task 3 defers durably via
+        //    not_before + wake_at + QuotaWait without spawning or binding session.profile_json,
+        //    and schedule_next_sweep preserves wake_at without reading dispatch_notice_json.
+        let reset_b = now + chrono::Duration::hours(2);
+        crate::profiles::provider_usage::HOST.record_rate_limit_at(
+            &key_b,
+            reset_b,
+            "5-hour limit reached".into(),
+            now,
+        );
+        let root3 = create_sibling(&mut database, "sibling-3", vec!["inst_a", "inst_b"]);
+        let environment = HashMap::new();
+        let host3 = RecoveryHost {
+            database_path: &database_path,
+            artifact_root: &directory,
+            task_id: &root3.task_id,
+            executable: None,
+            inherited_environment: &environment,
+            usage: ObservedTaskLimitUsage {
+                estimated_cost_usd: None,
+            },
+        };
+        let recovered = recover_session(&mut database, &host3, LaunchPlan::Root)
+            .await
+            .unwrap();
+        assert!(
+            recovered.is_none(),
+            "all-exhausted unadmitted turn must defer without spawning"
+        );
+        let turn3 = root_session_store::pending_turns(&database, &root3.id)
+            .unwrap()
+            .remove(0);
+        assert_eq!(turn3.status, TurnStatus::PendingPrompt);
+        assert!(turn3.dispatch_attempt.is_none());
+        let expected_wake = crate::shared::time::rfc3339_millis(reset_b);
+        let stored_not_before: Option<String> = database
+            .connection()
+            .query_row(
+                "SELECT not_before FROM suplex_task_turns WHERE id = ?1",
+                [&turn3.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_not_before.as_deref(), Some(expected_wake.as_str()));
+        let stored_profile: Option<String> = database
+            .connection()
+            .query_row(
+                "SELECT profile_json FROM suplex_task_sessions WHERE id = ?1",
+                [&root3.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_profile, None);
+
+        // Clear display-only dispatch_notice_json to prove schedule_next_sweep never reads it.
+        database
+            .connection()
+            .execute(
+                "UPDATE suplex_task_controls SET dispatch_notice_json = NULL WHERE task_id = ?1",
+                [&root3.task_id],
+            )
+            .unwrap();
+        repository::schedule_next_sweep(&database, &root3.task_id, now).unwrap();
+        let wake_after_sweep: Option<String> = database
+            .connection()
+            .query_row(
+                "SELECT wake_at FROM suplex_task_controls WHERE task_id = ?1",
+                [&root3.task_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            wake_after_sweep.as_deref(),
+            Some(expected_wake.as_str()),
+            "schedule_next_sweep must preserve durable not_before without reading dispatch_notice_json"
+        );
+
+        // 4. Adding a new Claude Code provider instance clears not_before and wakes Task 3 immediately.
+        let created = crate::profiles::provider_instances::create(
+            &mut database,
+            &user_id,
+            "claude-code",
+            "Claude C",
+        )
+        .unwrap();
+        let created_home = created["homeDirectory"].as_str().unwrap().to_owned();
+        let key_c = crate::profiles::connection_cache::ConnectionKey {
+            provider: crate::tasks::control::HarnessKind::ClaudeCode,
+            home_directory: Some(created_home),
+        };
+        let cleared_not_before: Option<String> = database
+            .connection()
+            .query_row(
+                "SELECT not_before FROM suplex_task_turns WHERE id = ?1",
+                [&turn3.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cleared_not_before, None);
+        let woken_at: Option<String> = database
+            .connection()
+            .query_row(
+                "SELECT wake_at FROM suplex_task_controls WHERE task_id = ?1",
+                [&root3.task_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            woken_at.as_deref() < Some(expected_wake.as_str()),
+            "creating a new provider instance must wake deferred unbound cascading tasks"
+        );
+
+        crate::profiles::provider_usage::HOST.forget_for_test(&key_a);
+        crate::profiles::provider_usage::HOST.forget_for_test(&key_b);
+        crate::profiles::provider_usage::HOST.forget_for_test(&key_c);
+        drop(database);
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

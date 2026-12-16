@@ -8,6 +8,7 @@ import "@xterm/xterm/css/xterm.css";
 import { type JSX, useEffect, useRef, useState } from "react";
 import { ArrowDownToLine } from "lucide-react";
 import { Button } from "../../../components/ui/button.js";
+import { isAuthSuspended, useAuthSuspended, verifyAuthStatus } from "../../../lib/auth-session.js";
 import { useIsMobile } from "../../../lib/hooks/use-mobile.js";
 
 export type TerminalStatus = "connecting" | "live" | "reconnecting" | "taken_over" | "ended";
@@ -89,6 +90,7 @@ export function PaneTerminal(props: PaneTerminalProps): JSX.Element | null {
 }
 
 function PaneTerminalView({ path, interactive, paneId, label, onEnded }: PaneTerminalProps): JSX.Element {
+  const authSuspended = useAuthSuspended();
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const socketRef = useRef<WebSocket | null>(null);
@@ -101,6 +103,7 @@ function PaneTerminalView({ path, interactive, paneId, label, onEnded }: PaneTer
   const [localScroll, setLocalScroll] = useState(false);
   const jumpToTailRef = useRef<() => void>(() => undefined);
   useEffect(() => {
+    if (authSuspended) return;
     const host = hostRef.current;
     const viewport = viewportRef.current;
     if (!host || !viewport || (!paneId && !interactive)) { statusRef.current = "ended"; setStatus("ended"); return; }
@@ -171,7 +174,7 @@ function PaneTerminalView({ path, interactive, paneId, label, onEnded }: PaneTer
       send(JSON.stringify({ type: "resize", cols: next.cols, rows: next.rows }));
     };
     const connect = (): void => {
-      if (disposed) return;
+      if (disposed || isAuthSuspended()) return;
       local = false;
       replay = "idle";
       const proposed = interactive ? observerViewport(fit.proposeDimensions() ?? { cols: terminal.cols, rows: terminal.rows }) : undefined;
@@ -181,9 +184,12 @@ function PaneTerminalView({ path, interactive, paneId, label, onEnded }: PaneTer
       const socket = new WebSocket(`${scheme}://${location.host}${path}${query}`);
       socket.binaryType = "arraybuffer";
       socketRef.current = socket;
+      let hadTraffic = false;
+      socket.onopen = () => { hadTraffic = true; };
       if (statusRef.current !== "live") setTerminalStatus(attempt === 0 ? "connecting" : "reconnecting");
       socket.onmessage = (event) => {
         if (socket !== socketRef.current) return;
+        hadTraffic = true;
         if (typeof event.data !== "string") {
           const wasFollowing = followTailRef.current;
           terminal.write(new Uint8Array(event.data as ArrayBuffer), () => {
@@ -240,17 +246,27 @@ function PaneTerminalView({ path, interactive, paneId, label, onEnded }: PaneTer
       };
       socket.onclose = (event) => {
         if (disposed || socket !== socketRef.current) return;
+        if (event.code === 4403) void verifyAuthStatus();
         const closed = terminalCloseStatus(event.code);
         if (closed) { setTerminalStatus(closed); return; }
+        if (isAuthSuspended()) return;
         if (["live", "connecting", "reconnecting"].includes(statusRef.current)) {
           if (attempt >= 20) setTerminalStatus("ended");
           else {
             setTerminalStatus("reconnecting");
             retry = window.setTimeout(() => {
               retry = undefined;
-              if (disposed || socketRef.current !== socket || statusRef.current === "ended") return;
+              if (disposed || isAuthSuspended() || socketRef.current !== socket || statusRef.current === "ended") return;
               connect();
             }, reconnectDelayMs(attempt++));
+            if (!hadTraffic) {
+              void verifyAuthStatus().then(authenticated => {
+                if (!authenticated && retry !== undefined) {
+                  window.clearTimeout(retry);
+                  retry = undefined;
+                }
+              });
+            }
           }
         }
       };
@@ -299,7 +315,7 @@ function PaneTerminalView({ path, interactive, paneId, label, onEnded }: PaneTer
     observer.observe(host);
     connect();
     return () => { disposed = true; window.clearTimeout(retry); window.clearTimeout(resizeTimer); observer.disconnect(); viewport.removeEventListener("scroll", updateLocalScroll); jumpToTailRef.current = () => undefined; socketRef.current?.close(1000); socketRef.current = null; terminal.dispose(); };
-  }, [connection, interactive, paneId, path, label]);
+  }, [authSuspended, connection, interactive, paneId, path, label]);
   const ended = status === "ended" && !errorMessage;
   const endedRef = useRef(onEnded);
   endedRef.current = onEnded;

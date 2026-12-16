@@ -3141,13 +3141,18 @@ mod host_tests {
         let mut database = SuplexDatabase::open(database_path, OpenMode::ReadWrite).unwrap();
         let rows = root_session_store::root_observation_rows(&database, task_id).unwrap();
         let profile = worker.profile.clone().unwrap();
-        super::super::cascade::resolve_initial_session_account(
+        match super::super::cascade::resolve_initial_session_account(
             &mut database,
             &rows,
             worker,
             &profile,
             Utc::now(),
-        )
+        )? {
+            super::super::cascade::SessionAccountResolution::Ready(profile)
+            | super::super::cascade::SessionAccountResolution::CooldownBackoff { profile, .. } => {
+                Ok(profile)
+            }
+        }
     }
 
     /// A login deletion that commits while a first launch selects an account wins: the launch

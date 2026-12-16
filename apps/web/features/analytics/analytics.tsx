@@ -17,6 +17,7 @@ import { Input } from "../../components/ui/input.js";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui/select.js";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../../components/ui/table.js";
 import { readJsonUnchecked, taskPath } from "../../lib/api.js";
+import { isAuthSuspended, useAuthSuspended } from "../../lib/auth-session.js";
 import { compact, duration, latency, tokenRate } from "./lib/analytics.js";
 import { useUsageDisplay } from "./lib/usage-display.js";
 import type { ApiProject } from "../../shell/view-shared.js";
@@ -48,11 +49,13 @@ export function AnalyticsView() {
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState("cost");
   const tokens = useUsageDisplay() === "tokens";
+  const authSuspended = useAuthSuspended();
   useEffect(() => { setData(undefined); setProjects([]); setProject("all"); }, [companyId]);
   useEffect(() => {
-    if (!companyId) return;
+    if (!companyId || authSuspended) return;
     let closed = false;
     const load = async () => {
+      if (isAuthSuspended()) return;
       try {
         const [result, projectResult] = await Promise.all([
           readJsonUnchecked(`/api/companies/${encodeURIComponent(companyId)}/analytics`).then(value => AnalyticsResponseSchema.parse(value)),
@@ -63,7 +66,7 @@ export function AnalyticsView() {
     };
     void load(); const timer = setInterval(() => void load(), 30_000);
     return () => { closed = true; clearInterval(timer); };
-  }, [companyId, refresh]);
+  }, [authSuspended, companyId, refresh]);
   const today = dateInputValue(new Date());
   const createdRange = useMemo(() => resolveDateRange(dateRange, today), [dateRange, today]);
   const tasks = useMemo(() => (data?.tasks ?? []).filter(task => (project === "all" || task.projectId === project)

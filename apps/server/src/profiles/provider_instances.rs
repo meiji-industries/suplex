@@ -13,7 +13,7 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::platform::database::SuplexDatabase;
-use crate::tasks::control::HarnessKind;
+use crate::tasks::control::{HarnessKind, SessionKind, TaskProfile};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -167,9 +167,80 @@ pub fn create(
             "INSERT INTO suplex_provider_instances (id, provider, label, home_directory, sort_order, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
             params![id, provider, label, home.to_string_lossy(), next_order, now],
         )?;
+        if let Some(harness_provider) = HarnessKind::parse(provider) {
+            wake_unbound_cascading_tasks(database, harness_provider, &now)?;
+        }
         Ok(())
     })?;
     get(database, &id)
+}
+
+/// Clears `not_before` and wakes active tasks waiting on unbound cascading pending turns for
+/// `provider` so newly added login capacity is used immediately.
+fn wake_unbound_cascading_tasks(
+    database: &SuplexDatabase,
+    provider: HarnessKind,
+    now_iso: &str,
+) -> Result<()> {
+    let mut statement = database.connection().prepare(
+        "SELECT u.id, u.task_id, s.kind, s.profile_json, c.root_profile_json, c.worker_profile_json
+         FROM suplex_task_turns u
+         JOIN suplex_task_sessions s ON s.id = u.session_id
+         JOIN suplex_task_controls c ON c.task_id = u.task_id
+         JOIN suplex_tasks t ON t.id = u.task_id
+         WHERE c.status = 'active'
+           AND t.archived_at IS NULL
+           AND s.is_current = 1
+           AND s.lifecycle <> 'cancelled'
+           AND s.stop_requested_at IS NULL
+           AND s.native_session_id IS NULL
+           AND u.status = 'pending_prompt'
+           AND u.not_before IS NOT NULL",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, SessionKind>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+        ))
+    })?;
+    let mut turn_ids = Vec::new();
+    let mut task_ids = std::collections::HashSet::new();
+    for row in rows {
+        let (turn_id, task_id, kind, session_profile, root_profile, worker_profile) = row?;
+        let raw_profile = session_profile
+            .as_deref()
+            .unwrap_or(if kind == SessionKind::Root {
+                root_profile.as_str()
+            } else {
+                worker_profile.as_str()
+            });
+        if let Ok(profile) = serde_json::from_str::<TaskProfile>(raw_profile)
+            && profile.provider == provider
+            && profile.is_cascading()
+            && !profile.has_bound_account()
+        {
+            turn_ids.push(turn_id);
+            task_ids.insert(task_id);
+        }
+    }
+    drop(statement);
+    for turn_id in turn_ids {
+        database.connection().execute(
+            "UPDATE suplex_task_turns SET not_before = NULL, updated_at = ?1 WHERE id = ?2 AND status = 'pending_prompt'",
+            params![now_iso, turn_id],
+        )?;
+    }
+    for task_id in task_ids {
+        database.connection().execute(
+            "UPDATE suplex_task_controls SET wake_at = ?1, updated_at = ?1 WHERE task_id = ?2 AND status = 'active'",
+            params![now_iso, task_id],
+        )?;
+    }
+    Ok(())
 }
 
 /// Sets the cascade priority order for dedicated instances of one provider.

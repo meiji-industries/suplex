@@ -103,9 +103,9 @@ test("every prerequisite links to its task with its status", async () => {
   const queuedPrerequisite = { id: "task-queued", title: "Queued prerequisite", status: "queued" as const };
   const view = mount({ ...activeTask, blockedBy: [first, queuedPrerequisite, second] });
   await view.render();
-  expect(view.container.querySelector('a[href="/tasks/task-first?company=company-1"]')?.getAttribute("title")).toBe("First prerequisite · Backlog");
-  expect(view.container.querySelector('a[href="/tasks/task-queued?company=company-1"]')?.getAttribute("title")).toBe("Queued prerequisite · Queued");
-  expect(view.container.querySelector('a[href="/tasks/task-second?company=company-1"]')?.getAttribute("title")).toBe("Second prerequisite · Delivered");
+  expect(view.container.querySelector('a[href="/tasks/task-first"]')?.getAttribute("title")).toBe("First prerequisite · Backlog");
+  expect(view.container.querySelector('a[href="/tasks/task-queued"]')?.getAttribute("title")).toBe("Queued prerequisite · Queued");
+  expect(view.container.querySelector('a[href="/tasks/task-second"]')?.getAttribute("title")).toBe("Second prerequisite · Delivered");
   expect(view.container.textContent).not.toContain("None");
 });
 

@@ -10,7 +10,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem,
 import { Field, FieldLabel } from "../components/ui/field.js";
 import { Input } from "../components/ui/input.js";
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from "../components/ui/sidebar.js";
-import { withCompany } from "../lib/api.js";
+import { companySettingsPath } from "../lib/api.js";
 import { navigate } from "./navigation-state.js";
 import { activeCompanyStorageKey, useOptionalCompanyContext } from "./company-context.js";
 import { EntityAvatar } from "../components/app/entity-avatar.js";
@@ -47,7 +47,7 @@ function CreateCompanyDialog({ open, onOpenChange }: { open: boolean; onOpenChan
     try {
       const created = await context.createCompany(name);
       onOpenChange(false);
-      navigate(withCompany(`/companies/${encodeURIComponent(created.id)}/settings`, created.id));
+      navigate(companySettingsPath(created.id));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Unable to add company");
     } finally {
@@ -90,7 +90,7 @@ export function CompanySwitcher(): ReactElement {
                 <DropdownMenuLabel>Switch company</DropdownMenuLabel>
                   {companies.length ? companies.map((company, index) => <span className="block" key={company.id}>{company.status === "archived" && companies[index - 1]?.status !== "archived" ? <div className="px-2 pb-1 pt-2 text-xs font-medium text-muted-foreground">Archived</div> : null}<DropdownMenuItem onClick={() => {
                     window.localStorage.setItem(activeCompanyStorageKey, company.id);
-                    navigate(withCompany("/", company.id));
+                    navigate("/");
                   }}>
                     <EntityAvatar kind="company" id={company.id} name={company.name} seed={company.name} size="sm" />
                     <span className="min-w-0 flex-1 truncate">{company.name}</span>
@@ -102,7 +102,7 @@ export function CompanySwitcher(): ReactElement {
               {error ? <div className="flex items-center gap-2 px-2 py-2 text-xs text-destructive"><CircleAlert className="size-3.5 shrink-0" />Unable to load companies</div> : null}
               {error ? <DropdownMenuItem aria-label="Refresh" title="Refresh" onClick={() => void context.reloadCompanies()}><RefreshCw aria-hidden="true" className="size-3.5 text-muted-foreground" /></DropdownMenuItem> : null}
               {user?.role === "admin" ? <DropdownMenuItem onClick={() => setCreateOpen(true)}><CirclePlus className="size-3.5 text-muted-foreground" />New company…</DropdownMenuItem> : null}
-              {user?.role === "admin" && currentCompany ? <DropdownMenuItem render={<a href={withCompany(`/companies/${encodeURIComponent(currentCompany.id)}/settings`, currentCompany.id)} />}><Settings2 className="size-3.5 text-muted-foreground" />Company settings</DropdownMenuItem> : null}
+              {user?.role === "admin" && currentCompany ? <DropdownMenuItem render={<a href={companySettingsPath(currentCompany.id)} />}><Settings2 className="size-3.5 text-muted-foreground" />Company settings</DropdownMenuItem> : null}
         </DropdownMenuContent>
       </DropdownMenu></SidebarMenuItem></SidebarMenu>
       <CreateCompanyDialog open={createOpen} onOpenChange={setCreateOpen} />

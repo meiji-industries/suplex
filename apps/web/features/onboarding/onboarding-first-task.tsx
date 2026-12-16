@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactElement } from "react";
 
-import { withCompany } from "../../lib/api.js";
+import { taskPath, withCompany } from "../../lib/api.js";
 import { useCompanyContext } from "../../shell/company-context.js";
 import { navigate } from "../../shell/navigation-state.js";
 import { supportsDeliveryTarget } from "../tasks/lib/delivery-target-capabilities.js";
@@ -68,7 +68,7 @@ export function FirstTaskStep({ onBack, data }: StepProps & { data: OnboardingDa
     try {
       const task = await createTask(companyId, { projectId: project.id, title: title.trim(), description: description.trim(), startImmediately: true, deliveryTarget: ready ? "pull_request_ready" : "pull_request_draft", runProjectTests: true, workflow: "standard", idempotencyKey: idempotencyKey.current });
       cacheTask(task);
-      finish(`/tasks/${task.id}`, "first_task");
+      finish(taskPath(task), "first_task");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Suplex could not create the task.");
       setBusy(false);

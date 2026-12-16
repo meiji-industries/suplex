@@ -117,12 +117,10 @@ async fn send_due(database_path: PathBuf) -> DatabaseResult<()> {
 }
 
 fn payload(due: &store::Due) -> String {
+    let reference = due.issue_key.as_deref().unwrap_or(&due.task_id);
     let url = format!(
-        "/tasks/{}?{}",
-        url::form_urlencoded::byte_serialize(due.task_id.as_bytes()).collect::<String>(),
-        url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("company", &due.company_id)
-            .finish()
+        "/tasks/{}",
+        url::form_urlencoded::byte_serialize(reference.as_bytes()).collect::<String>()
     );
     serde_json::json!({
         "title": due.title.chars().take(120).collect::<String>(),
@@ -229,18 +227,34 @@ mod tests {
     }
 
     #[test]
-    fn payload_opens_the_task_in_its_company() {
-        let due = store::Due {
-            task_id: "task 1".into(),
+    fn payload_opens_the_task_with_a_clean_url() {
+        let with_key = store::Due {
+            task_id: "task_abc".into(),
+            issue_key: Some("ACME-42".into()),
             company_id: "c&1".into(),
             title: "x".repeat(200),
             recipients: Vec::new(),
         };
-        let payload: serde_json::Value = serde_json::from_str(&payload(&due)).unwrap();
-        assert_eq!(payload["url"], "/tasks/task+1?company=c%261");
-        assert_eq!(payload["title"].as_str().unwrap().chars().count(), 120);
-        assert_eq!(payload["body"], "This task needs your input.");
-        assert_eq!(payload["tag"], "task-task 1");
+        let payload_with_key: serde_json::Value =
+            serde_json::from_str(&payload(&with_key)).unwrap();
+        assert_eq!(payload_with_key["url"], "/tasks/ACME-42");
+        assert_eq!(
+            payload_with_key["title"].as_str().unwrap().chars().count(),
+            120
+        );
+        assert_eq!(payload_with_key["body"], "This task needs your input.");
+        assert_eq!(payload_with_key["tag"], "task-task_abc");
+
+        let without_key = store::Due {
+            task_id: "task 1".into(),
+            issue_key: None,
+            company_id: "c&1".into(),
+            title: "Hello".into(),
+            recipients: Vec::new(),
+        };
+        let payload_without_key: serde_json::Value =
+            serde_json::from_str(&payload(&without_key)).unwrap();
+        assert_eq!(payload_without_key["url"], "/tasks/task+1");
     }
 
     #[test]

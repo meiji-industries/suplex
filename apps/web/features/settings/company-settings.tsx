@@ -14,7 +14,7 @@ import { useEffect, useMemo, useState, type ReactElement } from "react";
 import { LoadingState } from "../../components/app/loading-state.js";
 
 export function CompanySettingsView(): ReactElement {
-  const { user, companies, currentCompany, loading, selectCompany, renameCompany, setCompanyIssueCode, setCompanyStatus } = useCompanyContext();
+  const { user, companies, currentCompany, loading, syncCompany, renameCompany, setCompanyIssueCode, setCompanyStatus } = useCompanyContext();
   const [name, setName] = useState("");
   const [issueCode, setIssueCode] = useState("");
   const [busy, setBusy] = useState("");
@@ -31,8 +31,8 @@ export function CompanySettingsView(): ReactElement {
   const company = companies.find((candidate) => candidate.id === pathId);
 
   useEffect(() => {
-    if (company && company.id !== currentCompany?.id) selectCompany(company.id);
-  }, [company, currentCompany?.id, selectCompany]);
+    if (company && company.id !== currentCompany?.id) syncCompany(company.id);
+  }, [company, currentCompany?.id, syncCompany]);
   useEffect(() => { setName(company?.name ?? ""); setIssueCode(company?.issueCode ?? ""); setSaved(false); setCodeSaved(false); }, [company?.id]);
 
   const notFound = !loading && (user?.role !== "admin" || !company);

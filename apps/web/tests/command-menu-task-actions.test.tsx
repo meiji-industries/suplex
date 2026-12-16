@@ -192,7 +192,7 @@ test("Archive task and Send to backlog of active work open the confirmation dial
   expect(runTaskAction).not.toHaveBeenCalled();
   // The archive returns to the list from the archived task page, as the task options do.
   act(() => archive.onArchived(taskFixture({ archivedAt: "2026-10-07T00:00:00.000Z" })));
-  expect(state.navigate).toHaveBeenCalledWith("/tasks?company=company%2Fa%26b");
+  expect(state.navigate).toHaveBeenCalledWith("/tasks");
 });
 
 test.each([
@@ -223,7 +223,7 @@ test("a failed action shows its error", async () => {
 test("Copy task URL copies the same URL with the same message as the task options", async () => {
   await openFor(taskFixture());
   await choose("Copy task URL");
-  expect(copyToClipboard).toHaveBeenCalledExactlyOnceWith(`${window.location.origin}/tasks/task-url?company=company%2Fa%26b`, "Copied the task URL to clipboard");
+  expect(copyToClipboard).toHaveBeenCalledExactlyOnceWith(`${window.location.origin}/tasks/task-url`, "Copied the task URL to clipboard");
 });
 
 test("Rename, Duplicate, and Edit task open the task dialogs after the menu closes", async () => {

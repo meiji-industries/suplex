@@ -11,16 +11,21 @@ import { updateTaskCache } from "./task-data.js";
 
 const taskPath = /^\/(?:tasks|board)\/([^/]+)$/;
 
+function decodeSegment(segment: string): string {
+  try { return decodeURIComponent(segment); } catch { return segment; }
+}
+
 /**
  * The task that the command menu acts on: the task of the open task page, or else the task row or card that has focus.
  * Read it before the menu opens, because the menu then takes the focus.
  */
 export function currentTaskId(): string | null {
   const page = taskPath.exec(window.location.pathname)?.[1];
-  if (page) return page;
+  if (page) return decodeSegment(page);
   const row = document.activeElement instanceof Element ? document.activeElement.closest(shortcutItemSelector) : null;
   const href = row?.getAttribute("href");
-  return href ? taskPath.exec(new URL(href, window.location.href).pathname)?.[1] ?? null : null;
+  const segment = href ? taskPath.exec(new URL(href, window.location.href).pathname)?.[1] : undefined;
+  return segment ? decodeSegment(segment) : null;
 }
 
 /** One menu opening for one task. Each opening reads the task again. */

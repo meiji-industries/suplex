@@ -37,7 +37,7 @@ test("copies the absolute URL of the task beside its options menu", async () => 
     expect(copy.title).toBe("Copy task URL");
     expect(copy.nextElementSibling?.getAttribute("aria-label")).toBe("Task options");
     await act(async () => copy.click());
-    expect(writeText).toHaveBeenCalledExactlyOnceWith(`${window.location.origin}/tasks/task-url?company=company%2Fa%26b`);
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(`${window.location.origin}/tasks/task-url`);
     expect(toast.success).toHaveBeenCalledExactlyOnceWith("Copied the task URL to clipboard");
     expect(toast.error).not.toHaveBeenCalled();
   } finally {
@@ -65,7 +65,7 @@ test("a background archive returns to the list only from the archived task page"
     window.history.replaceState({}, "", "/board/task-url?company=company%2Fa%26b");
     act(() => onArchived(archived));
     expect(onChange).toHaveBeenCalledTimes(2);
-    expect(`${window.location.pathname}${window.location.search}`).toBe("/board?company=company%2Fa%26b");
+    expect(`${window.location.pathname}${window.location.search}`).toBe("/board");
   } finally {
     await act(async () => root.unmount());
     container.remove();

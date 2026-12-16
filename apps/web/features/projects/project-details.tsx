@@ -79,7 +79,7 @@ function SectionActions({ status, dirty, invalid = false, onDiscard }: { status:
 }
 
 export function ProjectDetails({ projectId }: { projectId: string }): ReactElement {
-  const { currentCompany, loading: companyLoading, reloadCompanies, user } = useCompanyContext();
+  const { currentCompany, loading: companyLoading, reloadCompanies, syncCompany, user } = useCompanyContext();
   const companyId = currentCompany?.id ?? "";
   const [project, setProject] = useState<ApiProject>();
   const [agents, setAgents] = useState<ApiProfile[]>([]);
@@ -99,6 +99,7 @@ export function ProjectDetails({ projectId }: { projectId: string }): ReactEleme
   const [delivery, setDelivery] = useState<DraftState<DeliveryDraft>>();
   const [connections, setConnections] = useState<DraftState<ConnectionsDraft>>();
   const loadToken = useRef(0);
+  const syncedProject = useRef<{ id: string; companyId: string } | null>(null);
   const saveTokens = useRef<Record<ProjectSection, number>>({ general: 0, agents: 0, execution: 0, delivery: 0, connections: 0 });
 
   const loadProfiles = useCallback(async (generation: number): Promise<void> => {
@@ -128,6 +129,10 @@ export function ProjectDetails({ projectId }: { projectId: string }): ReactEleme
   }, [projectId]);
 
   useEffect(() => {
+    if (syncedProject.current?.id === projectId && syncedProject.current.companyId === companyId) {
+      syncedProject.current = null;
+      return;
+    }
     const token = ++loadToken.current;
     const invalidate = (): void => {
       if (loadToken.current === token) loadToken.current++;
@@ -146,8 +151,11 @@ export function ProjectDetails({ projectId }: { projectId: string }): ReactEleme
     void readJsonUnchecked<ApiProject>(`/api/projects/${encodeURIComponent(projectId)}`).then((result) => {
       if (token !== loadToken.current) return;
       if (result.companyId !== companyId) {
-        setLoadError("Project not found");
-        return;
+        if (!syncCompany?.(result.companyId)) {
+          setLoadError("Project not found");
+          return;
+        }
+        syncedProject.current = { id: result.id, companyId: result.companyId };
       }
       setProject(result);
       setGeneral(draftState(generalDraft(result)));
@@ -161,7 +169,7 @@ export function ProjectDetails({ projectId }: { projectId: string }): ReactEleme
       if (token === loadToken.current) setLoadError(reason instanceof ApiError && reason.statusCode === 404 ? "Project not found" : "Unable to load the project");
     }).finally(() => { if (token === loadToken.current) setLoading(false); });
     return invalidate;
-  }, [companyId, companyLoading, loadProfiles, loadProviderInstances, projectId, reloadCompanies]);
+  }, [companyId, companyLoading, loadProfiles, loadProviderInstances, projectId, reloadCompanies, syncCompany]);
 
   const selectSection = useCallback((next: ProjectSection): void => {
     setSection(next);

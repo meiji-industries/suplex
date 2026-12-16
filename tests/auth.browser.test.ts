@@ -38,7 +38,7 @@ test("loopback requests create and preserve an Operator session", async () => {
     expect(createdResponse.status()).toBe(201);
     const created = CompanyResponseSchema.parse(await createdResponse.json());
     expect(created.name).toBe("Browser Company");
-    await page.waitForURL(url => url.pathname === `/companies/${encodeURIComponent(created.id)}/settings` && url.searchParams.get("company") === created.id);
+    await page.waitForURL(url => url.pathname === `/companies/${encodeURIComponent(created.id)}/settings` && url.search === "");
     await page.getByRole("heading", { name: "Workspace", exact: true, level: 2 }).waitFor();
     expect(await page.getByLabel("Company name", { exact: true }).inputValue()).toBe("Browser Company");
     expect(browser.isConnected()).toBe(true);

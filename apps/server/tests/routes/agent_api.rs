@@ -3873,4 +3873,415 @@ pub(crate) mod tests {
         let row = listed["tasks"].as_array().unwrap().iter().find(|row| row["id"] == task["id"]).unwrap();
         assert_eq!(row["workerProfile"]["name"], "Builder Worker");
     }
+
+    /// Fake GraphQL server returning PR observations by PR number, with call counting
+    /// and a toggleable response mode.
+    async fn fake_pr_graphql_server(
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        merged: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        barrier: Option<std::sync::Arc<tokio::sync::Barrier>>,
+        in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        max_in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let barrier_limit = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = std::sync::Arc::clone(&calls);
+                let merged = std::sync::Arc::clone(&merged);
+                let barrier = barrier.clone();
+                let barrier_limit = std::sync::Arc::clone(&barrier_limit);
+                let in_flight = std::sync::Arc::clone(&in_flight);
+                let max_in_flight = std::sync::Arc::clone(&max_in_flight);
+                tokio::spawn(async move {
+                    let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(current, Ordering::SeqCst);
+                    let mut request = Vec::new();
+                    let mut chunk = [0_u8; 8192];
+                    loop {
+                        let read = socket.read(&mut chunk).await.unwrap_or(0);
+                        request.extend_from_slice(&chunk[..read]);
+                        let text = String::from_utf8_lossy(&request);
+                        let complete = text.find("\r\n\r\n").is_some_and(|end| {
+                            let length = text[..end]
+                                .lines()
+                                .find_map(|line| {
+                                    line.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                                })
+                                .unwrap_or(0);
+                            request.len() >= end + 4 + length
+                        });
+                        if read == 0 || complete {
+                            break;
+                        }
+                    }
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    if let Some(barrier) = barrier
+                        && barrier_limit.fetch_add(1, Ordering::SeqCst) < 4
+                    {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            barrier.wait(),
+                        )
+                        .await;
+                    }
+                    let text = String::from_utf8_lossy(&request);
+                    let body_raw = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                    let parsed: Value = serde_json::from_str(body_raw).unwrap_or(Value::Null);
+                    let number = parsed["variables"]["number"].as_u64().unwrap_or(7);
+                    let state = if merged.load(Ordering::SeqCst) {
+                        "MERGED"
+                    } else {
+                        "OPEN"
+                    };
+                    let payload = json!({"data":{"repository":{"pullRequest":{
+                        "number": number,
+                        "url": format!("https://github.com/acme/demo/pull/{number}"),
+                        "state": state,
+                        "isDraft": false,
+                        "headRefOid": "a".repeat(40),
+                        "baseRefOid": "b".repeat(40),
+                        "baseRefName": "main",
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "autoMergeRequest": null,
+                        "reviewDecision": "APPROVED",
+                        "viewerCanMergeAsAdmin": false,
+                        "reviewRequests": {"nodes": []},
+                        "author": {"login": "octo"},
+                        "changedFiles": 1,
+                        "additions": 1,
+                        "deletions": 0,
+                        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": [
+                            {"__typename": "CheckRun", "name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS", "completedAt": "2026-09-02T00:00:00Z"}
+                        ]}}}}]}
+                    }}}})
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        (url, handle)
+    }
+
+    #[tokio::test]
+    async fn agent_api_list_summary_skips_github_and_full_shares_and_invalidates_pr_cache() {
+        use crate::http::contracts::typed::Contract;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        let fixture = agent().await;
+        let t1 = fixture.create("Task PR 7 A", "cache-list-1").await;
+        let t2 = fixture.create("Task PR 7 B", "cache-list-2").await;
+        let t3 = fixture.create("Task PR 8", "cache-list-3").await;
+        let id1 = t1["id"].as_str().unwrap().to_owned();
+        let id2 = t2["id"].as_str().unwrap().to_owned();
+        let id3 = t3["id"].as_str().unwrap().to_owned();
+        let head = "a".repeat(40);
+        // Point t1 and t2 to the exact same PR 7 + branch to verify deduplication, and t3 to PR 8.
+        fixture.server.state.with_database(|database| {
+            for (id, branch, number) in [
+                (&id1, "shared-pr-7", 7_u64),
+                (&id2, "shared-pr-7", 7_u64),
+                (&id3, "pr-8-branch", 8_u64),
+            ] {
+                database
+                    .connection()
+                    .execute(
+                        "UPDATE suplex_tasks SET configuration_json = json_set(configuration_json, '$.branch', ?1) WHERE id = ?2",
+                        params![branch, id],
+                    )
+                    .unwrap();
+                database
+                    .connection()
+                    .execute(
+                        "UPDATE suplex_task_controls SET pull_request_json = ?1 WHERE task_id = ?2",
+                        params![
+                            json!({
+                                "repository": "acme/demo",
+                                "number": number,
+                                "url": format!("https://github.com/acme/demo/pull/{number}"),
+                                "headSha": head,
+                                "state": "open",
+                                "mergedAt": null,
+                            })
+                            .to_string(),
+                            id
+                        ],
+                    )
+                    .unwrap();
+            }
+        });
+        let principal = fixture.server.state.with_database(|database| {
+            external_agents::authenticate(database, &fixture.credential, Utc::now()).unwrap()
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let merged = Arc::new(AtomicBool::new(false));
+        let (url, server_handle) = fake_pr_graphql_server(
+            Arc::clone(&calls),
+            Arc::clone(&merged),
+            None,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let github = || {
+            let mut client = crate::integrations::github_delivery::Github::new(
+                crate::integrations::github::Access::for_api(&url, None).unwrap(),
+            );
+            client.retry_pauses.clear();
+            client
+        };
+        let query = crate::http::contracts::typed::agent_api::TaskListQuery::parse(Some(&json!({})))
+            .unwrap();
+
+        // 1. view=summary without filter is strictly DB-only: 0 GitHub calls.
+        let summary_list = crate::tasks::agent_api::read_list_with_github(
+            &fixture.server.state,
+            &principal,
+            &query,
+            "summary",
+            Some(Ok(github())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary_list["tasks"].as_array().unwrap().len(), 3);
+        assert!(summary_list["tasks"][0].get("integration").is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // MCP suplex_list_tasks defaults to view=summary (also 0 GitHub calls).
+        let mcp = crate::integrations::suplex::runtime::SuplexMcpRuntime {
+            state: fixture.server.state.clone(),
+            principal: principal.clone(),
+            agent_delivery: false,
+        };
+        let (mcp_status, mcp_list) = mcp
+            .call("suplex_list_tasks", &serde_json::Map::new())
+            .await
+            .unwrap();
+        assert_eq!(mcp_status, 200);
+        assert!(mcp_list["tasks"][0].get("integration").is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // HTTP GET /api/agent/tasks preserves its v1 default of view=full (uses summary when requested).
+        let (http_summary_status, http_summary) = fixture
+            .call(reqwest::Method::GET, "/api/agent/tasks?view=summary", None)
+            .await;
+        assert_eq!(http_summary_status, 200);
+        assert!(http_summary["tasks"][0].get("integration").is_none());
+
+        // 2. view=full deduplicates identical PR keys (3 tasks -> 2 unique PRs -> 2 GitHub calls).
+        let full_one = crate::tasks::agent_api::read_list_with_github(
+            &fixture.server.state,
+            &principal,
+            &query,
+            "full",
+            Some(Ok(github())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let t1_first = full_one["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id1)
+            .unwrap();
+        assert_eq!(t1_first["integration"]["pullRequest"]["state"], "ready");
+        let first_observed_at = t1_first["integration"]["observedAt"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // 3. Repeated full list and single-task detail reads hit the shared cache (0 new calls).
+        let full_two = crate::tasks::agent_api::read_list_with_github(
+            &fixture.server.state,
+            &principal,
+            &query,
+            "full",
+            Some(Ok(github())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let detail = crate::tasks::agent_api::read_with_github(
+            &fixture.server.state,
+            &principal,
+            &id1,
+            Some(Ok(github())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            detail["integration"]["observedAt"].as_str().unwrap(),
+            first_observed_at
+        );
+        assert_eq!(
+            full_two["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == id1)
+                .unwrap()["integration"]["observedAt"],
+            json!(first_observed_at)
+        );
+
+        // 4. Hard invalidation via recheck_delivery_wait evicts the PR entry and observes fresh state.
+        fixture.server.state.with_database(|database| {
+            database
+                .connection()
+                .execute(
+                    "UPDATE suplex_task_controls SET status = 'active', workflow_state_json = json_set(workflow_state_json, '$.deliveryWait', json(?1)) WHERE task_id = ?2",
+                    params![
+                        json!({"headSha": head, "fingerprint": "fp-1", "reason": "checks", "since": "2026-09-02T00:00:00.000Z"}).to_string(),
+                        id1
+                    ],
+                )
+                .unwrap();
+        });
+        let revision = crate::tasks::agent_api::read_with_github(
+            &fixture.server.state,
+            &principal,
+            &id1,
+            Some(Ok(github())),
+        )
+        .await
+        .unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        merged.store(true, Ordering::SeqCst);
+        let (cmd_status, cmd_body) = fixture
+            .call(
+                reqwest::Method::POST,
+                &format!("/api/agent/tasks/{id1}/commands"),
+                Some(json!({
+                    "command": "recheck_delivery_wait",
+                    "revision": revision,
+                    "idempotencyKey": "recheck-invalidates-001",
+                })),
+            )
+            .await;
+        assert_eq!(cmd_status, 200, "{cmd_body}");
+
+        let after_recheck = crate::tasks::agent_api::read_with_github(
+            &fixture.server.state,
+            &principal,
+            &id1,
+            Some(Ok(github())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(after_recheck["integration"]["pullRequest"]["state"], "merged");
+        assert_eq!(after_recheck["integration"]["integrated"], true);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn agent_api_list_fans_out_github_observations_concurrently() {
+        use crate::http::contracts::typed::Contract;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        let fixture = agent().await;
+        let head = "a".repeat(40);
+        for index in 0..6_u64 {
+            let task = fixture
+                .create(
+                    &format!("Concurrent PR {}", 101 + index),
+                    &format!("concurrent-pr-{index}"),
+                )
+                .await;
+            let id = task["id"].as_str().unwrap().to_owned();
+            let pr_number = 101 + index;
+            fixture.server.state.with_database(|database| {
+                database
+                    .connection()
+                    .execute(
+                        "UPDATE suplex_tasks SET configuration_json = json_set(configuration_json, '$.branch', ?1) WHERE id = ?2",
+                        params![format!("branch-{pr_number}"), id],
+                    )
+                    .unwrap();
+                database
+                    .connection()
+                    .execute(
+                        "UPDATE suplex_task_controls SET pull_request_json = ?1 WHERE task_id = ?2",
+                        params![
+                            json!({
+                                "repository": "acme/demo",
+                                "number": pr_number,
+                                "url": format!("https://github.com/acme/demo/pull/{pr_number}"),
+                                "headSha": head,
+                                "state": "open",
+                                "mergedAt": null,
+                            })
+                            .to_string(),
+                            id
+                        ],
+                    )
+                    .unwrap();
+            });
+        }
+        let principal = fixture.server.state.with_database(|database| {
+            external_agents::authenticate(database, &fixture.credential, Utc::now()).unwrap()
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        // Requiring 4 simultaneous arrivals proves concurrent fan-out (sequential would stall).
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+        let (url, server_handle) = fake_pr_graphql_server(
+            Arc::clone(&calls),
+            Arc::new(AtomicBool::new(false)),
+            Some(barrier),
+            Arc::clone(&in_flight),
+            Arc::clone(&max_in_flight),
+        )
+        .await;
+        let mut github = crate::integrations::github_delivery::Github::new(
+            crate::integrations::github::Access::for_api(&url, None).unwrap(),
+        );
+        github.retry_pauses.clear();
+        let query = crate::http::contracts::typed::agent_api::TaskListQuery::parse(Some(&json!({})))
+            .unwrap();
+        let listed = crate::tasks::agent_api::read_list_with_github(
+            &fixture.server.state,
+            &principal,
+            &query,
+            "full",
+            Some(Ok(github)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed["tasks"].as_array().unwrap().len(), 6);
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 4,
+            "expected concurrent fan-out >= 4, got {}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+        for task in listed["tasks"].as_array().unwrap() {
+            assert_eq!(task["integration"]["observation"], "observed");
+            assert_eq!(task["integration"]["pullRequest"]["state"], "ready");
+        }
+        server_handle.abort();
+    }
 }

@@ -1,6 +1,6 @@
 import { useState, type ReactElement } from "react";
 import type { Task } from "../../contracts/tasks.js";
-import { withCompany } from "../../lib/api.js";
+import { taskPath, withCompany } from "../../lib/api.js";
 import { navigate } from "../../shell/navigation-state.js";
 import { renameTask } from "./lib/task-api.js";
 import { archivedTaskListPath, backlogMode, copyTaskUrl, openPullRequest, taskActionFailure, taskActionRequest, type TaskActionId } from "./lib/task-actions.js";
@@ -70,7 +70,7 @@ export function useTaskActions({ task, onChange, onError }: { task: Task | null;
     }} />
     <ArchiveTaskDialog kind="backlog" task={task} open={backlogOpen} onOpenChange={setBacklogOpen} onArchived={onChange} />
     <Dialog open={renameOpen} onOpenChange={open => { if (!busy) setRenameOpen(open); }}><DialogContent showCloseButton={false}><DialogHeader><DialogTitle>Rename task</DialogTitle></DialogHeader><form className="grid gap-6" onSubmit={event => { event.preventDefault(); void rename(task); }}><Input aria-label="Task title" autoFocus disabled={busy} value={title} onChange={event => setTitle(event.target.value)} required /><DialogFooter><Button type="button" variant="outline" disabled={busy} onClick={() => setRenameOpen(false)}>Cancel</Button><Button type="submit" disabled={busy}>{busy ? "Renaming…" : "Rename"}</Button></DialogFooter></form></DialogContent></Dialog>
-    {draft ? <NewTaskDialog open onOpenChange={open => { if (!open) setDraft(null); }} companyId={task.companyId} initialDraft={draft} onCreated={created => { setDraft(null); navigate(withCompany(`/tasks/${created.id}`, created.companyId)); }} /> : null}
+    {draft ? <NewTaskDialog open onOpenChange={open => { if (!open) setDraft(null); }} companyId={task.companyId} initialDraft={draft} onCreated={created => { setDraft(null); navigate(taskPath(created)); }} /> : null}
     {edit ? <NewTaskDialog open editTask={task} initialDraft={edit} companyId={task.companyId} onOpenChange={open => { if (!open) setEdit(null); }} onCreated={saved => { setEdit(null); onChange(saved); }} /> : null}
   </> : null;
   return { busy, run, perform, dialogs };

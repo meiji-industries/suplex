@@ -105,6 +105,41 @@ test("a command response does not replace a newer pushed state", async () => {
   expect(client.getQueryData(key)).toMatchObject([{ title: "Newer command" }]);
 });
 
+test("updateTaskCache projects latestRating for rated workflows and clears or omits it when invalid or unrated", async () => {
+  const key = taskListKey("user-a", "company-a");
+  const sha = "a".repeat(40);
+  const review = (turnId: string, result: unknown) => ({
+    sessionId: "rater", turnId, role: "rater" as const,
+    range: { baseSha: sha, headSha: sha, files: ["src/a.ts"], commits: [sha] },
+    result, invalidReason: result ? null : "malformed", recordedAt: "2026-09-08T00:00:00.000Z",
+  });
+  const raterResult = (rating: number, blockingFindings: string[]) => ({
+    role: "rater", rating, blockingFindings, verification: "passed", verificationSummary: "Checks passed.", summary: "Reviewed.",
+  });
+
+  const base = { ...task("a", "Refine PR"), workflow: "refine_pull_request" as const };
+  client.setQueryData(key, [{ ...base }]);
+
+  // Single valid round projects latestRating.
+  const roundOne = review("t1", raterResult(6, ["Fix bug"]));
+  await updateTaskCache(client, "user-a", { ...base, workflowState: { ...base.workflowState, reviews: [roundOne] } });
+  expect(client.getQueryData<Array<{ latestRating?: number }>>(key)?.[0]?.latestRating).toBe(6);
+
+  // Multiple rounds project the latest valid rating.
+  const roundTwo = review("t2", raterResult(9, []));
+  await updateTaskCache(client, "user-a", { ...base, workflowState: { ...base.workflowState, reviews: [roundOne, roundTwo] } });
+  expect(client.getQueryData<Array<{ latestRating?: number }>>(key)?.[0]?.latestRating).toBe(9);
+
+  // Invalid latest Rater report omits latestRating.
+  const roundThree = review("t3", null);
+  await updateTaskCache(client, "user-a", { ...base, workflowState: { ...base.workflowState, reviews: [roundOne, roundTwo, roundThree] } });
+  expect(client.getQueryData<Array<Record<string, unknown>>>(key)?.[0]).not.toHaveProperty("latestRating");
+
+  // Non-rated workflow omits latestRating even if reviews contain a Rater record.
+  await updateTaskCache(client, "user-a", { ...base, workflow: "standard", workflowState: { ...base.workflowState, reviews: [roundTwo] } });
+  expect(client.getQueryData<Array<Record<string, unknown>>>(key)?.[0]).not.toHaveProperty("latestRating");
+});
+
 test("company and user changes isolate private data and cancel late responses", async () => {
   let release: ((response: Response) => void) | undefined;
   vi.stubGlobal("fetch", vi.fn((url: string) => url.endsWith("/task-costs") ? Promise.resolve(new Response(JSON.stringify({ tasks: [] }))) : new Promise<Response>(resolve => { release = resolve; })));

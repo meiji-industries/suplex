@@ -33,6 +33,7 @@ pub mod contracts;
 pub mod error;
 mod logging;
 pub(crate) mod panics;
+pub mod read_cache;
 pub mod routes {
     pub mod access;
     pub mod account;
@@ -103,6 +104,7 @@ pub struct AppState {
     pub provider_logins: Arc<ProviderLogins>,
     pub host_terminals: Arc<HostTerminals>,
     pub company_feed: Arc<CompanyFeed>,
+    pub read_cache: Arc<read_cache::ReadCache>,
     dev_assets_dir: Option<PathBuf>,
     /// Dynamic client registrations per source address in the last hour.
     pub oauth_registrations: OAuthRegistrations,
@@ -136,6 +138,7 @@ impl AppState {
             provider_logins: Arc::new(ProviderLogins::new(host_terminals.clone())),
             host_terminals,
             company_feed,
+            read_cache: Arc::new(read_cache::ReadCache::new()),
             dev_assets_dir: None,
             oauth_registrations: OAuthRegistrations::default(),
             billing: None,
@@ -616,6 +619,7 @@ mod tests {
             provider_logins: Arc::default(),
             host_terminals: Arc::default(),
             company_feed: Arc::new(CompanyFeed::new(path.clone(), Arc::default())),
+            read_cache: Arc::new(read_cache::ReadCache::new()),
             dev_assets_dir: None,
             oauth_registrations: OAuthRegistrations::default(),
             billing: None,

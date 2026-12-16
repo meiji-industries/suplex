@@ -248,7 +248,16 @@ fn is_allowed_command(argv: &[String]) -> bool {
     }
     match program.as_str() {
         "ls" | "cat" | "wc" | "nl" | "stat" | "file" | "pwd" | "realpath" | "readlink"
-        | "dirname" | "basename" | "cut" | "tr" | "diff" | "grep" | "egrep" | "fgrep" => true,
+        | "dirname" | "basename" | "cut" | "tr" | "diff" | "grep" | "egrep" | "fgrep" | "uname"
+        | "nproc" | "sw_vers" | "whoami" | "id" | "uptime" | "df" | "du" | "which" | "locale"
+        | "getconf" | "jq" | "shasum" | "sha256sum" | "sha512sum" | "md5" | "md5sum" | "cksum"
+        | "cmp" | "comm" | "paste" | "fold" | "column" | "expand" | "unexpand" | "strings"
+        | "nm" | "otool" | "ldd" | "readelf" | "objdump" | "od" | "hexdump" | "echo" | "printf"
+        | "test" | "[" | "true" | "false" => true,
+        "arch" => is_safe_arch(args),
+        "hostname" => is_safe_hostname(args),
+        "date" => is_safe_date(args),
+        "command" => is_safe_command_lookup(args),
         "rg" => is_safe_rg(args),
         "head" | "tail" => is_safe_head_or_tail(args),
         "sort" => is_safe_sort(args),
@@ -258,8 +267,154 @@ fn is_allowed_command(argv: &[String]) -> bool {
         "fd" | "fdfind" => is_safe_fd(args),
         "sed" => is_safe_sed(args),
         "git" => is_safe_git(args),
+        "rustc" | "cargo" | "node" | "npm" | "pnpm" | "yarn" | "python" | "python3" | "uv"
+        | "ffmpeg" | "ffprobe" | "clang" | "gcc" | "cmake" | "gh" | "docker" | "mise" => {
+            is_version_probe(args)
+        }
+        "go" => is_version_probe(args) || matches!(args, [arg] if arg == "version"),
+        "rustup" => is_safe_rustup(args),
         _ => false,
     }
+}
+
+/// On macOS, `arch -arm64 <prog>` executes `<prog>`, so allow only bare `arch`
+/// (or `--version` / `--help`).
+fn is_safe_arch(args: &[String]) -> bool {
+    args.is_empty() || matches!(args, [arg] if matches!(arg.as_str(), "--version" | "--help"))
+}
+
+fn is_safe_hostname(args: &[String]) -> bool {
+    for arg in args {
+        if matches!(
+            arg.as_str(),
+            "-s" | "-f"
+                | "-d"
+                | "-i"
+                | "-I"
+                | "-a"
+                | "-A"
+                | "-y"
+                | "--short"
+                | "--fqdn"
+                | "--long"
+                | "--domain"
+                | "--ip-address"
+                | "--all-ip-addresses"
+                | "--alias"
+                | "--all-fqdns"
+                | "--nis"
+                | "--yp"
+                | "--version"
+                | "--help"
+        ) {
+            continue;
+        }
+        if let Some(short) = short_flags(arg)
+            && short
+                .chars()
+                .all(|ch| matches!(ch, 's' | 'f' | 'd' | 'i' | 'I' | 'a' | 'A'))
+        {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+fn is_safe_date(args: &[String]) -> bool {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg.starts_with('+') {
+            index += 1;
+            continue;
+        }
+        if matches!(
+            arg,
+            "-u" | "--utc"
+                | "--universal"
+                | "-R"
+                | "--rfc-email"
+                | "--rfc-2822"
+                | "-I"
+                | "--iso-8601"
+                | "-j"
+                | "--version"
+                | "--help"
+        ) || arg
+            .strip_prefix("-I")
+            .or_else(|| arg.strip_prefix("--iso-8601="))
+            .is_some_and(|fmt| matches!(fmt, "date" | "hours" | "minutes" | "seconds" | "ns"))
+            || arg.starts_with("--rfc-3339=")
+            || arg.starts_with("--date=")
+            || arg.starts_with("--reference=")
+        {
+            index += 1;
+            continue;
+        }
+        if matches!(arg, "-d" | "--date" | "-r" | "--reference" | "--rfc-3339") {
+            if index + 1 >= args.len() {
+                return false;
+            }
+            index += 2;
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+/// Allows ONLY POSIX lookup (`command -v <cmd>...` or `command -V <cmd>...`,
+/// optionally with `-p`) and rejects plain `command <cmd>` execution.
+fn is_safe_command_lookup(args: &[String]) -> bool {
+    let mut saw_lookup_flag = false;
+    let mut after_double_dash = false;
+    let mut positional = 0usize;
+
+    for arg in args {
+        if after_double_dash {
+            positional += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if positional == 0
+            && let Some(short) = short_flags(arg)
+        {
+            if !short.chars().all(|ch| matches!(ch, 'v' | 'V' | 'p')) {
+                return false;
+            }
+            if short.chars().any(|ch| matches!(ch, 'v' | 'V')) {
+                saw_lookup_flag = true;
+            }
+            continue;
+        }
+        if positional == 0 && arg.starts_with('-') {
+            return false;
+        }
+        positional += 1;
+    }
+
+    saw_lookup_flag && positional >= 1
+}
+
+fn is_version_probe(args: &[String]) -> bool {
+    matches!(args, [arg] if matches!(arg.as_str(), "--version" | "-V" | "-version"))
+}
+
+fn is_safe_rustup(args: &[String]) -> bool {
+    if is_version_probe(args) {
+        return true;
+    }
+    matches!(
+        args.iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["show"] | ["show", "active-toolchain"] | ["toolchain", "list"]
+    )
 }
 
 fn is_safe_rg(args: &[String]) -> bool {
@@ -566,13 +721,142 @@ fn is_safe_git(args: &[String]) -> bool {
     };
     let rest = &args[index + 1..];
     match subcommand {
-        "status" | "rev-parse" | "rev-list" | "merge-base" | "ls-files" | "ls-tree"
-        | "cat-file" | "describe" | "blame" => true,
+        "status" | "rev-parse" | "rev-list" | "merge-base" | "merge-tree" | "ls-files"
+        | "ls-tree" | "cat-file" | "describe" | "blame" | "for-each-ref" | "name-rev"
+        | "check-ignore" => true,
         "diff" | "log" | "show" | "shortlog" => is_safe_git_output_command(rest),
         "grep" => is_safe_git_grep(rest),
         "branch" => is_safe_git_branch(rest),
         "tag" => is_safe_git_tag(rest),
+        "remote" => is_safe_git_remote(rest),
+        "config" => is_safe_git_config(rest),
         _ => false,
+    }
+}
+
+fn is_safe_git_remote(args: &[String]) -> bool {
+    let mut index = 0;
+    while index < args.len() && matches!(args[index].as_str(), "-v" | "--verbose") {
+        index += 1;
+    }
+    let rest = &args[index..];
+    let Some((sub, sub_args)) = rest.split_first() else {
+        return true;
+    };
+    match sub.as_str() {
+        "show" => {
+            let mut positional = 0usize;
+            let mut after_double_dash = false;
+            for arg in sub_args {
+                if after_double_dash {
+                    positional += 1;
+                    continue;
+                }
+                if arg == "--" {
+                    after_double_dash = true;
+                    continue;
+                }
+                if arg == "-n" {
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    return false;
+                }
+                positional += 1;
+            }
+            positional >= 1
+        }
+        "get-url" => {
+            let mut positional = 0usize;
+            let mut after_double_dash = false;
+            for arg in sub_args {
+                if after_double_dash {
+                    positional += 1;
+                    continue;
+                }
+                if arg == "--" {
+                    after_double_dash = true;
+                    continue;
+                }
+                if matches!(arg.as_str(), "--all" | "--push") {
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    return false;
+                }
+                positional += 1;
+            }
+            positional == 1
+        }
+        _ => false,
+    }
+}
+
+fn is_safe_git_config(args: &[String]) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Get,
+        List,
+    }
+
+    let mut mode: Option<Mode> = None;
+    let mut index = 0;
+    let mut after_double_dash = false;
+    let mut positional = 0usize;
+
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if after_double_dash {
+            positional += 1;
+            index += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            index += 1;
+            continue;
+        }
+        match arg {
+            "--get" | "--get-all" | "--get-regexp" => {
+                if mode.is_some() {
+                    return false;
+                }
+                mode = Some(Mode::Get);
+                index += 1;
+            }
+            "--list" | "-l" => {
+                if mode.is_some() {
+                    return false;
+                }
+                mode = Some(Mode::List);
+                index += 1;
+            }
+            "--local" | "--global" | "--system" | "--worktree" | "--includes" | "--no-includes"
+            | "--show-origin" | "--show-scope" | "--name-only" | "-z" | "--null" | "--bool"
+            | "--int" | "--bool-or-int" | "--path" | "--expiry-date" | "--fixed-value" => {
+                index += 1;
+            }
+            "--default" | "--type" => {
+                if index + 1 >= args.len() {
+                    return false;
+                }
+                index += 2;
+            }
+            _ if arg.starts_with("--default=") || arg.starts_with("--type=") => {
+                index += 1;
+            }
+            _ if arg.starts_with('-') => return false,
+            _ => {
+                positional += 1;
+                index += 1;
+            }
+        }
+    }
+
+    match mode {
+        Some(Mode::List) => positional == 0,
+        Some(Mode::Get) => (1..=2).contains(&positional),
+        None => false,
     }
 }
 
@@ -847,6 +1131,101 @@ mod tests {
             "grep -En 'foo|bar' Cargo.toml",
             "cut -d: -f1 Cargo.toml | tr a-z A-Z",
             "uniq Cargo.toml",
+            "uname -a",
+            "arch",
+            "nproc",
+            "sw_vers -productVersion",
+            "hostname",
+            "hostname -s",
+            "hostname --fqdn",
+            "whoami",
+            "id -u",
+            "date",
+            "date -u +%Y-%m-%dT%H:%M:%SZ",
+            "date -Iseconds",
+            "date -R",
+            "date -d '2026-01-01' +%s",
+            "date -r Cargo.toml",
+            "uptime",
+            "df -h",
+            "du -sh apps/",
+            "which rg",
+            "locale",
+            "getconf PAGE_SIZE",
+            "command -v cargo",
+            "command -V rg git",
+            "command -pv cargo",
+            "jq '.version' package.json",
+            "shasum -a 256 Cargo.lock",
+            "sha256sum Cargo.lock",
+            "sha512sum Cargo.lock",
+            "md5 Cargo.lock",
+            "md5sum Cargo.lock",
+            "cksum Cargo.lock",
+            "cmp a.txt b.txt",
+            "comm -12 a.txt b.txt",
+            "paste a.txt b.txt",
+            "fold -w 80 README.md",
+            "column -t data.txt",
+            "expand Cargo.toml",
+            "unexpand Cargo.toml",
+            "strings target/bin",
+            "nm target/bin",
+            "otool -L target/bin",
+            "ldd target/bin",
+            "readelf -h target/bin",
+            "objdump -d target/bin",
+            "od -tx1 target/bin",
+            "hexdump -C target/bin",
+            "echo hello",
+            "printf '%s\\n' hello",
+            "test -f Cargo.toml",
+            "[ -f Cargo.toml ]",
+            "true",
+            "false",
+            "git for-each-ref --format='%(refname:short)'",
+            "git name-rev HEAD",
+            "git check-ignore -v target/",
+            "git merge-tree --write-tree abc123 def456",
+            "git remote",
+            "git remote -v",
+            "git remote --verbose",
+            "git remote show origin",
+            "git remote show -n origin",
+            "git remote get-url origin",
+            "git remote get-url --push origin",
+            "git remote get-url --all origin",
+            "git config --get user.name",
+            "git config --get-all remote.origin.fetch",
+            "git config --get-regexp '^remote\\.'",
+            "git config --list",
+            "git config -l",
+            "git config --local --show-origin --list",
+            "rustc --version",
+            "cargo --version",
+            "cargo -V",
+            "rustup --version",
+            "rustup show",
+            "rustup show active-toolchain",
+            "rustup toolchain list",
+            "node --version",
+            "npm --version",
+            "pnpm --version",
+            "yarn --version",
+            "python --version",
+            "python3 --version",
+            "uv --version",
+            "go version",
+            "go --version",
+            "ffmpeg -version",
+            "ffprobe -version",
+            "clang --version",
+            "gcc --version",
+            "cmake --version",
+            "gh --version",
+            "docker --version",
+            "mise --version",
+            "rg foo apps/ | wc -l",
         ];
         for command in allowed {
             assert!(
@@ -957,6 +1336,62 @@ mod tests {
             "git tag v1.0",
             "git tag -d v1.0",
             "git tag -a v1.0 -m msg",
+            "arch -arm64 sh",
+            "arch /bin/sh",
+            "hostname evil",
+            "hostname -F /etc/hostname",
+            "hostname --file /etc/hostname",
+            "date -s '2026-01-01'",
+            "date --set='2026-01-01'",
+            "date 010100002026",
+            "date -f dates.txt",
+            "command rm -rf /",
+            "command -p rm -rf /",
+            "command -v",
+            "git remote add origin evil",
+            "git remote remove origin",
+            "git remote rm origin",
+            "git remote rename origin upstream",
+            "git remote set-url origin evil",
+            "git remote set-head origin main",
+            "git remote prune origin",
+            "git remote update",
+            "git remote show",
+            "git remote get-url",
+            "git config user.name evil",
+            "git config user.name",
+            "git config --unset user.name",
+            "git config --unset-all user.name",
+            "git config --add user.name evil",
+            "git config --replace-all user.name evil",
+            "git config --remove-section user",
+            "git config --rename-section user other",
+            "git config --edit",
+            "git config -e",
+            "git config -f .git/config --list",
+            "git config --file .git/config --get user.name",
+            "git config --list user.name",
+            "rustc main.rs",
+            "cargo build",
+            "rustup update",
+            "rustup toolchain install nightly",
+            "node -e 'process.exit(1)'",
+            "python3 -c 'import os'",
+            "python3 -v",
+            "go test ./...",
+            "gh pr merge 1",
+            "docker ps",
+            "mise run test",
+            "env",
+            "printenv",
+            "awk '{system(\"id\")}'",
+            "curl https://example.com",
+            "wget https://example.com",
+            "mv a b",
+            "cp a b",
+            "chmod 777 a",
+            "chown root a",
+            "mkdir foo",
         ];
         for command in rejected {
             assert!(

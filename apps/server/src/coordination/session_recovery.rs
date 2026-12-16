@@ -722,6 +722,30 @@ fn merge_rate_limit_failures(
     }
 }
 
+fn previous_root_turn_was_permission_rejected(
+    rows: &root_session_store::RootObservationRows,
+    session: &SessionRow,
+    current_turn: &TurnRow,
+) -> bool {
+    rows.turns
+        .iter()
+        .rfind(|other| {
+            other.session_id == session.id
+                && other.id != current_turn.id
+                && other.status == crate::tasks::control::TurnStatus::Completed
+        })
+        .and_then(|previous| previous.terminal_observation.as_deref())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|value| {
+            value
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .as_deref()
+        == Some("permission_rejected")
+}
+
 async fn complete_root_if_terminal(
     database: &mut SuplexDatabase,
     database_path: &Path,
@@ -782,8 +806,16 @@ async fn complete_root_if_terminal(
     if let Some(super::cascade::RateLimitOutcome::ScheduledRetry { .. }) = rate_limit_outcome {
         return Ok(true);
     }
-    let continuation = (observation.state == PromptState::Interrupted)
-        .then_some(root_prompts::INTERRUPTED_CONTINUATION);
+    let permission_rejected_recovery = (observation.state == PromptState::Error
+        && observation.reason == "permission_rejected"
+        && rate_limit.is_none()
+        && !previous_root_turn_was_permission_rejected(&rows, session, turn))
+    .then(|| root_prompts::permission_rejected_continuation(&text));
+    let continuation = if observation.state == PromptState::Interrupted {
+        Some(root_prompts::INTERRUPTED_CONTINUATION)
+    } else {
+        permission_rejected_recovery.as_deref()
+    };
     let completed = root_session_store::complete_root_turn(
         database,
         &turn.id,
@@ -797,6 +829,9 @@ async fn complete_root_if_terminal(
         crate::profiles::provider_usage::HOST.clear_rate_limit(&key);
     }
     if completed && observation.state == PromptState::Error {
+        if permission_rejected_recovery.is_some() {
+            return Ok(completed);
+        }
         if let Some(rate_limit) = rate_limit {
             // The task, session, or turn no longer owns this work: nothing to ask.
             if rate_limit_outcome == Some(super::cascade::RateLimitOutcome::Superseded) {
@@ -2833,6 +2868,11 @@ mod tests {
             process_running: false,
             execution_uncertain: false,
         };
+        // First Coordinator permission_rejected auto-recovers once with corrective
+        // guidance naming the denied command instead of immediately escalating.
+        let open_before = root_session_store::pending_turns(&database, &root.id)
+            .unwrap()
+            .len();
         assert!(
             complete_root_if_terminal(
                 &mut database,
@@ -2845,8 +2885,85 @@ mod tests {
             .await
             .unwrap()
         );
-        let after = root_session_store::root_observation_rows(&database, &root.task_id).unwrap();
-        let question = after.control.human_question.as_deref().unwrap_or_default();
+        let after_first =
+            root_session_store::root_observation_rows(&database, &root.task_id).unwrap();
+        assert_eq!(
+            after_first.control.status,
+            crate::tasks::control::TaskStatus::Active
+        );
+        assert_eq!(after_first.control.human_question, None);
+        // `root_turn` completed (-1) and the recovery turn was enqueued (+1).
+        let open_after_first = root_session_store::pending_turns(&database, &root.id).unwrap();
+        assert_eq!(open_after_first.len(), open_before);
+        let recovery_turn = open_after_first
+            .into_iter()
+            .last()
+            .expect("auto-recovery turn should be enqueued");
+        assert_ne!(recovery_turn.id, root_turn.id);
+        assert!(
+            recovery_turn.prompt_text.contains("cargo test"),
+            "{}",
+            recovery_turn.prompt_text
+        );
+        assert!(
+            recovery_turn.prompt_text.contains("reject_once"),
+            "{}",
+            recovery_turn.prompt_text
+        );
+        assert!(
+            recovery_turn
+                .prompt_text
+                .contains("Do not run that command or tool again"),
+            "{}",
+            recovery_turn.prompt_text
+        );
+
+        // Observing the same terminal turn again is idempotent.
+        assert!(
+            !complete_root_if_terminal(
+                &mut database,
+                &database_path,
+                &harness,
+                &root,
+                &root_turn,
+                &observation,
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            root_session_store::pending_turns(&database, &root.id)
+                .unwrap()
+                .len(),
+            open_before
+        );
+
+        // A second consecutive permission_rejected escalates to waiting_human
+        // with the concrete diagnostic.
+        root_session_store::mark_prompted(&mut database, &recovery_turn, None, Utc::now()).unwrap();
+        assert!(
+            complete_root_if_terminal(
+                &mut database,
+                &database_path,
+                &harness,
+                &root,
+                &recovery_turn,
+                &observation,
+            )
+            .await
+            .unwrap()
+        );
+        let after_second =
+            root_session_store::root_observation_rows(&database, &root.task_id).unwrap();
+        assert_eq!(
+            after_second.control.status,
+            crate::tasks::control::TaskStatus::WaitingHuman
+        );
+        let question = after_second
+            .control
+            .human_question
+            .as_deref()
+            .unwrap_or_default();
         assert!(question.contains("cargo test"), "{question}");
         assert!(question.contains("reject_once"), "{question}");
         std::fs::remove_dir_all(directory).unwrap();
@@ -3161,6 +3278,110 @@ mod tests {
         crate::profiles::provider_usage::HOST.forget_for_test(&key_b);
         crate::profiles::provider_usage::HOST.forget_for_test(&key_c);
         drop(database);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn coordinator_permission_rejected_auto_recovery_resets_after_normal_turn() {
+        let (directory, mut database, root) = fixture("standard");
+        let database_path = directory.join("suplex.sqlite");
+        let denied_obs = PromptObservation {
+            state: PromptState::Error,
+            admission_observed: true,
+            retry_allowed: false,
+            reason: "permission_rejected",
+            unsettled_tool_ids: Vec::new(),
+            native_final_observed: true,
+            process_running: false,
+            execution_uncertain: false,
+        };
+        let completed_obs = PromptObservation {
+            state: PromptState::Completed,
+            admission_observed: true,
+            retry_allowed: false,
+            reason: "completed",
+            unsettled_tool_ids: Vec::new(),
+            native_final_observed: true,
+            process_running: false,
+            execution_uncertain: false,
+        };
+
+        // Turn 1: denied -> auto-recovers with Turn 2.
+        let turn1 =
+            root_session_store::send_note(&mut database, &root.task_id, "Start", Utc::now())
+                .unwrap();
+        root_session_store::mark_prompted(&mut database, &turn1, None, Utc::now()).unwrap();
+        let deny1 = AuthErrorHarness {
+            text: "Antigravity ended the turn after tool permission was denied (reject_once) for execute command `cargo test`.",
+            native: json!({}),
+        };
+        assert!(
+            complete_root_if_terminal(
+                &mut database,
+                &database_path,
+                &deny1,
+                &root,
+                &turn1,
+                &denied_obs,
+            )
+            .await
+            .unwrap()
+        );
+        let turn2 = root_session_store::pending_turns(&database, &root.id)
+            .unwrap()
+            .remove(0);
+        assert!(turn2.prompt_text.contains("cargo test"));
+
+        // Turn 2: succeeds normally, resetting consecutive denial tracking.
+        root_session_store::mark_prompted(&mut database, &turn2, None, Utc::now()).unwrap();
+        let ok = AuthErrorHarness {
+            text: "Continued without the denied command.",
+            native: json!({}),
+        };
+        assert!(
+            complete_root_if_terminal(
+                &mut database,
+                &database_path,
+                &ok,
+                &root,
+                &turn2,
+                &completed_obs,
+            )
+            .await
+            .unwrap()
+        );
+
+        // Turn 3: later non-consecutive denial -> gets a fresh one-shot auto-recovery.
+        let turn3 =
+            root_session_store::send_note(&mut database, &root.task_id, "Next step", Utc::now())
+                .unwrap();
+        root_session_store::mark_prompted(&mut database, &turn3, None, Utc::now()).unwrap();
+        let deny2 = AuthErrorHarness {
+            text: "Antigravity ended the turn after tool permission was denied (reject_once) for execute command `env`.",
+            native: json!({}),
+        };
+        assert!(
+            complete_root_if_terminal(
+                &mut database,
+                &database_path,
+                &deny2,
+                &root,
+                &turn3,
+                &denied_obs,
+            )
+            .await
+            .unwrap()
+        );
+        let after = root_session_store::root_observation_rows(&database, &root.task_id).unwrap();
+        assert_eq!(
+            after.control.status,
+            crate::tasks::control::TaskStatus::Active
+        );
+        assert_eq!(after.control.human_question, None);
+        let turn4 = root_session_store::pending_turns(&database, &root.id)
+            .unwrap()
+            .remove(0);
+        assert!(turn4.prompt_text.contains("env"), "{}", turn4.prompt_text);
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

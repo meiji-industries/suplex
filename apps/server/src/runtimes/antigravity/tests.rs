@@ -361,12 +361,27 @@ fn readonly_shell_allowlist_permits_inspection_and_rejects_unsafe_commands() {
     let allowed = [
         r#"rg -n "alpha|beta|gamma" apps/ tests/"#,
         "rg -n foo apps/ | head -n 20",
+        "rg foo apps/ | wc -l",
         "git status",
         "git -C sub diff HEAD~1",
         "git log -n 5 --oneline",
+        "git remote -v",
+        "git config --get user.name",
+        "git merge-tree --write-tree abc123 def456",
         "ls -la",
         "sed -n '1,50p' Cargo.toml",
         "find apps -name '*.rs'",
+        "uname -a",
+        "arch",
+        "nproc",
+        "which rg",
+        "command -v cargo",
+        "jq '.version' package.json",
+        "du -sh apps/",
+        "df -h",
+        "sha256sum Cargo.lock",
+        "rustc --version",
+        "cargo --version",
     ];
     for command in allowed {
         let params = request(command);
@@ -406,6 +421,14 @@ fn readonly_shell_allowlist_permits_inspection_and_rejects_unsafe_commands() {
         "git diff --output=out.patch",
         "git branch new-branch",
         "git branch -D old",
+        "command rm -rf /",
+        "date -s '2026-01-01'",
+        "hostname evil",
+        "git remote add origin evil",
+        "git config user.name evil",
+        "rustc main.rs",
+        "env",
+        r#"awk '{system("id")}'"#,
     ];
     for command in rejected {
         let params = request(command);

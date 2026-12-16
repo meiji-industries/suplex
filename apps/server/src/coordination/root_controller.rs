@@ -676,13 +676,14 @@ pub(crate) fn check_plan_approval(
 
 /// Pull request repair: the implementation carries the latest valid Rater
 /// report text and its reference.
-fn rater_reference(
+pub(crate) fn rater_reference(
     rows: &RootObservationRows,
     assignment: &WorkerAssignment,
 ) -> DatabaseResult<(String, Value)> {
     let requested = assignment.advisor_turn_id.as_deref().or(assignment.advisor_session_id.as_deref())
         .ok_or_else(|| invalid("Pull request repair implementation requires advisorSessionId or advisorTurnId for the latest valid Rater report."))?;
-    let latest = latest_review(&rows.control.workflow_state.reviews, AdvisorRole::Rater)
+    let latest_rater = latest_review(&rows.control.workflow_state.reviews, AdvisorRole::Rater);
+    let latest = latest_rater
         .filter(|latest| {
             let field = if assignment.advisor_turn_id.is_some() {
                 &latest.turn_id
@@ -692,7 +693,19 @@ fn rater_reference(
             field == requested && latest.result.is_some()
         })
         .ok_or_else(|| {
-            invalid("advisorTurnId must be the latest valid Rater report for this task.")
+            let detail = match latest_rater {
+                Some(latest) if latest.result.is_some() => {
+                    format!(" Use advisorTurnId {}.", latest.turn_id)
+                }
+                Some(latest) => format!(
+                    " The latest Rater report (turn {}) is invalid; request a fresh Rater assessment.",
+                    latest.turn_id
+                ),
+                None => " No Rater report exists yet; request a Rater assessment first.".into(),
+            };
+            CoordinationError::refused(format!(
+                "advisorTurnId must be the latest valid Rater report for this task.{detail}"
+            ))
         })?;
     let report = rows
         .turns
@@ -855,14 +868,21 @@ fn advisor_profile<'a>(rows: &'a RootObservationRows, role: &str) -> &'a TaskPro
         .unwrap_or(&rows.control.root_profile)
 }
 
+#[derive(Default)]
+struct AdvisorPromptContext<'a> {
+    brief: Option<&'a str>,
+    prior_findings: Option<&'a [String]>,
+    repair_evidence: Option<&'a [String]>,
+    review_round: Option<u32>,
+    prior_ratings: Option<&'a [i64]>,
+}
+
 fn advisor_prompt(
     rows: &RootObservationRows,
     role: &str,
     observed: &ObservedRange,
     evidence: &advisor_evidence::AdvisorEvidence,
-    brief: Option<&str>,
-    prior_findings: Option<&[String]>,
-    repair_evidence: Option<&[String]>,
+    context: AdvisorPromptContext<'_>,
 ) -> String {
     let intent = &rows.control.delivery_intent;
     let configuration = &rows.context["configuration"];
@@ -882,9 +902,11 @@ fn advisor_prompt(
         range: &observed.range,
         evidence_directory: &evidence.evidence.directory.to_string_lossy(),
         attachments: &evidence.evidence.attachments,
-        brief,
-        prior_findings,
-        repair_evidence,
+        brief: context.brief,
+        prior_findings: context.prior_findings,
+        repair_evidence: context.repair_evidence,
+        review_round: context.review_round,
+        prior_ratings: context.prior_ratings,
     })
 }
 
@@ -978,14 +1000,23 @@ pub async fn delegate_advisor(
             })
             .collect::<Vec<_>>()
     });
+    let prior_ratings = (advisor == AdvisorRole::Rater)
+        .then(|| super::workflows::prior_rater_ratings(&rows.control.workflow_state));
+    let review_round = (advisor == AdvisorRole::Rater).then(|| {
+        (super::workflows::completed_rater_rounds(&rows.control.workflow_state) + 1) as u32
+    });
     let prompt = advisor_prompt(
         &rows,
         role,
         &observed,
         &evidence,
-        brief,
-        prior_findings.as_deref(),
-        repair_evidence.as_deref(),
+        AdvisorPromptContext {
+            brief,
+            prior_findings: prior_findings.as_deref(),
+            repair_evidence: repair_evidence.as_deref(),
+            review_round,
+            prior_ratings: prior_ratings.as_deref(),
+        },
     );
     let input = advisor_input(&rows, role, &observed, &evidence, None);
     let current_root = root_session_store::current_root(database, &root.task_id)?
@@ -1020,8 +1051,20 @@ pub async fn delegate_planners(
     }
     let (observed, rows, evidence) = advisor_source(database, database_path, artifact_root, root, owner_token, "The worktree has uncommitted changes. Commit or discard them before requesting planners; planners inspect committed source only.").await?;
     let pair_id = uuid::Uuid::new_v4().to_string();
-    let prompt = advisor_prompt(&rows, "planner_a", &observed, &evidence, None, None, None);
-    let prompt_b = advisor_prompt(&rows, "planner_b", &observed, &evidence, None, None, None);
+    let prompt = advisor_prompt(
+        &rows,
+        "planner_a",
+        &observed,
+        &evidence,
+        AdvisorPromptContext::default(),
+    );
+    let prompt_b = advisor_prompt(
+        &rows,
+        "planner_b",
+        &observed,
+        &evidence,
+        AdvisorPromptContext::default(),
+    );
     let input_a = advisor_input(&rows, "planner_a", &observed, &evidence, Some(&pair_id));
     let input_b = advisor_input(&rows, "planner_b", &observed, &evidence, Some(&pair_id));
     let current_root = root_session_store::current_root(database, &root.task_id)?
@@ -1488,7 +1531,13 @@ mod tests {
         rows.control
             .advisor_profiles
             .insert(AdvisorRole::Rater, fable_profile.clone());
-        let fable_prompt = advisor_prompt(&rows, "rater", &observed, &evidence, None, None, None);
+        let fable_prompt = advisor_prompt(
+            &rows,
+            "rater",
+            &observed,
+            &evidence,
+            AdvisorPromptContext::default(),
+        );
         let fable_input = advisor_input(&rows, "rater", &observed, &evidence, None);
         assert!(!fable_prompt.contains("Model calibration"));
         assert!(fable_input.get("promptCalibration").is_none());
@@ -1497,7 +1546,13 @@ mod tests {
         rows.control
             .advisor_profiles
             .insert(AdvisorRole::Rater, astra_profile.clone());
-        let astra_prompt = advisor_prompt(&rows, "rater", &observed, &evidence, None, None, None);
+        let astra_prompt = advisor_prompt(
+            &rows,
+            "rater",
+            &observed,
+            &evidence,
+            AdvisorPromptContext::default(),
+        );
         let astra_input = advisor_input(&rows, "rater", &observed, &evidence, None);
         assert!(astra_prompt.contains("Model calibration"));
         assert_eq!(astra_input["promptCalibration"], "astra-review-v1");
@@ -1509,17 +1564,23 @@ mod tests {
             "reviewer",
             &observed,
             &evidence,
-            Some("Plan"),
-            None,
-            None,
+            AdvisorPromptContext {
+                brief: Some("Plan"),
+                ..AdvisorPromptContext::default()
+            },
         );
         let fallback_input = advisor_input(&rows, "reviewer", &observed, &evidence, None);
         assert!(fallback_prompt.contains("Model calibration"));
         assert_eq!(fallback_input["promptCalibration"], "astra-review-v1");
 
         // Planner roles never receive review calibration even when resolved to Astra.
-        let planner_prompt =
-            advisor_prompt(&rows, "planner_a", &observed, &evidence, None, None, None);
+        let planner_prompt = advisor_prompt(
+            &rows,
+            "planner_a",
+            &observed,
+            &evidence,
+            AdvisorPromptContext::default(),
+        );
         let planner_input = advisor_input(&rows, "planner_a", &observed, &evidence, Some("pair-1"));
         assert!(!planner_prompt.contains("Model calibration"));
         assert!(planner_input.get("promptCalibration").is_none());

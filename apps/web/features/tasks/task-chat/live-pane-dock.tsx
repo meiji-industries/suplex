@@ -10,6 +10,7 @@ import { SetupLog } from "./setup-log.js";
 import suplexMark from "../../../assets/suplex-mark.svg?inline";
 import { SessionHistory } from "./session-history.js";
 import { sessionHistoryLabels } from "./session-history-state.js";
+import { defaultLivePaneSession } from "./live-pane-selection.js";
 import { useOptionalCompanyContext } from "../../../shell/company-context.js";
 
 const LivePaneTerminal = lazy(() => import("./live-pane-terminal.js").then(module => ({ default: module.LivePaneTerminal })));
@@ -42,9 +43,10 @@ export function LivePaneDock({ taskId, activity }: { taskId: string; activity: T
   // The Shell runs on the host and can read any repository there, so only an admin gets it.
   const admin = useOptionalCompanyContext()?.user?.role === "admin";
   const shell = admin && (activity.shellPaneId || sessions.some(session => session.current)) ? { id: shellTabId } : null;
-  const [selectedSessionId, setSelectedSessionId] = useState<string>();
+  const [manualSelection, setManualSelection] = useState<{ taskId: string; tabId: string }>();
+  const selectedSessionId = manualSelection?.taskId === taskId ? manualSelection.tabId : undefined;
   const [view, setView] = useState<AgentOutputView>("live");
-  const selected = sessions.find(session => session.id === selectedSessionId) ?? sessions.find(session => session.current && session.kind === "worker") ?? sessions.find(session => session.current) ?? sessions.at(-1);
+  const selected = sessions.find(session => session.id === selectedSessionId) ?? defaultLivePaneSession(sessions, activity.turns);
   const selectedTab = selectedSessionId === "setup" && setup ? "setup" : selectedSessionId === shellTabId && shell ? shellTabId : selected?.id ?? (setup ? "setup" : shell ? shellTabId : undefined);
   const labels = sessionHistoryLabels(sessions);
   const [height, setHeight] = useState(readHeight);
@@ -76,7 +78,7 @@ export function LivePaneDock({ taskId, activity }: { taskId: string; activity: T
   if (!selectedTab) return null;
   return <section data-live-pane-dock className="dark sticky bottom-0 z-10 mt-auto flex w-full max-w-full shrink-0 flex-col overflow-hidden bg-background text-foreground" aria-label="Live agent output" style={{ height, maxHeight: "75dvh", colorScheme: "dark" }}>
     <div role="slider" tabIndex={0} aria-label="Resize live agent output" aria-orientation="vertical" aria-valuemin={160} aria-valuemax={720} aria-valuenow={height} aria-valuetext={`${height} pixels`} className="flex h-2 shrink-0 cursor-row-resize touch-none items-center justify-center border-t focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring" title="Drag to resize live output" onKeyDown={adjustResize} onPointerDown={startResize} onPointerMove={updateResize} onPointerUp={endResize} onPointerCancel={endResize}><span aria-hidden="true" className="h-px w-8 bg-muted-foreground" /></div>
-    <Tabs className="min-h-0 min-w-0 flex-1 gap-0" value={selectedTab} onValueChange={value => setSelectedSessionId(String(value))}>
+    <Tabs className="min-h-0 min-w-0 flex-1 gap-0" value={selectedTab} onValueChange={value => setManualSelection({ taskId, tabId: String(value) })}>
       <div className="flex min-w-0 shrink-0 items-stretch border-b border-border bg-muted/40" aria-label="Sessions">
         <div className="min-w-0 flex-1 overflow-x-auto">
           <TabsList variant="line" className="h-9 gap-0 rounded-none p-0">

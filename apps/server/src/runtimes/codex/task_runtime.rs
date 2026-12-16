@@ -10,6 +10,37 @@ use crate::{
     runtimes::{git_guard, task_harness},
 };
 
+/// Codex CLI has no dedicated file-read or grep tool; read-only Coordinator
+/// and Advisor sessions inspect the worktree and supplied evidence directory
+/// through read-only shell commands inside `sandbox_mode="read-only"`.
+pub(crate) const CODEX_READ_ONLY_SHELL_GUIDANCE: &str = "This Codex runtime has no separate file-read or search tool; use read-only shell commands inside the read-only sandbox (such as sed, nl, rg, and read-only git inspection) to read the worktree, local commits, and files in the supplied evidence directory. Never run builds, tests, edits, or mutating commands.";
+
+fn codex_root_prompt(standard: bool, task_prompt: &str) -> String {
+    let guided = format!("{CODEX_READ_ONLY_SHELL_GUIDANCE}\n\n{task_prompt}");
+    if standard {
+        role_prompt::root_standard_prompt(&guided)
+    } else {
+        format!("{ROOT_WORKFLOW_ROLE_PROMPT}\n\n{guided}")
+    }
+}
+
+fn codex_worker_prompt(
+    advisor: Option<AdvisorRole>,
+    direct: bool,
+    purpose: role_prompt::WorkerPurpose,
+    task_prompt: &str,
+) -> String {
+    match (advisor, direct, purpose) {
+        (Some(_), _, _) => {
+            format!("{ADVISOR_ROLE_PROMPT}\n\n{CODEX_READ_ONLY_SHELL_GUIDANCE}\n\n{task_prompt}")
+        }
+        (None, true, role_prompt::WorkerPurpose::Implementation) => {
+            format!("{WORKER_DIRECT_ROLE_PROMPT}\n\n{task_prompt}")
+        }
+        _ => role_prompt::worker_standard_prompt(purpose, task_prompt),
+    }
+}
+
 pub struct RootCodexLaunch<'a> {
     pub database_path: &'a Path,
     pub artifact_root: &'a Path,
@@ -145,11 +176,7 @@ where
         input.project_context,
         input.project_context_path,
     );
-    let prompt = if input.standard {
-        role_prompt::root_standard_prompt(&task_prompt)
-    } else {
-        format!("{ROOT_WORKFLOW_ROLE_PROMPT}\n\n{task_prompt}")
-    };
+    let prompt = codex_root_prompt(input.standard, &task_prompt);
     let session = &input.identity.session_id;
     display::show(
         input.database_path,
@@ -250,13 +277,7 @@ where
         input.project_context,
         input.project_context_path,
     );
-    let prompt = match (input.advisor, input.direct, input.purpose) {
-        (Some(_), _, _) => format!("{ADVISOR_ROLE_PROMPT}\n\n{task_prompt}"),
-        (None, true, role_prompt::WorkerPurpose::Implementation) => {
-            format!("{WORKER_DIRECT_ROLE_PROMPT}\n\n{task_prompt}")
-        }
-        _ => role_prompt::worker_standard_prompt(input.purpose, &task_prompt),
-    };
+    let prompt = codex_worker_prompt(input.advisor, input.direct, input.purpose, &task_prompt);
     let (role, bridge) = if input.advisor.is_some() {
         (invocation::Role::Advisor, Some(&server))
     } else {
@@ -492,6 +513,14 @@ mod tests {
         assert!(result.admission_observed);
         let directory =
             crate::runtimes::native::session_directory(&database, "advisor_session").unwrap();
+        let prompt = fs::read_to_string(crate::runtimes::headless::turn_file(
+            &directory,
+            "msg_advisor",
+            "prompt",
+        ))
+        .unwrap();
+        assert!(prompt.contains(CODEX_READ_ONLY_SHELL_GUIDANCE));
+        assert!(!prompt.contains("Do not edit, run commands"));
         let exit = crate::runtimes::headless::turn_file(&directory, "msg_advisor", "exit");
         for _ in 0..60 {
             if let Ok(status) = fs::read_to_string(&exit) {
@@ -563,6 +592,13 @@ mod tests {
         assert!(result.admission_observed);
         let directory =
             crate::runtimes::native::session_directory(&database, "worker_session").unwrap();
+        let prompt = fs::read_to_string(crate::runtimes::headless::turn_file(
+            &directory,
+            "msg_worker",
+            "prompt",
+        ))
+        .unwrap();
+        assert!(!prompt.contains(CODEX_READ_ONLY_SHELL_GUIDANCE));
         let exit = crate::runtimes::headless::turn_file(&directory, "msg_worker", "exit");
         for _ in 0..60 {
             if let Ok(status) = fs::read_to_string(&exit) {
@@ -573,5 +609,34 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
         }
         panic!("fake Worker Codex did not exit");
+    }
+
+    #[test]
+    fn codex_read_only_prompts_permit_sandboxed_shell_inspection_without_blanket_command_ban() {
+        let advisor_prompt = codex_worker_prompt(
+            Some(AdvisorRole::Rater),
+            false,
+            role_prompt::WorkerPurpose::Implementation,
+            "Rate the diff",
+        );
+        assert!(advisor_prompt.contains(CODEX_READ_ONLY_SHELL_GUIDANCE));
+        assert!(!advisor_prompt.contains("Do not edit, run commands"));
+        assert!(advisor_prompt.contains("Never run builds, tests, edits, or mutating commands."));
+
+        let workflow_root = codex_root_prompt(false, "Observe the task");
+        assert!(workflow_root.contains(CODEX_READ_ONLY_SHELL_GUIDANCE));
+        assert!(!workflow_root.contains("Do not edit files, run shell commands"));
+        assert!(workflow_root.contains("Never run builds, tests, edits, or mutating commands."));
+
+        let standard_root = codex_root_prompt(true, "Observe the task");
+        assert!(standard_root.contains(CODEX_READ_ONLY_SHELL_GUIDANCE));
+
+        let plain_worker = codex_worker_prompt(
+            None,
+            false,
+            role_prompt::WorkerPurpose::Implementation,
+            "Implement the change",
+        );
+        assert!(!plain_worker.contains(CODEX_READ_ONLY_SHELL_GUIDANCE));
     }
 }

@@ -1413,4 +1413,20 @@ mod tests {
         let parsed: Value = serde_json::from_str(&without_cal).unwrap();
         assert!(parsed.get("promptCalibration").is_none());
     }
+
+    #[test]
+    fn read_only_role_prompts_allow_read_only_shell_inspection_when_no_file_tool_exists() {
+        for prompt in [
+            ADVISOR_ROLE_PROMPT,
+            ROOT_WORKFLOW_ROLE_PROMPT,
+            COORDINATOR_SYSTEM_PROMPT,
+        ] {
+            assert!(!prompt.contains("Do not edit, run commands"));
+            assert!(!prompt.contains("Do not edit files, run shell commands"));
+            assert!(prompt.contains("Do not edit files, run builds, tests, or mutating commands"));
+            assert!(prompt.contains(
+                "if this runtime only inspects local files through a read-only shell, use read-only commands strictly to read source, Git state, and supplied evidence."
+            ));
+        }
+    }
 }

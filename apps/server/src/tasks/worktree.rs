@@ -94,6 +94,92 @@ pub fn observe_worktree(path: &Path) -> WorktreeResult<WorktreeObservation> {
     Ok(WorktreeObservation { head_sha, dirty })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct FileStamp {
+    pub len: u64,
+    pub modified_secs: i64,
+    pub modified_nanos: u32,
+    #[cfg(unix)]
+    pub ino: u64,
+    #[cfg(unix)]
+    pub ctime_secs: i64,
+    #[cfg(unix)]
+    pub ctime_nanos: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiffSummaryFingerprint {
+    pub head_sha: git2::Oid,
+    pub index_stamp: Option<FileStamp>,
+    pub config_stamp: Option<FileStamp>,
+    pub worktree_config_stamp: Option<FileStamp>,
+    pub has_published_commit: bool,
+}
+
+fn file_stamp(path: &Path) -> WorktreeResult<Option<FileStamp>> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let (modified_secs, modified_nanos) = match metadata.modified() {
+        Ok(time) => match time.duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => (duration.as_secs() as i64, duration.subsec_nanos()),
+            Err(error) => (
+                -(error.duration().as_secs() as i64),
+                error.duration().subsec_nanos(),
+            ),
+        },
+        Err(_) => (0, 0),
+    };
+    #[cfg(unix)]
+    let stamp = {
+        use std::os::unix::fs::MetadataExt;
+        FileStamp {
+            len: metadata.len(),
+            modified_secs,
+            modified_nanos,
+            ino: metadata.ino(),
+            ctime_secs: metadata.ctime(),
+            ctime_nanos: metadata.ctime_nsec(),
+        }
+    };
+    #[cfg(not(unix))]
+    let stamp = FileStamp {
+        len: metadata.len(),
+        modified_secs,
+        modified_nanos,
+    };
+    Ok(Some(stamp))
+}
+
+/// O(1) worktree fingerprint for coalescing and caching diff file counts.
+/// Fails fast when the worktree is missing, not a Git repository, or has an unborn HEAD.
+pub fn diff_summary_fingerprint(
+    path: &Path,
+    published_sha: git2::Oid,
+) -> WorktreeResult<DiffSummaryFingerprint> {
+    let repository = Repository::open(path)?;
+    let head_sha = repository.head()?.peel_to_commit()?.id();
+    let index_stamp = file_stamp(&repository.path().join("index"))?;
+    let config_stamp = file_stamp(&repository.commondir().join("config"))?;
+    let worktree_config_stamp = file_stamp(&repository.path().join("config.worktree"))?;
+    let has_published_commit = repository.find_commit(published_sha).is_ok();
+    Ok(DiffSummaryFingerprint {
+        head_sha,
+        index_stamp,
+        config_stamp,
+        worktree_config_stamp,
+        has_published_commit,
+    })
+}
+
+/// O(1) check whether a published commit object is already available locally.
+pub fn local_commit_present(path: &Path, commit_sha: git2::Oid) -> WorktreeResult<bool> {
+    let repository = Repository::open(path)?;
+    Ok(repository.find_commit(commit_sha).is_ok())
+}
+
 /// Count tracked changes against the configured repository's current published
 /// base. Local origin is used only to obtain that immutable commit when absent;
 /// its URL and remote-tracking refs are not authority for the published head.
